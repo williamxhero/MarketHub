@@ -16,6 +16,8 @@
 
 请使用 AI 安装并跑通本项目，提示词示例：“阅读 https://github.com/williamxhero/MarketHub/blob/main/AIREADME.md 并在 本机 D:\MarketHub\ 目录中安装这个项目”
 
+数据库初始化会先创建 `audit.stock_bar_1m_write_event`，再为该表安装数据版本触发器。分钟写入端追加事件时推进 `stock_bar_1m` 版本；使用管理员初始化时，仅新增服务角色对此表的 `INSERT` 和相应序列的 `USAGE` 权限。重复初始化保留已有事件和版本。
+
 
 
 ## 策略研究

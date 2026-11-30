@@ -5,6 +5,18 @@ set local lock_timeout = '5s';
 create schema if not exists audit;
 create schema if not exists readmodel;
 
+-- The dependency installer below must see the ledger on a clean install.
+create table if not exists audit.stock_bar_1m_write_event (
+    event_id bigserial primary key,
+    source_semantics text not null,
+    min_bar_time timestamp without time zone not null,
+    max_bar_time timestamp without time zone not null,
+    row_count bigint not null check (row_count > 0),
+    written_at timestamp with time zone not null default now()
+);
+create index if not exists stock_bar_1m_write_event_written_at_idx
+    on audit.stock_bar_1m_write_event(written_at desc);
+
 create table if not exists readmodel.future_1m_completeness_rebuild (
     rebuild_id bigserial primary key,
     dataset_id text not null,
