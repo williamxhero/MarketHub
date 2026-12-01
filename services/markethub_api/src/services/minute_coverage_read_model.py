@@ -42,19 +42,24 @@ def _finalize(
         raise RuntimeError("stock_bar_1m generation changed during coverage rebuild")
     generation = int(state["generation"])
     dataset_version = dataset_version_from_state(DATASET_ID, str(state["baseline_id"]), generation)
+    # Bind the bounds before scanning the hypertable so Timescale can plan
+    # chunk access with concrete dates. Both queries use the same snapshot.
     totals = connection.execute(
         "select count(*)::bigint groups,coalesce(sum(row_count),0)::bigint rows,"
-        "min(trade_date) first,max(trade_date) last from readmodel.stock_bar_1m_daily_coverage"
+        "min(trade_date) first,max(trade_date) last,"
+        "least(%s::date,min(trade_date),(select min(bar_time)::date from fact.stock_bar_1m)) validation_first,"
+        "greatest(%s::date,max(trade_date),(select max(bar_time)::date from fact.stock_bar_1m),"
+        "(select max(trade_date) from fact.stock_daily_1d)) validation_last "
+        "from readmodel.stock_bar_1m_daily_coverage",
+        (start, end),
     ).fetchone()
     summary = dict(totals or {})
-    first, last = summary["first"], summary["last"]
+    first, last = summary.pop("validation_first"), summary.pop("validation_last")
     grid = list(EXPECTED_INTRADAY_BAR_TIMES["1m"])
     validation = connection.execute(
         """
         with bounds as (
-            select least(%s::date,%s::date,(select min(bar_time)::date from fact.stock_bar_1m)) as first,
-                   greatest(%s::date,%s::date,(select max(bar_time)::date from fact.stock_bar_1m),
-                            (select max(trade_date) from fact.stock_daily_1d)) as last
+            select %s::date as first, %s::date as last
         ), open_dates as (
             select distinct calendar.trade_date from ref.trade_calendar calendar, bounds
             where calendar.is_open and calendar.trade_date between bounds.first and bounds.last
@@ -73,8 +78,8 @@ def _finalize(
                    count(*) filter (where bar_time::time in (select unnest(%s::time[]))
                        and open is not null and high is not null and low is not null
                        and close is not null and volume is not null and amount is not null) as valid
-            from fact.stock_bar_1m, bounds
-            where bar_time >= bounds.first and bar_time < bounds.last + 1
+            from fact.stock_bar_1m
+            where bar_time >= %s::date and bar_time < %s::date + 1
             group by market, code, bar_time::date
         )
         select (select count(*) from expected) as eligible,
@@ -91,7 +96,7 @@ def _finalize(
                    or a.total is distinct from a.valid or c.row_count is distinct from a.valid
                    or c.first_bar_time is distinct from a.first_bar or c.last_bar_time is distinct from a.last_bar) as gaps
         """,
-        (start, first, end, last, grid, len(grid)),
+        (first, last, grid, first, last, len(grid)),
     ).fetchone()
     assert validation is not None
     complete = bool(validation["eligible"]) and not (
