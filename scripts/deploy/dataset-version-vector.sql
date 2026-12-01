@@ -72,6 +72,14 @@ from unnest(array[
 ]::text[]) dataset_id
 on conflict (dataset_id) do nothing;
 
+-- Invalidate minute readiness recorded before the daily denominator was versioned.
+update audit.dataset_version_state
+set generation=generation+1,updated_at_utc=clock_timestamp()
+where dataset_id='stock_bar_1m' and not exists (
+    select 1 from audit.dataset_version_dependency
+    where dataset_id='stock_bar_1m' and source_schema='fact' and source_table='stock_daily_1d'
+);
+
 delete from audit.dataset_version_dependency where managed_by='query_read_v3';
 
 insert into audit.dataset_version_dependency(dataset_id,source_schema,source_table,managed_by)
@@ -84,6 +92,7 @@ values
     ('stock_daily_1d','ref','stock','query_read_v3'),
     ('stock_daily_1d','ref','trade_calendar','query_read_v3'),
     ('stock_bar_1m','audit','stock_bar_1m_write_event','query_read_v3'),
+    ('stock_bar_1m','fact','stock_daily_1d','query_read_v3'),
     ('stock_bar_1m','fact','stock_suspension_history','query_read_v3'),
     ('stock_bar_1m','ref','stock','query_read_v3'),
     ('stock_bar_1m','ref','trade_calendar','query_read_v3'),

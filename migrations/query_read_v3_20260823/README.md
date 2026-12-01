@@ -22,6 +22,8 @@ pwsh -File MarketHub/migrations/query_read_v3_20260823/deploy_and_migrate_remote
 5. 执行 `verify`，检查 build state、版本向量、分钟汇总抽样和 API health。
 6. 只有全部通过才 restore freeze。
 
+分钟覆盖按交易日历和日线证券池核对逐市场、证券、交易日的标准分钟键和 OHLCVA，再比对覆盖表。有缺口时维持 `coverage_pending`；核对并修复后重跑同一入口。带 `--start/--end` 的回填只重建指定区间，不能用该区间的成功代替整个数据集的发布校验。月块和发布校验必须对应同一版本；版本变化时退出，不发布新版本。
+
 迁移失败时不要手工补 SQL 或绕过脚本。保留 evidence，先在本目录修复脚本并补测试、commit/push，再用同一入口加 `-ResumeFreezeOwner <失败输出中的 lease>` 重跑。入口会精确校验目标机当前 lease，禁止自动接管其他任务的 freeze。回填按月提交，已完成月份可安全覆盖重建。
 
 ## 单机已部署后的直接入口

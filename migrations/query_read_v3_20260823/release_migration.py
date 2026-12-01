@@ -12,6 +12,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from services.daily_coverage_read_model import build_current_stock_daily_coverage
+from services.dataset_versions import dataset_version_from_state
 from services.minute_coverage_read_model import build_stock_1m_daily_coverage
 
 
@@ -35,7 +36,7 @@ def preflight() -> dict[str, object]:
     with _connect() as connection:
         rows = connection.execute(
             "select name,to_regclass(name) is not null present from unnest(%s::text[]) name order by name",
-            (["fact.stock_daily_1d", "fact.stock_bar_1m", "ref.stock", "ref.trade_calendar"],),
+            (["fact.stock_daily_1d", "fact.stock_bar_1m", "fact.stock_suspension_history", "ref.stock", "ref.trade_calendar"],),
         ).fetchall()
         extension = connection.execute("select extversion from pg_extension where extname='timescaledb'").fetchone()
     missing_tables = [str(row["name"]) for row in rows if not bool(row["present"])]
@@ -57,20 +58,26 @@ def apply(start: date | None = None, end: date | None = None) -> dict[str, objec
             "then rerun this idempotent migration"
         )
     result["stock_1m_coverage"] = build_stock_1m_daily_coverage(start, end)
+    if not result["stock_1m_coverage"]["complete"]:
+        raise RuntimeError("stock 1m coverage is incomplete; repair the gaps before retrying this migration")
     result["verified"] = verify()
     return result
 
 
 def verify() -> dict[str, object]:
     with _connect() as connection:
+        connection.execute("set transaction isolation level repeatable read")
+        versions = connection.execute("select dataset_id,baseline_id,generation from audit.dataset_version_state").fetchall()
+        current = {
+            row["dataset_id"]: dataset_version_from_state(row["dataset_id"], row["baseline_id"], row["generation"])
+            for row in versions
+        }
         states = connection.execute(
             "select dataset_id,dataset_version,status,coverage_ready,complete,row_count,checksum_sha256 from readmodel.dataset_build_state "
-            "where dataset_id in ('stock_daily_1d','stock_bar_1m') order by updated_at_utc desc",
+            "where dataset_id in ('stock_daily_1d','stock_bar_1m') and dataset_version=any(%s::text[])",
+            (list(current.values()),),
         ).fetchall()
-        latest: dict[str, dict[str, object]] = {}
-        for row in states:
-            latest.setdefault(str(row["dataset_id"]), dict(row))
-        versions = connection.execute("select dataset_id,generation from audit.dataset_version_state order by dataset_id").fetchall()
+        latest = {row["dataset_id"]: dict(row) for row in states if current[row["dataset_id"]] == row["dataset_version"]}
         samples = connection.execute(
             "select coverage.market,coverage.code,coverage.trade_date,coverage.row_count,actual.actual_rows "
             "from readmodel.stock_bar_1m_daily_coverage coverage cross join lateral ("
