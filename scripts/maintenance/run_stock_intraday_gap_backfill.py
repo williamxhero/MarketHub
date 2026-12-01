@@ -70,8 +70,16 @@ def request_json(base_url: str, path: str, *, payload: dict | None = None) -> ob
 
 def save_state(path: Path, state: dict) -> None:
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as stream:
+        stream.write(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(tmp, path)
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def record_event(path: Path, event: dict) -> None:
@@ -169,6 +177,18 @@ def select_batch(gaps: list[dict], run_attempts: dict[str, int], size: int) -> l
     return [gap for gap in eligible if str(gap["trade_date"]) == target_date][:size]
 
 
+def unconfirmed_reason(result: dict) -> str | None:
+    detail = result.get("detail_json", {})
+    for batch in detail.get("failed_batches", []):
+        if batch.get("code") == "STOCK_INTRADAY_COMMIT_UNKNOWN":
+            return f"repair commit unconfirmed: xid={batch['xid']}"
+    if "is_base_exception" in detail:
+        return "repair terminated without a confirmed result"
+    if result.get("status") not in {"success", "partial", "failed", "skipped"}:
+        return "repair response lacks a terminal status"
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--api-url", default="http://127.0.0.1:8803")
@@ -193,6 +213,14 @@ def main() -> int:
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {
         "started_at": datetime.now(timezone.utc).isoformat(), "attempts": {}, "total_batches": 0
     }
+    if pending := state.get("unconfirmed_batch"):
+        statuses = batch_statuses(pending["trade_date"], pending["codes"])
+        if not all(statuses.get(key) == "resolved" for key in pending["keys"]):
+            print("deferred: prior stock minute repair remains unconfirmed; reconcile before resubmitting", file=sys.stderr)
+            return 2
+        record_event(events_path, {**pending, "status": "reconciled_by_gap_readback", "verified_by_result": False})
+        del state["unconfirmed_batch"]
+        save_state(state_path, state)
     attempts = state.setdefault("attempts", {})  # lifetime audit, not a permanent retry ban
     run_attempts: dict[str, int] = {}
     start_health = request_json(args.api_url, "/api/health")
@@ -239,10 +267,15 @@ def main() -> int:
             "start_time": f"{trade_date} 09:31:00",
             "end_time": f"{trade_date} 15:00:00",
         }
+        state["unconfirmed_batch"] = {**event, "keys": keys}
+        save_state(state_path, state)
         try:
             result = request_json(args.api_url, "/api/admin/data-repairs", payload={"dataset_id": DATASET, "scope": scope})
             if not isinstance(result, dict):
                 raise RuntimeError("MarketHub returned a non-object repair result")
+            if reason := unconfirmed_reason(result):
+                event["repair_task_id"] = result.get("repair_task_id")
+                raise RuntimeError(reason)
             expected = 240 * len(batch)
             event.update({
                 "repair_task_id": result.get("repair_task_id"),
@@ -266,16 +299,18 @@ def main() -> int:
                 if key not in resolved:
                     run_attempts[key] = run_attempts.get(key, 0) + 1
                     attempts[key] = attempts.get(key, 0) + 1
+            del state["unconfirmed_batch"]
         except Exception as exc:
             event.update({"status": "exception", "error": f"{type(exc).__name__}: {exc}"[:1000], "verified_by_result": False})
-            for key in keys:
-                run_attempts[key] = run_attempts.get(key, 0) + 1
-                attempts[key] = attempts.get(key, 0) + 1
+            state["unconfirmed_batch"].update(event)
+            state["last_stop_reason"] = "unconfirmed_batch"
         state["total_batches"] = int(state.get("total_batches", 0)) + 1
         state["last_event"] = {key: event[key] for key in ("started_at", "trade_date", "status", "verified_by_result")}
         state["updated_at"] = datetime.now(timezone.utc).isoformat()
         record_event(events_path, event)
         save_state(state_path, state)
+        if "unconfirmed_batch" in state:
+            break
     else:
         state["last_stop_reason"] = "max_batches"
     state["last_finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -289,7 +324,7 @@ def main() -> int:
         "unresolved_after": state["unresolved_after"],
         "last_event": state.get("last_event"),
     }))
-    return 0 if state["unresolved_after"] == 0 else 2
+    return 0 if state["unresolved_after"] == 0 and "unconfirmed_batch" not in state else 2
 
 
 if __name__ == "__main__":
