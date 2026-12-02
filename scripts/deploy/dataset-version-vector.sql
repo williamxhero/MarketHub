@@ -159,6 +159,28 @@ begin
 end;
 $$;
 
+-- Existing installations can keep serving the trigger-backed public version
+-- even when the minute ledger is introduced by this bootstrap.
+do $$
+begin
+    if to_regclass('audit.market_data_version_state') is not null and not exists (
+        select 1 from pg_trigger
+        where tgrelid = 'audit.stock_bar_1m_write_event'::regclass
+          and tgname = 'markethub_market_data_version_bump'
+          and not tgisinternal
+    ) then
+        create trigger markethub_market_data_version_bump
+        after insert or update or delete or truncate on audit.stock_bar_1m_write_event
+        for each statement execute function audit.bump_market_data_version();
+
+        -- Retire the public token that may predate committed minute writes.
+        update audit.market_data_version_state
+        set generation = generation + 1, updated_at_utc = clock_timestamp()
+        where singleton = true;
+    end if;
+end;
+$$;
+
 do $$
 declare target regclass;
 begin
