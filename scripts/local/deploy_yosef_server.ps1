@@ -73,16 +73,17 @@ if (-not [string]::IsNullOrWhiteSpace($StockCatalogAuthorityBundle)) {
         }
     }
 }
-$releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+$releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')_$([guid]::NewGuid().ToString('N'))"
 $marketHubCommit = Get-PinnedCommit $marketHubRoot
 $quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot
 $quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot
 $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\', '/')
-$stagingName = "$releaseName-source-$([guid]::NewGuid().ToString('N'))"
+$stagingName = "$releaseName-source"
 $stagingRoot = Join-Path $tempRoot $stagingName
 $archivePath = Join-Path $stagingRoot "$releaseName.tgz"
 $remoteArchive = "/tmp/$releaseName.tgz"
 $remoteStockCatalogBundle = ""
+$stockCatalogBundleSha256 = ""
 New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop | Out-Null
 try {
     foreach ($source in @(
@@ -102,9 +103,11 @@ try {
         "--exclude=runtime", "--exclude=.runtime", "--exclude=.tmp", "--exclude=scratch", "--exclude=tests",
         "-C", $stagingRoot, "MarketHub", "QuoteMux", "QuoteMux_Packages"
     )
+    $archiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($stockCatalogBundlePath) {
         $stagedAuthorityBundle = Join-Path $stagingRoot "stock-catalog-authority.json"
         Copy-Item -LiteralPath $stockCatalogBundlePath -Destination $stagedAuthorityBundle
+        $stockCatalogBundleSha256 = (Get-FileHash -LiteralPath $stagedAuthorityBundle -Algorithm SHA256).Hash.ToLowerInvariant()
         $gateMember = "MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py"
         Invoke-NativeCommand -FilePath "tar.exe" -Arguments @("-xf", $archivePath, "-C", $stagingRoot, $gateMember)
         $localPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -163,7 +166,20 @@ reuse_package_venv_root="${17}"
 stock_catalog_bundle="${18}"
 stock_catalog_run_key="${19}"
 stock_catalog_dirty_base64="${20}"
+archive_sha256="${21}"
+stock_catalog_bundle_sha256="${22}"
+verify_uploaded_file() {
+  local expected="$1" path="$2" actual
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]] ||
+     ! actual="$(sha256sum < "$path")" ||
+     [ "${actual%% *}" != "$expected" ]; then
+    echo "deployment input SHA-256 verification failed: $path" >&2
+    return 65
+  fi
+}
+verify_uploaded_file "$archive_sha256" "$remote_archive"
 if [ -n "$stock_catalog_bundle" ]; then
+  verify_uploaded_file "$stock_catalog_bundle_sha256" "$stock_catalog_bundle"
   # Validate the exact packaged inputs before backups, dependency installation or schema changes.
   tar -xOzf "$remote_archive" MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py |
     python3 -I -B - check-release-inputs \
@@ -343,6 +359,7 @@ test -f "$env_path"
 mkdir -p "$release_root" "$runtime_root"
 tar --no-same-owner -xzf "$remote_archive" -C "$release_root"
 printf '{"market_hub_commit":"%s","quote_mux_commit":"%s","quote_mux_packages_commit":"%s"}\n' "$market_hub_commit" "$quote_mux_commit" "$quote_mux_packages_commit" > "$release_root/release-inputs.json"
+printf '%s\n' "$archive_sha256" > "$release_root/release-archive.sha256"
 find "$release_root/MarketHub" -type f -name '*.sh' -exec chmod 0755 {} +
 rm -rf "$release_root/QuoteMux_Packages/quotemux_packages.egg-info" "$release_root/QuoteMux_Packages/build"
 service_group="$(id -gn "$service_user")"
@@ -1100,7 +1117,7 @@ exit 1
 '@
 $encodedRemoteScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteScript.Replace("`r", "")))
 $captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }
-$encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64'"
+$encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64' '$archiveSha256' '$stockCatalogBundleSha256'"
 if ($LASTEXITCODE -ne 0) {
     throw "远端发布失败"
 }
