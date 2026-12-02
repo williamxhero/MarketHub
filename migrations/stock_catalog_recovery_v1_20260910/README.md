@@ -7,7 +7,11 @@ catalog. It is fail-closed and has four operator-visible gates:
    configured Tushare package venv. The remote side performs only database/API
    reads and writes the JSON bundle to stdout; the controller persists it
    locally.
-2. `release_migration.py preflight` validates the bundle hash, all three
+2. The deploy controller runs `release_migration.py check-release-inputs` from
+   the candidate archive before taking backups, installing packages, or
+   changing the database. It verifies the bundle hash and all three pinned
+   commit identities against the captured bundle and the release input policy.
+   `release_migration.py preflight` then validates the bundle hash, all three
    required authority shard keys and their direct-provider receipts, the
    captured database fingerprint, latest completed trading day, current health
    token, and exact release inputs. Exit code `20` means NO-GO and performs no

@@ -10,11 +10,11 @@ import re
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.request import urlopen
 
-import psycopg
-from psycopg.rows import dict_row
+if TYPE_CHECKING:
+    import psycopg
 
 FORMAT_VERSION = "markethub-stock-authority-bundle-v1"
 APPLY_TOKEN = "SPEC-3-CONTROLLER-APPLY"
@@ -112,7 +112,10 @@ def _canonical_sha256(value: object) -> str:
 
 
 def _load_bundle(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NoGo("unable to read authority bundle JSON") from exc
     if not isinstance(payload, dict):
         raise NoGo("authority bundle must contain an object")
     actual_hash = str(payload.pop("bundle_sha256", ""))
@@ -271,6 +274,9 @@ def _prepare_authority(bundle: dict[str, Any]) -> object:
 
 
 def _connect(*, read_only: bool = False) -> psycopg.Connection[Any]:
+    import psycopg
+    from psycopg.rows import dict_row
+
     connection = psycopg.connect(
         host=os.environ["MARKETHUB_DB_HOST"],
         port=int(os.environ["MARKETHUB_DB_PORT"]),
@@ -368,6 +374,22 @@ def _validate_release_inputs(
             raise NoGo("candidate release-inputs.json is required")
         return {}
     payload = json.loads(args.release_inputs.read_text(encoding="utf-8"))
+    return _validate_release_input_values(
+        payload, _release_commits(args), expected_release_inputs
+    )
+
+
+def _release_commits(args: argparse.Namespace) -> dict[str, str]:
+    return {
+        "market_hub_commit": args.expected_market_hub_commit,
+        "quote_mux_commit": args.expected_quote_mux_commit,
+        "quote_mux_packages_commit": args.expected_quote_mux_packages_commit,
+    }
+
+
+def _validate_release_input_values(
+    payload: object, expected: dict[str, str], expected_release_inputs: object | None
+) -> dict[str, str]:
     if not isinstance(payload, dict) or set(payload) != RELEASE_INPUT_KEYS:
         raise NoGo("release-inputs.json must contain exactly the three commit identities")
     if any(
@@ -390,11 +412,6 @@ def _validate_release_inputs(
                 expected=normalized_expected,
                 actual=payload,
             )
-    expected = {
-        "market_hub_commit": args.expected_market_hub_commit,
-        "quote_mux_commit": args.expected_quote_mux_commit,
-        "quote_mux_packages_commit": args.expected_quote_mux_packages_commit,
-    }
     for key, value in expected.items():
         if value and str(payload.get(key, "")) != value:
             raise NoGo(
@@ -661,16 +678,19 @@ def _apply(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("preflight", "rehearse", "apply", "verify"):
+    for name in ("check-release-inputs", "preflight", "rehearse", "apply", "verify"):
         action = actions.add_parser(name)
         action.add_argument("--bundle", type=Path, required=True)
+        check_inputs = name == "check-release-inputs"
+        action.add_argument("--expected-market-hub-commit", required=check_inputs, default="")
+        action.add_argument("--expected-quote-mux-commit", required=check_inputs, default="")
+        action.add_argument("--expected-quote-mux-packages-commit", required=check_inputs, default="")
+        if check_inputs:
+            continue
         action.add_argument("--run-key", required=name != "preflight", default="")
         action.add_argument("--known-dirty-data-version", action="append", default=[])
         action.add_argument("--health-url", default="")
         action.add_argument("--release-inputs", type=Path)
-        action.add_argument("--expected-market-hub-commit", default="")
-        action.add_argument("--expected-quote-mux-commit", default="")
-        action.add_argument("--expected-quote-mux-packages-commit", default="")
         if name == "apply":
             action.add_argument("--apply-token", required=True)
         if name == "verify":
@@ -682,6 +702,26 @@ def main() -> int:
     args = _parser().parse_args()
     try:
         bundle = _load_bundle(args.bundle)
+        if args.action == "check-release-inputs":
+            captured = bundle.get("release_inputs")
+            if captured is None:
+                raise NoGo("authority bundle release inputs are missing or malformed")
+            pinned = _release_commits(args)
+            release_inputs = _validate_release_input_values(pinned, pinned, captured)
+            print(
+                json.dumps(
+                    {
+                        "decision": "inputs-valid",
+                        "mode": args.action,
+                        "bundle_sha256": bundle["bundle_sha256"],
+                        "release_inputs": release_inputs,
+                        "mutation_performed": False,
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 0
+
         dirty = _dirty_versions(bundle, args.known_dirty_data_version)
         if args.action == "preflight":
             result = {

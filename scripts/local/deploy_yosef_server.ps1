@@ -141,6 +141,15 @@ reuse_package_venv_root="${17}"
 stock_catalog_bundle="${18}"
 stock_catalog_run_key="${19}"
 stock_catalog_dirty_base64="${20}"
+if [ -n "$stock_catalog_bundle" ]; then
+  # Validate the exact packaged inputs before backups, dependency installation or schema changes.
+  tar -xOzf "$remote_archive" MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py |
+    python3 -I -B - check-release-inputs \
+      --bundle "$stock_catalog_bundle" \
+      --expected-market-hub-commit "$market_hub_commit" \
+      --expected-quote-mux-commit "$quote_mux_commit" \
+      --expected-quote-mux-packages-commit "$quote_mux_packages_commit"
+fi
 reader_env_path="$(dirname "$env_path")/quotemux-public-reader.env"
 publisher_env_path="$(dirname "$env_path")/quotemux-futures-partial-publisher.env"
 release_root="$remote_root/releases/$release_name"
