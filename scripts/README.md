@@ -8,6 +8,8 @@
 
 ## 资金流和市场指标同批补数
 
+普通安装和 Linux 发布控制器使用同一组脚本清单，将资金流、市场指标和价格带入口装到 runtime 的 scripts 目录。发布控制器持有共享写锁时安装这些文件。部署失败且允许回退时，现有回退步骤会恢复原 scripts 目录。
+
 在 Linux 上使用安装后的 `run_stock_market_indicators_after_money_flow_backfill.sh`。为每批指定稳定的批次号、相同的起止日期和各自的绝对状态文件路径。两步都使用现有的股票补数写锁。示例从工作区根目录运行，`MARKETHUB_PYTHON` 指向安装器创建的虚拟环境解释器。发布环境使用实际配置的解释器。
 
 ```bash

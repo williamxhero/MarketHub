@@ -581,6 +581,9 @@ if [ "$service_stopped" != 1 ]; then
   fi
   service_stopped=1
 fi
+# Install the release-owned backfill entrypoints while the writer lock is held
+# and the shared scripts backup can still be restored on failure.
+MARKETHUB_RUNTIME_ROOT="$runtime_root" "$runtime_root/.venv/bin/python" -I -B "$release_root/MarketHub/install_markethub.py" --stock-backfill-scripts-only
 run_privileged_migration
 # Complete all release-owned database migrations before the atomic current switch.
 "$runtime_root/.venv/bin/python" "$release_root/MarketHub/migrations/live_stock_bar_v1_20260902/release_migration.py" apply
