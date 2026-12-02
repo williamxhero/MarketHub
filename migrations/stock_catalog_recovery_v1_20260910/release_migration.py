@@ -627,7 +627,10 @@ def _apply(
         freeze_stock_authority_input,
         reconcile_stock_authority_input,
     )
-    from services.stock_catalog_candidate import build_current_stock_catalog_candidate
+    from services.stock_catalog_candidate import (
+        CatalogCandidateRejected,
+        build_current_stock_catalog_candidate,
+    )
     from services.stock_catalog_publication import publish_stock_catalog_candidate
 
     args.mutation_started = True
@@ -647,10 +650,13 @@ def _apply(
         if first_payload[field] != replay_payload[field]:
             raise NoGo("same-run-key reconciliation replay changed evidence", field=field)
     candidate = build_current_stock_catalog_candidate()
-    publication = publish_stock_catalog_candidate(
-        candidate,
-        known_dirty_data_versions=dirty,
-    )
+    try:
+        publication = publish_stock_catalog_candidate(
+            candidate,
+            known_dirty_data_versions=dirty,
+        )
+    except CatalogCandidateRejected as exc:
+        raise NoGo("catalog candidate could not be published", error=str(exc)) from exc
     verification = _verify_database(
         run_key=args.run_key,
         dirty_versions=dirty,
