@@ -17,6 +17,8 @@ RUNTIME_ROOT = Path(os.getenv("MARKETHUB_RUNTIME_ROOT", str(WORKSPACE_ROOT / "ru
 
 
 BASE_SCHEMA_SQL = (
+    # QuoteMux creates futures generation tables before the dataset vector migration.
+    "create schema if not exists audit",
     "create schema if not exists ref",
     "create schema if not exists fact",
     """
