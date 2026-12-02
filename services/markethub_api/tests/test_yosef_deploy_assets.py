@@ -41,14 +41,24 @@ def test_deploy_refreshes_root_owned_storage_governance_entrypoint() -> None:
 
 def test_deploy_restores_previous_current_release_when_new_health_check_fails() -> None:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    rollback = source[source.index("restart_on_exit() {") : source.index("trap restart_on_exit EXIT")]
 
     assert 'previous_current="$(readlink -f "$remote_root/current" 2>/dev/null || true)"' in source
-    assert 'if [ "$current_switched" = 1 ] && [ -n "$previous_current" ]; then' in source
-    assert 'curl -fsS "$health_url" >/dev/null' in source
+    stop_pending = rollback.index('if [ "$service_stop_pending" = 1 ]; then')
+    switched = rollback.index('if [ "$current_switched" = 1 ]; then')
+    candidate_stop = rollback.index('if ! stop_api;', switched)
+    restore_pointer = rollback.index('mv -Tf "$remote_root/current.next" "$remote_root/current"')
+    restore_env = rollback.index('publish_runtime_env "$env_backup" "$env_path"')
+    start_old_service = rollback.index('systemctl start "$service_name.service"')
+    old_health = rollback.index('health_readback "$(basename "$previous_current")"')
+    assert stop_pending < switched < candidate_stop < restore_pointer < restore_env < start_old_service < old_health
+    assert "\n    return\n  fi" in rollback[stop_pending:switched]
+    assert "\n      return\n    fi" in rollback[candidate_stop:restore_pointer]
     assert "'$ServiceUser' '$HealthUrl'" in source
-    assert 'shared_backup="/tmp/${service_name}-${release_name}.shared.bak"' in source
-    assert 'rm -rf "$runtime_root/scripts" "$runtime_root/publisher"' in source
-    assert 'markethub-storage-governance; else sudo -n rm -f' in source
+    assert 'backup_root="$(mktemp -d /tmp/markethub-deploy-backup.XXXXXX)"' in source
+    assert 'shared_backup="$backup_root/shared"' in source
+    assert 'rm -rf "$runtime_root/scripts" "$runtime_root/publisher"' in rollback
+    assert 'markethub-storage-governance; else sudo -n rm -f' in rollback
 
 
 def test_deploy_accepts_a_pinned_quotemux_worktree_and_records_release_inputs() -> None:
@@ -61,6 +71,10 @@ def test_deploy_accepts_a_pinned_quotemux_worktree_and_records_release_inputs() 
     assert 'Copy-Item -LiteralPath $quoteMuxRoot' not in source
     assert 'release-inputs.json' in source
     assert "'$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit'" in source
+    local_gate = source.index('"check-release-inputs",')
+    assert source.index('"-xf", $archivePath, "-C", $stagingRoot, $gateMember') < local_gate
+    assert local_gate < source.index('& ssh $HostName "id -un"') < source.index('-FilePath "scp"')
+    assert '-FilePath "scp" -Arguments @($stagedAuthorityBundle,' in source
 
 
 def test_partial_runbook_has_explicit_stages_and_deploy_never_publishes_data() -> None:
@@ -78,12 +92,14 @@ def test_deploy_drains_then_stops_before_migration_creates_required_reader_env()
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
     capture_drain = source.index('capture_drain_deadline=')
-    controlled_stop = source.index('if [ "$service_stopped" != 1 ]; then', capture_drain)
+    controlled_stop = source.index("\nstop_api\n", capture_drain)
+    post_stop_drain = source.index("capture_post_stop_deadline=", controlled_stop)
+    bootstrap = source.index('/scripts/deploy/bootstrap_database.py"', post_stop_drain)
     migration_run = source.index('run_privileged_migration\n#')
     switch = source.index('ln -sfn "$release_root" "$remote_root/current.next"')
 
     assert 'run_privileged_migration() {' in source
-    assert capture_drain < controlled_stop < migration_run < switch
+    assert capture_drain < controlled_stop < post_stop_drain < bootstrap < migration_run < switch
     assert 'MARKETHUB_QUOTEMUX_FUTURES_PARTIAL_SKIP_HEALTH_SNAPSHOT=1' in source
     assert 'EnvironmentFile=$reader_env_path' in source
     assert 'EnvironmentFile=-$reader_env_path' not in source
@@ -97,11 +113,13 @@ def test_deploy_drains_then_stops_before_migration_creates_required_reader_env()
 def test_authorized_capture_stop_skips_old_service_health_check_before_migration() -> None:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
-    old_health_check = source.index('curl -fsS "$health_url" >/dev/null\n  if ! sudo -n systemctl stop')
-    migration_run = source.index('run_privileged_migration\n#')
-
-    assert 'if [ "$service_stopped" != 1 ]; then\n  curl -fsS "$health_url" >/dev/null' in source
-    assert old_health_check < migration_run
+    capture_drain = source.index("capture_drain_deadline=")
+    authorized = source.index("operator-authorized controlled service stop begins", capture_drain)
+    controlled_stop = source.index("\nstop_api\n", capture_drain)
+    health_condition = source.index('if [ "$capture_reconcile_status" = 0 ]; then\n', authorized)
+    assert 'break\n' in source[authorized:health_condition]
+    assert "health_readback" not in source[authorized:health_condition]
+    assert 'health_readback "$(basename "$previous_current")"' in source[health_condition:controlled_stop]
 
 
 def test_deploy_peer_migration_never_requires_or_persists_admin_password() -> None:
@@ -117,7 +135,9 @@ def test_deploy_peer_migration_never_requires_or_persists_admin_password() -> No
     assert 'cp -a "$release_root/QuoteMux/src/quotemux" "$migration_stage/code/quotemux"' in source
     assert 'install -m 0644 "$release_root/MarketHub/migrations/quotemux_futures_partial_v1_20260826/release_migration.py" "$migration_stage/code/release_migration.py"' in source
     assert 'PYTHONPATH="$migration_stage/code"' in source
-    assert '"$runtime_root/.venv/bin/python" "$migration_stage/code/release_migration.py"' in source
+    assert 'release_venv="$runtime_root/release_venvs/$release_name"' in source
+    assert 'release_python="$release_venv/bin/python"' in source
+    assert '"$release_python" "$migration_stage/code/release_migration.py"' in source
     assert 'install -o "$service_user" -g "$service_group" -m 0600 "$publisher_stage" "$publisher_target_stage"' in source
     assert 'mv -Tf "$reader_target_stage" "$reader_env_path"' in source
     assert 'test "$(stat -c %U "$reader_env_path")" = "$service_user"' in source
@@ -132,13 +152,17 @@ def test_deploy_waits_for_live_capture_locks_without_overriding_them() -> None:
     assert 'if [ "$capture_reconcile_status" != 20 ]; then' in source
     assert 'active QuoteMux capture locks did not drain within ${capture_drain_timeout_seconds}s; keeping old release active' in source
     assert 'sleep "$capture_drain_retry_seconds"' in source
-    assert 'return "$capture_reconcile_status"' not in source
-    assert 'reconcile_capture_once' not in source
-    assert source.count('from quotemux.store import reconcile_stale_capture_runs') == 2
-    assert source.count('if [ "$capture_reconcile_status" = 0 ]; then') == 2
     assert '${capture_drain_deadline:=$SECONDS}' in source
     assert '${capture_post_stop_deadline:=$((SECONDS + capture_drain_timeout_seconds))}' in source
-    default_capture_gate = source[source.index('capture_drain_deadline='):source.index('if [ "$allow_capture_drain_service_stop" != 1 ]; then')]
+    reconcile = "from quotemux.store import reconcile_stale_capture_runs"
+    before, after = source[source.index("capture_drain_deadline="):].split("\nstop_api\n", 1)
+    assert reconcile in before and reconcile in after
+    assert 'if [ "$capture_reconcile_status" = 0 ]; then break; fi' in before
+    assert 'if [ "$capture_reconcile_status" = 0 ]; then break; fi' in after
+    pending_owner = source.index('pending_owner="$runtime_root/data-update/pending-due-owner"')
+    owner_rejection = source.index("previous due capture outcome is unverified", pending_owner)
+    assert "exit 75" in source[owner_rejection:source.index("capture_drain_deadline=")]
+    default_capture_gate = before[: before.index('if [ "$allow_capture_drain_service_stop" != 1 ]; then')]
     assert 'systemctl kill' not in default_capture_gate
     assert 'systemctl stop' not in default_capture_gate
 
@@ -151,7 +175,9 @@ def test_deploy_requires_explicit_authorization_before_stopping_for_capture_drai
     assert '$captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }' in source
     assert 'if [ "$allow_capture_drain_service_stop" != 1 ]; then' in source
     assert 'operator-authorized controlled service stop begins' in source
-    assert 'if ! sudo -n systemctl stop "$service_name.service"; then' in source
+    safe_stop = source[source.index("stop_api() {"):source.index("publish_runtime_env() {")]
+    assert 'stop_markethub_service.py" "$service_name.service" || return 1' in safe_stop
+    assert 'service_stopped=1' in safe_stop
     assert 'capture locks persisted after controlled service stop; restoring old release' in source
     maintenance_gate = source[source.index('capture drain timeout reached'):source.index('run_privileged_migration\n#')]
     assert 'systemctl kill' not in maintenance_gate
@@ -185,8 +211,9 @@ def test_runner_arguments_match_real_quotemux_cli_contract() -> None:
     assert "--manifest" not in importer.stdout + partial.stdout
 
 
-def test_stock_smoke_uses_the_health_discovered_required_data_version() -> None:
-    from main import app
+def test_stock_smoke_uses_the_health_discovered_required_data_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from app import app
 
     parameters = app.openapi()["paths"]["/api/stocks/quotes"]["get"]["parameters"]
     data_version = next(parameter for parameter in parameters if parameter["name"] == "data_version")
@@ -214,5 +241,5 @@ def test_live_bar_recovery_unit_uses_worker_cli_without_shell_json() -> None:
 
     assert "Environment=QUOTEMUX_RUNTIME_ROOT=$runtime_root" in recovery_service
     assert "Environment=QUOTEMUX_RUNTIME_ROOT=$runtime_root/runtime" not in recovery_service
-    assert 'ExecStart=$runtime_root/.venv/bin/python -m quotemux.live_bars_worker --recover' in recovery_service
+    assert 'ExecStart=$release_python -m quotemux.live_bars_worker --recover' in recovery_service
     assert 'printf "{\\"action\\":\\"recover\\"}' not in recovery_service
