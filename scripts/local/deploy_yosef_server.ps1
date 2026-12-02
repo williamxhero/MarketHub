@@ -1,25 +1,36 @@
+[CmdletBinding(DefaultParameterSetName = "Deploy")]
 param(
-    [Parameter(Mandatory = $true)][string]$HostName,
-    [Parameter(Mandatory = $true)][string]$RemoteRoot,
-    [Parameter(Mandatory = $true)][string]$RemoteRuntimeRoot,
-    [Parameter(Mandatory = $true)][string]$RemoteEnvPath,
-    [Parameter(Mandatory = $true)][string]$ServiceName,
-    [Parameter(Mandatory = $true)][string]$HealthUrl,
-    [string]$ServiceUser = "",
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$HostName,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteRoot,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteRuntimeRoot,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteEnvPath,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$ServiceName,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$HealthUrl,
+    [Parameter(ParameterSetName = "Deploy")][string]$ServiceUser = "",
     [string]$QuoteMuxSourceRoot = "",
     [string]$QuoteMuxPackagesSourceRoot = "",
-    [ValidateSet("peer", "env")][string]$PrivilegedMigrationMode = "peer",
-    [string]$PrivilegedMigrationEnvPath = "/data/markethub/env/quotemux-futures-partial-migration.env",
-    [string]$ReusePackageVenvRoot = "",
-    [ValidateRange(30, 1800)][int]$CaptureDrainTimeoutSeconds = 300,
-    [ValidateRange(1, 60)][int]$CaptureDrainRetrySeconds = 10,
-    [switch]$AllowCaptureDrainServiceStop,
-    [string]$StockCatalogAuthorityBundle = "",
-    [string]$StockCatalogRunKey = "",
-    [string[]]$StockCatalogKnownDirtyDataVersion = @()
+    [Parameter(ParameterSetName = "Deploy")][ValidateSet("peer", "env")][string]$PrivilegedMigrationMode = "peer",
+    [Parameter(ParameterSetName = "Deploy")][string]$PrivilegedMigrationEnvPath = "/data/markethub/env/quotemux-futures-partial-migration.env",
+    [Parameter(ParameterSetName = "Deploy")][string]$ReusePackageVenvRoot = "",
+    [Parameter(ParameterSetName = "Deploy")][ValidateRange(30, 1800)][int]$CaptureDrainTimeoutSeconds = 300,
+    [Parameter(ParameterSetName = "Deploy")][ValidateRange(1, 60)][int]$CaptureDrainRetrySeconds = 10,
+    [Parameter(ParameterSetName = "Deploy")][switch]$AllowCaptureDrainServiceStop,
+    [Parameter(ParameterSetName = "Deploy")][string]$StockCatalogAuthorityBundle = "",
+    [Parameter(ParameterSetName = "Deploy")][string]$StockCatalogRunKey = "",
+    [Parameter(ParameterSetName = "Deploy")][string[]]$StockCatalogKnownDirtyDataVersion = @(),
+    [Parameter(Mandatory = $true, ParameterSetName = "PrepareArchive")][string]$PrepareReleaseArchivePath,
+    [Parameter(ParameterSetName = "Deploy")][string]$ReleaseArchivePath = "",
+    [Parameter(ParameterSetName = "Deploy")][string]$ExpectedReleaseArchiveSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($ReleaseArchivePath -and $ExpectedReleaseArchiveSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+    throw "ReleaseArchivePath requires ExpectedReleaseArchiveSha256 (64 hexadecimal characters)"
+}
+if ($ExpectedReleaseArchiveSha256 -and -not $ReleaseArchivePath) {
+    throw "ExpectedReleaseArchiveSha256 requires ReleaseArchivePath"
+}
 
 function Invoke-NativeCommand {
     param([Parameter(Mandatory = $true)][string]$FilePath, [Parameter(Mandatory = $true)][string[]]$Arguments)
@@ -104,13 +115,43 @@ try {
         "-C", $stagingRoot, "MarketHub", "QuoteMux", "QuoteMux_Packages"
     )
     $archiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($PSCmdlet.ParameterSetName -eq "PrepareArchive") {
+        $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrepareReleaseArchivePath)
+        [IO.File]::Copy($archivePath, $destination)
+        [ordered]@{
+            archive_path = $destination
+            archive_sha256 = $archiveSha256
+            release_inputs = [ordered]@{
+                market_hub_commit = $marketHubCommit
+                quote_mux_commit = $quoteMuxCommit
+                quote_mux_packages_commit = $quoteMuxPackagesCommit
+            }
+        } | ConvertTo-Json -Depth 3
+        return
+    }
+    if ($ReleaseArchivePath -or $stockCatalogBundlePath) {
+        $localPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    }
+    if ($ReleaseArchivePath) {
+        $preparedArchive = Join-Path $stagingRoot "prepared-release.tgz"
+        Copy-Item -LiteralPath $ReleaseArchivePath -Destination $preparedArchive
+        $preparedSha256 = (Get-FileHash -LiteralPath $preparedArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($preparedSha256 -cne $ExpectedReleaseArchiveSha256.ToLowerInvariant()) {
+            throw "Prepared release archive SHA-256 does not match ExpectedReleaseArchiveSha256"
+        }
+        Invoke-NativeCommand -FilePath $localPython -Arguments @(
+            "-I", "-B", (Join-Path $stagingRoot "MarketHub/scripts/local/verify_release_archive.py"),
+            $archivePath, $preparedArchive
+        )
+        $archivePath = $preparedArchive
+        $archiveSha256 = $preparedSha256
+    }
     if ($stockCatalogBundlePath) {
         $stagedAuthorityBundle = Join-Path $stagingRoot "stock-catalog-authority.json"
         Copy-Item -LiteralPath $stockCatalogBundlePath -Destination $stagedAuthorityBundle
         $stockCatalogBundleSha256 = (Get-FileHash -LiteralPath $stagedAuthorityBundle -Algorithm SHA256).Hash.ToLowerInvariant()
         $gateMember = "MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py"
         Invoke-NativeCommand -FilePath "tar.exe" -Arguments @("-xf", $archivePath, "-C", $stagingRoot, $gateMember)
-        $localPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         Invoke-NativeCommand -FilePath $localPython -Arguments @(
             "-I", "-B", (Join-Path $stagingRoot $gateMember), "check-release-inputs",
             "--bundle", $stagedAuthorityBundle,
