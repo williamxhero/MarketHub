@@ -412,7 +412,7 @@ resolve_deployment_locks() {
   done
 }
 acquire_deployment_locks() {
-  local deadline remaining lock_path
+  local deadline remaining lock_path pending_owner
   mkdir -p -- "$(dirname "$global_update_lock_path")" "$(dirname "$maintenance_lock_path")"
   for lock_path in "$global_update_lock_path" "$maintenance_lock_path"; do
     if { [ -e "$lock_path" ] || [ -L "$lock_path" ]; } && ! [ -f "$lock_path" ]; then
@@ -441,6 +441,12 @@ acquire_deployment_locks() {
   if ! [ "$global_update_lock_path" -ef /proc/$$/fd/7 ] ||
      ! [ "$maintenance_lock_path" -ef /proc/$$/fd/8 ]; then
     echo "a deployment lock file was replaced while waiting" >&2
+    exit 75
+  fi
+  pending_owner="$runtime_root/data-update/pending-due-owner"
+  if { [ -d "$(dirname "$pending_owner")" ] && ! [ -x "$(dirname "$pending_owner")" ]; } ||
+     [ -e "$pending_owner" ] || [ -L "$pending_owner" ]; then
+    echo "previous due capture outcome is unverified; deployment will not stop the service" >&2
     exit 75
   fi
 }

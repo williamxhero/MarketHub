@@ -155,7 +155,7 @@ def test_required_capture_retries_after_a_failed_snapshot(tmp_path: Path) -> Non
         "  esac\n"
         "done\n"
         "if [[ \"$url\" == */api/health ]]; then printf '{}\\n'; exit 0; fi\n"
-        "if [[ \"$url\" == */api/admin/capture-runs* ]]; then printf '%s\\n' '[]'; exit 0; fi\n"
+        "if [[ \"$url\" == */api/admin/capture/run-due ]]; then printf '%s\\n' '[]' > \"$output\"; exit 0; fi\n"
         "count_file=\"$FAKE_CURL_COUNT\"\n"
         "count=0; [ -f \"$count_file\" ] && count=$(cat \"$count_file\")\n"
         "count=$((count + 1)); printf '%s' \"$count\" > \"$count_file\"\n"
@@ -166,9 +166,8 @@ def test_required_capture_retries_after_a_failed_snapshot(tmp_path: Path) -> Non
     health = tmp_path / "health.sh"
     health.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     health.chmod(0o755)
-    reconcile = tmp_path / "reconcile.sh"
-    reconcile.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-    reconcile.chmod(0o755)
+    reconcile = tmp_path / "reconcile.py"
+    reconcile.write_text("raise SystemExit(0)\n", encoding="utf-8")
     environment = dict(os.environ)
     environment.update({
         "PATH": f"{fake_bin}{os.pathsep}{environment['PATH']}",
@@ -229,7 +228,7 @@ def _pipeline_harness(tmp_path: Path, *, stock_daily_status: str, health_exit_co
     capture = tmp_path / "capture.sh"
     health = tmp_path / "health.sh"
     publisher = tmp_path / "publisher.py"
-    reconcile = tmp_path / "reconcile.sh"
+    reconcile = tmp_path / "reconcile.py"
     payload_path = tmp_path / "latest.json"
     report = {
         "status": "unhealthy",
@@ -255,7 +254,7 @@ def _pipeline_harness(tmp_path: Path, *, stock_daily_status: str, health_exit_co
         encoding="utf-8",
     )
     publisher.write_text(f'from pathlib import Path\nPath(r"{log_path}").open("a").write("publish\\n")\n', encoding="utf-8")
-    reconcile.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    reconcile.write_text("raise SystemExit(0)\n", encoding="utf-8")
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     curl = fake_bin / "curl"
@@ -275,7 +274,7 @@ def _pipeline_harness(tmp_path: Path, *, stock_daily_status: str, health_exit_co
         encoding="utf-8",
     )
     curl.chmod(0o755)
-    for script in (capture, health, reconcile):
+    for script in (capture, health):
         script.chmod(0o755)
     environment = dict(os.environ)
     environment.update({

@@ -35,7 +35,7 @@ log() {
 }
 
 preprocess() {
-    mkdir -p "$RESULT_DIR" "$LOG_ROOT"
+    mkdir -p "$RESULT_DIR"
     test -x "$MARKETHUB_PYTHON"
     curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "$MARKETHUB_BASE_URL/api/health" >/dev/null
 }
@@ -185,4 +185,5 @@ main() {
     log "完成每日数据更新 result=$RESULT_PATH"
 }
 
+mkdir -p -- "$LOG_ROOT"
 main 2>&1 | tee -a "$LOG_PATH"
