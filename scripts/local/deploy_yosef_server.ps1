@@ -385,8 +385,8 @@ PY
 set -a
 . "$candidate_env"
 set +a
-resolve_maintenance_lock() {
-  local configured_runtime configured_lock
+resolve_deployment_locks() {
+  local configured_runtime lock_path
   configured_runtime="${MARKETHUB_RUNTIME_ROOT:-}"
   case "$configured_runtime" in
     /*) ;;
@@ -399,24 +399,53 @@ resolve_maintenance_lock() {
     echo "MARKETHUB_RUNTIME_ROOT does not match the deployment runtime root" >&2
     exit 64
   fi
-  configured_lock="${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-}"
-  if [ -n "$configured_lock" ]; then
-    case "$configured_lock" in
+  maintenance_lock_path="${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-$configured_runtime/audit/stock-bar-maintenance.lock}"
+  global_update_lock_path="${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$configured_runtime/locks/global-data-update.lock}"
+  for lock_path in "$global_update_lock_path" "$maintenance_lock_path"; do
+    case "$lock_path" in
       /*) ;;
-      *) echo "MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK must be an absolute file path" >&2; exit 64 ;;
+      *) echo "deployment lock must be an absolute file path: $lock_path" >&2; exit 64 ;;
     esac
-    case "$configured_lock" in
-      */) echo "MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK must not end with a slash" >&2; exit 64 ;;
+    case "$lock_path" in
+      */) echo "deployment lock must not end with a slash: $lock_path" >&2; exit 64 ;;
     esac
-    maintenance_lock_path="$configured_lock"
-  else
-    maintenance_lock_path="$configured_runtime/audit/stock-bar-maintenance.lock"
+  done
+}
+acquire_deployment_locks() {
+  local deadline remaining lock_path
+  mkdir -p -- "$(dirname "$global_update_lock_path")" "$(dirname "$maintenance_lock_path")"
+  for lock_path in "$global_update_lock_path" "$maintenance_lock_path"; do
+    if { [ -e "$lock_path" ] || [ -L "$lock_path" ]; } && ! [ -f "$lock_path" ]; then
+      echo "deployment lock is not a regular file: $lock_path" >&2
+      exit 64
+    fi
+  done
+  exec 7>>"$global_update_lock_path"
+  exec 8>>"$maintenance_lock_path"
+  if [ /proc/$$/fd/7 -ef /proc/$$/fd/8 ]; then
+    echo "global update and stock-bar maintenance locks resolve to the same file" >&2
+    exit 64
+  fi
+  # A global update may still need the maintenance lock while it drains.
+  deadline=$((SECONDS + capture_drain_timeout_seconds))
+  if ! flock -w "$capture_drain_timeout_seconds" -x 7; then
+    echo "global data update is still active or its lock is unavailable" >&2
+    exit 75
+  fi
+  remaining=$((deadline - SECONDS))
+  if [ "$remaining" -lt 0 ]; then remaining=0; fi
+  if ! flock -w "$remaining" -x 8; then
+    echo "stock-bar maintenance is still active or its lock is unavailable" >&2
+    exit 75
+  fi
+  if ! [ "$global_update_lock_path" -ef /proc/$$/fd/7 ] ||
+     ! [ "$maintenance_lock_path" -ef /proc/$$/fd/8 ]; then
+    echo "a deployment lock file was replaced while waiting" >&2
+    exit 75
   fi
 }
-resolve_maintenance_lock
-mkdir -p -- "$(dirname "$maintenance_lock_path")"
-exec 8>>"$maintenance_lock_path"
-flock -x 8 || { echo "unable to acquire stock-bar maintenance writer lock" >&2; exit 75; }
+resolve_deployment_locks
+acquire_deployment_locks
 if [ "$(readlink -f "$remote_root/current" 2>/dev/null || true)" != "$previous_current" ] ||
    ! cmp -s -- "$env_backup" "$env_path"; then
   echo "the live release or environment changed during staging" >&2
@@ -437,8 +466,6 @@ if [ -n "$reuse_package_venv_root" ]; then
   export QUOTEMUX_RUNTIME_INSTALL_NO_DEPS=true
 fi
 export PYTHONPATH="$release_root/MarketHub/services/markethub_api:$release_root/QuoteMux/src:$release_root/MarketHub/services/markethub_api/src"
-mkdir -p "$runtime_root/type=cache"
-sudo -n chown -R "$(id -un):$(id -gn)" "$runtime_root/type=cache" || true
 mkdir -p -- "$package_venv_root"
 "$release_python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
 "$release_python" -m pip check
@@ -669,6 +696,8 @@ while true; do
   fi
   sleep "$capture_drain_retry_seconds"
 done
+mkdir -p "$runtime_root/type=cache"
+sudo -n chown -R "$(id -un):$(id -gn)" "$runtime_root/type=cache" || true
 "$release_python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py"
 # Install the release-owned backfill entrypoints while the writer lock is held
 # and the shared scripts backup can still be restored on failure.

@@ -21,6 +21,13 @@ from uuid import uuid4
 RECEIPT_VERSION = 1
 BATCH_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 LOCK_BUSY_RESPONSE = b"shared-lock-busy\n"
+BATCH_ENV_OPTIONS = (
+    ("--batch-id", "MARKETHUB_STOCK_BACKFILL_BATCH_ID"),
+    ("--start-date", "MARKETHUB_STOCK_BACKFILL_BATCH_START_DATE"),
+    ("--end-date", "MARKETHUB_STOCK_BACKFILL_BATCH_END_DATE"),
+    ("--money-flow-state", "MARKETHUB_STOCK_BACKFILL_BATCH_MONEY_FLOW_STATE_PATH"),
+    ("--market-indicators-state", "MARKETHUB_STOCK_BACKFILL_BATCH_MARKET_INDICATORS_STATE_PATH"),
+)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 PENDING = "pending"
@@ -60,7 +67,8 @@ def _arguments() -> argparse.Namespace:
         epilog=(
             "Supply the same ID and arguments to read a completed batch or resume after a "
             "confirmed money-flow success. A failed or unconfirmed worker needs reconciliation "
-            "before any new dispatch."
+            "before any new dispatch. With no arguments, a service may set all five "
+            "MARKETHUB_STOCK_BACKFILL_BATCH_* variables."
         ),
         allow_abbrev=False,
     )
@@ -69,7 +77,15 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--end-date", type=_date, required=True)
     parser.add_argument("--money-flow-state", required=True, help="absolute state file path")
     parser.add_argument("--market-indicators-state", required=True, help="absolute state file path")
-    return parser.parse_args()
+    argv = sys.argv[1:]
+    if not argv:
+        values = [(option, key, os.environ.get(key)) for option, key in BATCH_ENV_OPTIONS]
+        if any(value is not None for _, _, value in values):
+            missing = [key for _, key, value in values if value is None or not value.strip()]
+            if missing:
+                parser.error("set these required batch environment variables\n" + ", ".join(missing))
+            argv = [f"{option}={value}" for option, _, value in values]
+    return parser.parse_args(argv)
 
 
 def _file_path(value: str) -> Path:

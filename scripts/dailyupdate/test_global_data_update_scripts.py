@@ -67,12 +67,16 @@ def test_health_gated_update_does_not_wait_on_an_intraday_run(tmp_path: Path) ->
     assert log_path.read_text(encoding="utf-8").splitlines() == ["capture", "health", "publish"]
 
 
-def test_intraday_script_repairs_calendar_before_acquiring_global_lock() -> None:
+def test_intraday_script_repairs_calendar_under_the_global_lock_before_minute_capture() -> None:
     source = (SCRIPT_DIR / "stock-intraday-capture-with-health.sh").read_text(encoding="utf-8")
 
     assert "calendar_preflight=started" in source
     assert "/api/admin/capture-runs/$MARKETHUB_CALENDAR_CAPTURE_CAPABILITY" in source
-    assert source.index("calendar_preflight=started") < source.index('exec 9>"$MARKETHUB_LOCK_PATH"')
+    assert (
+        source.index('flock -w "$MARKETHUB_LOCK_TIMEOUT_SECONDS" 9')
+        < source.index("calendar_preflight=started")
+        < source.index("intraday_capture=started capability_id=stocks.quotes.intraday")
+    )
 
 
 def test_stock_intraday_task_contract_targets_capture_script_after_close() -> None:

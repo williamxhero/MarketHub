@@ -41,10 +41,15 @@ fi
 mkdir -p "$RESULT_ROOT" "$LOG_ROOT" "$(dirname "$MARKETHUB_LOCK_PATH")"
 test -x "$MARKETHUB_PYTHON"
 
+exec 9>>"$MARKETHUB_LOCK_PATH"
+if ! flock -w "$MARKETHUB_LOCK_TIMEOUT_SECONDS" 9; then
+    log "intraday_capture=failed reason=global_update_lock_timeout timeout_seconds=$MARKETHUB_LOCK_TIMEOUT_SECONDS"
+    exit 75
+fi
+trap 'flock -u 9 || true' EXIT
+
 # A frozen data-version read refuses to use an incomplete calendar. Repair the
-# calendar before starting the long intraday run, while no global update lock is
-# held. This keeps a calendar outage fail-fast and prevents thousands of
-# identical provider failures from being recorded as minute gaps.
+# calendar before the long intraday run, under the same lock as that run.
 calendar_result_path="$RESULT_ROOT/${RUN_ID}.calendar.json"
 log "calendar_preflight=started capability_id=$MARKETHUB_CALENDAR_CAPTURE_CAPABILITY"
 if curl --fail --silent --show-error --connect-timeout 10 --max-time "$MARKETHUB_CALENDAR_PREFLIGHT_TIMEOUT_SECONDS" \
@@ -73,13 +78,6 @@ then
     exit 1
 fi
 log "calendar_preflight=completed result=$calendar_result_path"
-
-exec 9>"$MARKETHUB_LOCK_PATH"
-if ! flock -w "$MARKETHUB_LOCK_TIMEOUT_SECONDS" 9; then
-    log "intraday_capture=failed reason=global_update_lock_timeout timeout_seconds=$MARKETHUB_LOCK_TIMEOUT_SECONDS"
-    exit 75
-fi
-trap 'flock -u 9 || true' EXIT
 
 curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
     "$MARKETHUB_BASE_URL/api/health" >/dev/null
