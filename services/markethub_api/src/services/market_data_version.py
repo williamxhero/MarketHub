@@ -3,8 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from fastapi import HTTPException
+from psycopg import Connection
 
 from quotemux.infra.db.client import query_dataframe
 
@@ -111,9 +114,8 @@ def market_data_base_version_from_state(
     return f"mhf-v1-{hashlib.sha256(encoded).hexdigest()}"
 
 
-def _compute_market_data_version() -> str:
-    frame = query_dataframe(_VERSION_QUERY)
-    if len(frame.index) != 13:
+def _market_data_version_from_facts(rows: Sequence[Mapping[str, object]]) -> str:
+    if len(rows) != 13:
         return ""
     sources = [
         {
@@ -122,7 +124,7 @@ def _compute_market_data_version() -> str:
             "watermark": str(row["watermark"]),
             "mutation": str(row["mutation"]),
         }
-        for _, row in frame.iterrows()
+        for row in rows
     ]
     fingerprint = {
         "contract": "markethub-market-facts-v1",
@@ -141,14 +143,33 @@ def _current_market_data_base_version() -> str:
         return state_version
     # Backward-compatible bootstrap fallback. Production deployment installs
     # the trigger-backed state before switching the release symlink.
-    return _compute_market_data_version()
+    return _market_data_version_from_facts(query_dataframe(_VERSION_QUERY).to_dict("records"))
 
 
-def market_data_version_for_stock_catalog(catalog_version: str) -> str:
+def market_data_version_for_stock_catalog(
+    catalog_version: str,
+    *,
+    connection: Connection[dict[str, Any]] | None = None,
+) -> str:
     """Bind the public health token to both market facts and catalog content."""
-    base_version = _current_market_data_base_version()
-    if base_version == "" or catalog_version == "":
-        return ""
+    if connection is None:
+        base_version = _current_market_data_base_version()
+    else:
+        # Read the generation after publication DDL, which can advance it in this transaction.
+        base_version = ""
+        state_table = connection.execute(
+            "select to_regclass('audit.market_data_version_state') as relation"
+        ).fetchone()
+        if state_table and state_table["relation"]:
+            state = connection.execute(_VERSION_STATE_QUERY).fetchone()
+            if state is not None:
+                base_version = market_data_base_version_from_state(
+                    str(state["baseline_id"]),
+                    int(state["generation"]),
+                    os.getenv("QUOTEMUX_ADJUSTMENT_BASE_DATE", "").strip(),
+                )
+        if not base_version:
+            base_version = _market_data_version_from_facts(connection.execute(_VERSION_QUERY).fetchall())
     return market_data_version_for_stock_catalog_base(base_version, catalog_version)
 
 

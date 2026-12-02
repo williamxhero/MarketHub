@@ -627,7 +627,6 @@ def _apply(
         freeze_stock_authority_input,
         reconcile_stock_authority_input,
     )
-    from services.market_data_version import market_data_version_for_stock_catalog
     from services.stock_catalog_candidate import build_current_stock_catalog_candidate
     from services.stock_catalog_publication import publish_stock_catalog_candidate
 
@@ -648,18 +647,14 @@ def _apply(
         if first_payload[field] != replay_payload[field]:
             raise NoGo("same-run-key reconciliation replay changed evidence", field=field)
     candidate = build_current_stock_catalog_candidate()
-    data_version = market_data_version_for_stock_catalog(candidate.version)
-    if not DATA_VERSION.fullmatch(data_version):
-        raise NoGo("catalog candidate could not mint a valid data_version")
     publication = publish_stock_catalog_candidate(
         candidate,
-        data_version=data_version,
         known_dirty_data_versions=dirty,
     )
     verification = _verify_database(
         run_key=args.run_key,
         dirty_versions=dirty,
-        expected_data_version=data_version,
+        expected_data_version=publication.data_version,
         expected_input_id=authority.input_id,
         expected_input_sha256=authority.content_sha256,
     )

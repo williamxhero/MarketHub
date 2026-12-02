@@ -235,14 +235,8 @@ def refresh_stock_catalog_publication(
     except CatalogCandidateRejected as error:
         _record_candidate_rejection(str(error), connection_factory=publication_factory)
         raise
-    from services.market_data_version import market_data_version_for_stock_catalog
-
-    data_version = market_data_version_for_stock_catalog(candidate.version)
-    if data_version == "":
-        raise CatalogCandidateRejected("current market facts cannot mint a catalog data_version")
     return publish_stock_catalog_candidate(
         candidate,
-        data_version=data_version,
         connection_factory=publication_factory,
     )
 
@@ -405,10 +399,19 @@ def _catalog_item_values(candidate: StockCatalogCandidate) -> list[tuple[object,
     ]
 
 
+def _validated_publication_data_version(data_version: str, dirty_versions: tuple[str, ...]) -> str:
+    normalized = data_version.strip()
+    if normalized == "":
+        raise CatalogCandidateRejected("published market data_version is required")
+    if normalized in dirty_versions:
+        raise CatalogCandidateRejected("a quarantined data_version cannot become current")
+    return normalized
+
+
 def publish_stock_catalog_candidate(
     candidate: StockCatalogCandidate,
     *,
-    data_version: str,
+    data_version: str | None = None,
     known_dirty_data_versions: Iterable[str] = (KNOWN_DIRTY_DATA_VERSION,),
     connection_factory: Callable[[], Any] = _connect,
 ) -> CatalogPublicationResult:
@@ -418,21 +421,19 @@ def publish_stock_catalog_candidate(
     written before the only current-pointer mutation, so a failure never makes a
     partial or unaudited candidate serviceable.
     """
-    normalized_data_version = data_version.strip()
-    if normalized_data_version == "":
-        raise CatalogCandidateRejected("published market data_version is required")
     dirty_versions = tuple(
         sorted({version.strip() for version in known_dirty_data_versions if version.strip()})
     )
-    if normalized_data_version in dirty_versions:
-        raise CatalogCandidateRejected("a quarantined data_version cannot become current")
+    normalized_data_version = None
+    if data_version is not None:
+        normalized_data_version = _validated_publication_data_version(data_version, dirty_versions)
     if candidate.source.conflict_count != 0 or not candidate.items:
         raise CatalogCandidateRejected("only a complete, conflict-free candidate can be published")
     with connection_factory() as connection:
-        connection.execute(_DDL)
         connection.execute(
             "select pg_advisory_xact_lock(hashtext('markethub:stock-catalog-publication'))"
         )
+        connection.execute(_DDL)
         current = connection.execute(
             "select catalog_version from readmodel.stock_catalog_current "
             "where singleton=true for update"
@@ -478,6 +479,13 @@ def publish_stock_catalog_candidate(
                 "published catalog item count does not match its immutable candidate"
             )
         publish_stock_name_history_snapshot(connection, candidate.version)
+        if normalized_data_version is None:
+            from services.market_data_version import market_data_version_for_stock_catalog
+
+            normalized_data_version = _validated_publication_data_version(
+                market_data_version_for_stock_catalog(candidate.version, connection=connection),
+                dirty_versions,
+            )
         connection.execute(
             "insert into audit.stock_catalog_publication_attempt("
             "catalog_version,content_sha256,authority_input_id,authority_content_sha256,fresh_through,"
