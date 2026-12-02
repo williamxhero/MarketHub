@@ -8,14 +8,15 @@
 
 ## 资金流和市场指标同批补数
 
-在 Linux 上使用安装后的 `run_stock_market_indicators_after_money_flow_backfill.sh`。为每批指定稳定的批次号、相同的起止日期和各自的绝对状态文件路径。两步都使用现有的股票补数写锁。
+在 Linux 上使用安装后的 `run_stock_market_indicators_after_money_flow_backfill.sh`。为每批指定稳定的批次号、相同的起止日期和各自的绝对状态文件路径。两步都使用现有的股票补数写锁。示例从工作区根目录运行，`MARKETHUB_PYTHON` 指向安装器创建的虚拟环境解释器。发布环境使用实际配置的解释器。
 
 ```bash
-"$MARKETHUB_RUNTIME_ROOT/scripts/run_stock_market_indicators_after_money_flow_backfill.sh" \
+MARKETHUB_PYTHON="$PWD/.venv/bin/python" \
+  "$MARKETHUB_RUNTIME_ROOT/scripts/run_stock_market_indicators_after_money_flow_backfill.sh" \
   --batch-id example-20261119 \
   --start-date 20261119 --end-date 20261119 \
   --money-flow-state "$MARKETHUB_RUNTIME_ROOT/store/backfill_state/stock_money_flow.json" \
   --market-indicators-state "$MARKETHUB_RUNTIME_ROOT/store/backfill_state/stock_market_indicators.json"
 ```
 
-回执保存在 runtime 的 `audit/stock-backfill-batches/<batch-id>.json`。用同一批次号和参数重跑时，已完成的批次会返回原结果，已确认资金流成功的批次会从市场指标继续。worker 失败或结果未知时，应先根据回执核对实际状态，保留原回执和批次号用于追踪。
+回执目录由启动用户独占。runtime 根目录由同一用户拥有，组和其他用户不能写入。回执保存在 runtime 的 `stock-backfill-batches/<batch-id>.json`。用同一批次号和参数重跑时，已完成的批次会返回原结果，已确认资金流成功的批次会从市场指标继续。如果共享写锁繁忙且 worker 尚未启动，可以用同一批次号重试。worker 失败或结果未知时，应先根据回执核对实际状态，保留原回执和批次号用于追踪。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import date
 import fcntl
 import json
@@ -13,11 +14,34 @@ import stat
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
+from uuid import uuid4
 
 
 RECEIPT_VERSION = 1
 BATCH_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-STAGES = ("money_flow", "market_indicators")
+LOCK_BUSY_RESPONSE = b"shared-lock-busy\n"
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+PENDING = "pending"
+
+
+class Stage(NamedTuple):
+    name: str
+    intent: str
+    success: str
+    failure: str
+
+
+STAGES = (
+    Stage("money_flow", "money_flow_intent", "money_flow_succeeded", "money_flow_failed"),
+    Stage("market_indicators", "market_indicators_intent", "complete", "market_indicators_failed"),
+)
+PHASES = {PENDING: "pending"}
+for stage in STAGES:
+    PHASES[stage.intent] = "intent"
+    PHASES[stage.success] = "success"
+    PHASES[stage.failure] = "failure"
 
 
 def _date(value: str) -> str:
@@ -68,26 +92,37 @@ def _overlap(first: Path, second: Path) -> bool:
     )
 
 
-def _sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+@contextmanager
+def _receipt_directory(root: Path):
+    for parent in reversed(root.parents):
+        status = parent.stat()
+        if status.st_uid not in (0, os.geteuid()) or (
+            status.st_mode & 0o022 and not status.st_mode & stat.S_ISVTX
+        ):
+            raise ValueError(f"runtime ancestor can be replaced by another user: {parent}")
+
+    root_fd = os.open(root, DIRECTORY_FLAGS)
     try:
-        os.fsync(descriptor)
+        status = os.fstat(root_fd)
+        if status.st_uid != os.geteuid() or status.st_mode & 0o022:
+            raise ValueError(f"runtime root must be owned and writable only by the launcher: {root}")
+        name = "stock-backfill-batches"
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        os.fsync(root_fd)
+        directory_fd = os.open(name, DIRECTORY_FLAGS, dir_fd=root_fd)
+        try:
+            status = os.fstat(directory_fd)
+            if status.st_uid != os.geteuid() or status.st_mode & 0o077:
+                raise ValueError(f"receipt directory must be private and owned by the launcher: {root / name}")
+            yield directory_fd
+        finally:
+            os.close(directory_fd)
     finally:
-        os.close(descriptor)
+        os.close(root_fd)
 
-
-def _receipt_directory(directory: Path) -> None:
-    directory.parent.mkdir(exist_ok=True)
-    _sync_directory(directory.parent.parent)
-    directory.mkdir(mode=0o700, exist_ok=True)
-    status = directory.lstat()
-    if (
-        not stat.S_ISDIR(status.st_mode)
-        or status.st_uid != os.geteuid()
-        or status.st_mode & 0o077
-    ):
-        raise ValueError(f"receipt directory must be private and owned by the launcher: {directory}")
-    _sync_directory(directory.parent)
 
 
 def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -99,21 +134,24 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _read_receipt(path: Path, identity: dict[str, str]) -> str | None:
+def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> str:
     try:
-        status = path.lstat()
+        descriptor = os.open(path.name, FILE_READ_FLAGS, dir_fd=directory_fd)
     except FileNotFoundError:
-        return None
-    if (
-        not stat.S_ISREG(status.st_mode)
-        or status.st_uid != os.geteuid()
-        or status.st_mode & 0o077
-    ):
-        raise ValueError(f"receipt must be a private regular file: {path}")
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
-    except ValueError as exc:
-        raise ValueError(f"malformed batch receipt: {path}") from exc
+        return PENDING
+    with os.fdopen(descriptor, encoding="utf-8") as stream:
+        status = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(status.st_mode)
+            or status.st_uid != os.geteuid()
+            or status.st_mode & 0o077
+            or status.st_nlink != 1
+        ):
+            raise ValueError(f"receipt must be a private regular file: {path}")
+        try:
+            value = json.load(stream, object_pairs_hook=_unique_keys)
+        except ValueError as exc:
+            raise ValueError(f"malformed batch receipt: {path}") from exc
     if (
         not isinstance(value, dict)
         or set(value) != {"version", "identity", "phase", "exit_code"}
@@ -122,11 +160,12 @@ def _read_receipt(path: Path, identity: dict[str, str]) -> str | None:
     ):
         raise ValueError(f"unsupported batch receipt: {path}")
     phase, exit_code = value["phase"], value["exit_code"]
-    if phase in ("money_flow_intent", "market_indicators_intent"):
+    status = PHASES.get(phase) if isinstance(phase, str) else None
+    if status in ("pending", "intent"):
         valid_exit = exit_code is None
-    elif phase in ("money_flow_succeeded", "complete"):
+    elif status == "success":
         valid_exit = type(exit_code) is int and exit_code == 0
-    elif phase in ("money_flow_failed", "market_indicators_failed"):
+    elif status == "failure":
         valid_exit = type(exit_code) is int and 0 < exit_code <= 255
     else:
         valid_exit = False
@@ -138,7 +177,7 @@ def _read_receipt(path: Path, identity: dict[str, str]) -> str | None:
 
 
 def _save_receipt(
-    path: Path, identity: dict[str, str], phase: str, exit_code: int | None
+    directory_fd: int, path: Path, identity: dict[str, str], phase: str, exit_code: int | None
 ) -> None:
     value = {
         "version": RECEIPT_VERSION,
@@ -146,54 +185,112 @@ def _save_receipt(
         "phase": phase,
         "exit_code": exit_code,
     }
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.stem}-", delete=False
-    ) as stream:
-        pending = Path(stream.name)
-        try:
+    pending = f".{path.stem}-{uuid4().hex}.tmp"
+    descriptor = os.open(
+        pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(value, stream, indent=2)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-            os.replace(pending, path)
-            _sync_directory(path.parent)
+        os.replace(pending, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    finally:
+        try:
+            os.unlink(pending, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _run_worker(wrapper: Path, environment: dict[str, str]) -> tuple[int, bool]:
+    with tempfile.TemporaryFile() as lock_status:
+        # The existing wrappers use descriptor 9 for the shared writer lock.
+        status_fd = fcntl.fcntl(lock_status.fileno(), fcntl.F_DUPFD_CLOEXEC, 10)
+        try:
+            result = subprocess.run(
+                [str(wrapper)],
+                env=environment | {"MARKETHUB_BACKFILL_LOCK_STATUS_FD": str(status_fd)},
+                pass_fds=(status_fd,),
+                check=False,
+            )
         finally:
-            pending.unlink(missing_ok=True)
+            os.close(status_fd)
+        lock_status.seek(0)
+        return (
+            result.returncode,
+            result.returncode == 75 and lock_status.read(len(LOCK_BUSY_RESPONSE) + 1) == LOCK_BUSY_RESPONSE,
+        )
 
 
-def _run_batch(path: Path, identity: dict[str, str], environment: dict[str, str]) -> int:
-    phase = _read_receipt(path, identity)
-    if phase == "complete":
+def _run_batch(
+    directory_fd: int, path: Path, identity: dict[str, str], environment: dict[str, str]
+) -> int:
+    phase = _read_receipt(directory_fd, path, identity)
+    if phase == STAGES[-1].success:
         print(f"Batch already complete: {path}", flush=True)
         return 0
-    if phase is not None and phase.endswith("_intent"):
+    if PHASES[phase] == "intent":
         raise ValueError(f"worker outcome unknown ({phase}); reconcile the batch receipt: {path}")
-    if phase is not None and phase.endswith("_failed"):
+    if PHASES[phase] == "failure":
         raise ValueError(f"worker failed ({phase}); reconcile the batch receipt: {path}")
 
-    stages = STAGES if phase is None else STAGES[1:]
+    stages = STAGES if phase == PENDING else STAGES[1:]
     for stage in stages:
-        wrapper = Path(__file__).resolve().with_name(f"run_stock_{stage}_backfill.sh")
-        prefix = "MARKETHUB_" + stage.upper()
+        wrapper = Path(__file__).resolve().with_name(f"run_stock_{stage.name}_backfill.sh")
+        prefix = "MARKETHUB_" + stage.name.upper()
         worker_environment = environment | {
             prefix + "_START_DATE": identity["start_date"],
             prefix + "_END_DATE": identity["end_date"],
-            prefix + "_STATE_PATH": identity[f"{stage}_state"],
+            prefix + "_STATE_PATH": identity[f"{stage.name}_state"],
         }
-        # Persist the intent before dispatch. If interrupted, the result must be reconciled.
-        _save_receipt(path, identity, f"{stage}_intent", None)
-        result = subprocess.run([str(wrapper)], env=worker_environment, check=False)
-        code = result.returncode
+        # Persist intent before dispatch. An interruption requires reconciliation.
+        _save_receipt(directory_fd, path, identity, stage.intent, None)
+        code, lock_busy = _run_worker(wrapper, worker_environment)
+        if lock_busy:
+            # The wrapper reported contention before dispatching its worker.
+            _save_receipt(directory_fd, path, identity, phase, None if phase == PENDING else 0)
+            return code
         if code:
             exit_code = 128 - code if code < 0 else code
-            _save_receipt(path, identity, f"{stage}_failed", exit_code)
-            print(f"Batch worker failed ({stage}, exit {exit_code}): {path}", file=sys.stderr)
+            _save_receipt(directory_fd, path, identity, stage.failure, exit_code)
+            print(f"Batch worker failed ({stage.name}, exit {exit_code}): {path}", file=sys.stderr)
             return exit_code
-        phase = "money_flow_succeeded" if stage == "money_flow" else "complete"
-        _save_receipt(path, identity, phase, 0)
+        phase = stage.success
+        _save_receipt(directory_fd, path, identity, phase, 0)
 
     print(f"Batch complete: {path}", flush=True)
     return 0
+
+
+def _with_batch_lock(
+    directory_fd: int, path: Path, identity: dict[str, str], environment: dict[str, str]
+) -> int:
+    descriptor = os.open(
+        path.with_suffix(".lock").name,
+        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o600,
+        dir_fd=directory_fd,
+    )
+    try:
+        status = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(status.st_mode)
+            or status.st_uid != os.geteuid()
+            or status.st_mode & 0o077
+            or status.st_nlink != 1
+        ):
+            raise ValueError("batch lock must be a private regular file")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Batch busy: {identity['batch_id']}", file=sys.stderr)
+            return 75
+        return _run_batch(directory_fd, path, identity, environment)
+    finally:
+        os.close(descriptor)
+
 
 
 def main() -> int:
@@ -207,13 +304,10 @@ def main() -> int:
         if not root.is_absolute() or not root.is_dir():
             raise ValueError("MARKETHUB_RUNTIME_ROOT must name an existing absolute directory")
         root = root.resolve()
-        audit = root / "audit"
-        directory = audit / "stock-backfill-batches"
-        if audit.resolve() != audit:
-            raise ValueError(f"expected a real audit directory: {audit}")
+        directory = root / "stock-backfill-batches"
         lock = _file_path(
             os.environ.get("MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK", "")
-            or str(audit / "stock-bar-maintenance.lock")
+            or str(root / "audit" / "stock-bar-maintenance.lock")
         )
         money = _file_path(args.money_flow_state)
         indicators = _file_path(args.market_indicators_state)
@@ -234,25 +328,9 @@ def main() -> int:
             "MARKETHUB_RUNTIME_ROOT": str(root),
             "MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK": str(lock),
         }
-        _receipt_directory(directory)
-        path = directory / f"{args.batch_id}.json"
-        descriptor = os.open(
-            path.with_suffix(".lock"),
-            os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
-        )
-        try:
-            status = os.fstat(descriptor)
-            if not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid() or status.st_mode & 0o077:
-                raise ValueError("batch lock must be a private regular file")
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print(f"Batch busy: {args.batch_id}", file=sys.stderr)
-                return 75
-            return _run_batch(path, identity, environment)
-        finally:
-            os.close(descriptor)
+        with _receipt_directory(root) as directory_fd:
+            path = directory / f"{args.batch_id}.json"
+            return _with_batch_lock(directory_fd, path, identity, environment)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Stock backfill batch: {exc}", file=sys.stderr)
         return 1

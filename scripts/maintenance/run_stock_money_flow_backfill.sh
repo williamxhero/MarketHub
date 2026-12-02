@@ -48,10 +48,18 @@ if [[ "$LOCK_PATH" != /* || "$LOCK_PATH" == */ ]]; then
 fi
 mkdir -p -- "$(dirname "$LOCK_PATH")"
 exec 9>>"$LOCK_PATH"
+lock_status_fd="${MARKETHUB_BACKFILL_LOCK_STATUS_FD:-}"
 if ! flock -n 9; then
+    if [[ "$lock_status_fd" =~ ^[1-9][0-9]+$ ]]; then
+        printf 'shared-lock-busy\n' >&"$lock_status_fd"
+    fi
     echo "stock-bar maintenance writer already active" >&2
     exit 75
 fi
+if [[ "$lock_status_fd" =~ ^[1-9][0-9]+$ ]]; then
+    exec {lock_status_fd}>&-
+fi
+unset MARKETHUB_BACKFILL_LOCK_STATUS_FD
 
 while true; do
     output=$("$PYTHON_BIN" "$SCRIPT_DIR/backfill_stock_money_flow.py" --start-date "$START_DATE" --end-date "$END_DATE" --batch-days "$BATCH_DAYS" --state-path "$STATE_PATH")
