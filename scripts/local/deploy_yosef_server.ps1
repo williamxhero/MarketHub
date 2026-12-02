@@ -164,6 +164,8 @@ fi
 previous_current="$(readlink -f "$remote_root/current" 2>/dev/null || true)"
 current_switched=0
 service_stopped=0
+service_stop_pending=0
+shared_assets_touched=0
 migration_stage=""
 publisher_target_stage=""
 reader_target_stage=""
@@ -203,17 +205,41 @@ if expected and str(value.get("version", value.get("release", ""))) != expected:
     raise SystemExit("health release version readback mismatch")
 ' "$expected_release"
 }
+stop_api() {
+  service_stop_pending=1
+  python3 -I -B "$release_root/MarketHub/scripts/deploy/stop_markethub_service.py" "$service_name.service" || return 1
+  service_stop_pending=0
+  service_stopped=1
+}
 restart_on_exit() {
   restore_peer_runtime_access || true
   if [ -n "$migration_stage" ]; then sudo -n rm -rf "$migration_stage" || true; fi
   if [ -n "$publisher_target_stage" ]; then sudo -n rm -f "$publisher_target_stage" || true; fi
   if [ -n "$reader_target_stage" ]; then sudo -n rm -f "$reader_target_stage" || true; fi
+  if [ "$service_stop_pending" = 1 ]; then
+    if [ "$current_switched" = 0 ]; then cp "$env_backup" "$env_path" || true; fi
+    echo "service stop could not be verified; leaving the release pointer and service untouched" >&2
+    return
+  fi
   if [ "$catalog_recovery_started" = 1 ]; then
-    sudo -n systemctl stop "$service_name.service" >/dev/null 2>&1 || true
+    if ! stop_api; then
+      echo "stock catalog recovery started and service stop could not be verified" >&2
+      return
+    fi
     rm -f "$remote_archive" || true
     if [ -n "$stock_catalog_bundle" ]; then rm -f "$stock_catalog_bundle" || true; fi
     echo "stock catalog recovery started; refusing incompatible legacy rollback and keeping MarketHub stopped" >&2
     return
+  fi
+  if [ "$current_switched" = 1 ]; then
+    if ! stop_api; then
+      echo "candidate service stop could not be verified; retaining its release pointer" >&2
+      return
+    fi
+    if [ -z "$previous_current" ]; then
+      echo "no previous release is available for rollback" >&2
+      return
+    fi
   fi
   if [ "$current_switched" = 1 ] && [ -n "$previous_current" ]; then
     ln -sfn "$previous_current" "$remote_root/current.next"
@@ -221,14 +247,16 @@ restart_on_exit() {
   fi
   cp "$env_backup" "$env_path" || true
   if sudo -n test -f "$unit_backup"; then sudo -n cp "$unit_backup" "$unit_path"; fi
-  rm -rf "$runtime_root/scripts" "$runtime_root/publisher"
-  if [ "$scripts_existed" = 1 ]; then cp -a "$shared_backup/scripts" "$runtime_root/scripts"; fi
-  if [ "$publisher_existed" = 1 ]; then cp -a "$shared_backup/publisher" "$runtime_root/publisher"; fi
-  if [ "$governance_existed" = 1 ]; then sudo -n cp "$shared_backup/governance" /usr/local/sbin/markethub-storage-governance; else sudo -n rm -f /usr/local/sbin/markethub-storage-governance; fi
-  if [ "$service_stopped" = 1 ] || [ "$current_switched" = 1 ]; then
-    sudo -n systemctl daemon-reload || true
-    sudo -n systemctl restart "$service_name.service" >/dev/null 2>&1 || true
-    if ! health_readback "$(basename "$previous_current")" >/dev/null 2>&1; then
+  if [ "$shared_assets_touched" = 1 ]; then
+    rm -rf "$runtime_root/scripts" "$runtime_root/publisher"
+    if [ "$scripts_existed" = 1 ]; then cp -a "$shared_backup/scripts" "$runtime_root/scripts"; fi
+    if [ "$publisher_existed" = 1 ]; then cp -a "$shared_backup/publisher" "$runtime_root/publisher"; fi
+    if [ "$governance_existed" = 1 ]; then sudo -n cp "$shared_backup/governance" /usr/local/sbin/markethub-storage-governance; else sudo -n rm -f /usr/local/sbin/markethub-storage-governance; fi
+  fi
+  if [ "$service_stopped" = 1 ]; then
+    if ! sudo -n systemctl daemon-reload ||
+       ! sudo -n systemctl start "$service_name.service" ||
+       ! health_readback "$(basename "$previous_current")"; then
       echo "rollback failed: previous release health check also failed" >&2
     fi
   fi
@@ -541,48 +569,41 @@ while true; do
       exit 20
     fi
     echo "capture drain timeout reached; operator-authorized controlled service stop begins" >&2
-    if ! sudo -n systemctl stop "$service_name.service"; then
-      echo "controlled service stop failed; keeping old release active" >&2
-      exit 1
-    fi
-    service_stopped=1
-    capture_post_stop_deadline=$((SECONDS + capture_drain_timeout_seconds))
-    while true; do
-      set +e
-      capture_reconcile_json="$("$runtime_root/.venv/bin/python" -c 'import json; from quotemux.store import reconcile_stale_capture_runs; result = reconcile_stale_capture_runs(); print(json.dumps(result, ensure_ascii=False)); raise SystemExit(20 if result["active_capability_ids"] else 0)')"
-      capture_reconcile_status=$?
-      set -e
-      printf 'capture run reconciliation after stop: %s\n' "$capture_reconcile_json"
-      if [ "$capture_reconcile_status" = 0 ]; then break 2; fi
-      if [ "$capture_reconcile_status" != 20 ]; then
-        echo "post-stop capture reconciliation failed with status $capture_reconcile_status" >&2
-        exit "$capture_reconcile_status"
-      fi
-      if [ "$SECONDS" -ge "${capture_post_stop_deadline:=$((SECONDS + capture_drain_timeout_seconds))}" ]; then
-        echo "capture locks persisted after controlled service stop; restoring old release" >&2
-        exit 20
-      fi
-      sleep "$capture_drain_retry_seconds"
-    done
+    break
   fi
   sleep "$capture_drain_retry_seconds"
 done
 # Confirm the old release is healthy before deliberately stopping it; post-start
 # health is checked after the atomic current switch below.
-if [ "$service_stopped" != 1 ]; then
+if [ "$capture_reconcile_status" = 0 ]; then
   if [ -n "$previous_current" ]; then
     health_readback "$(basename "$previous_current")"
   else
     health_readback
   fi
-  if ! sudo -n systemctl stop "$service_name.service" >/dev/null 2>&1; then
-    echo "controlled service stop failed before privileged migration; restoring old release" >&2
-    exit 1
-  fi
-  service_stopped=1
 fi
+stop_api
+capture_post_stop_deadline=$((SECONDS + capture_drain_timeout_seconds))
+while true; do
+  set +e
+  capture_reconcile_json="$("$runtime_root/.venv/bin/python" -c 'import json; from quotemux.store import reconcile_stale_capture_runs; result = reconcile_stale_capture_runs(); print(json.dumps(result, ensure_ascii=False)); raise SystemExit(20 if result["active_capability_ids"] else 0)')"
+  capture_reconcile_status=$?
+  set -e
+  printf 'capture run reconciliation after stop: %s\n' "$capture_reconcile_json"
+  if [ "$capture_reconcile_status" = 0 ]; then break; fi
+  if [ "$capture_reconcile_status" != 20 ]; then
+    echo "post-stop capture reconciliation failed with status $capture_reconcile_status" >&2
+    exit "$capture_reconcile_status"
+  fi
+  if [ "$SECONDS" -ge "${capture_post_stop_deadline:=$((SECONDS + capture_drain_timeout_seconds))}" ]; then
+    echo "capture locks persisted after controlled service stop; restoring old release" >&2
+    exit 20
+  fi
+  sleep "$capture_drain_retry_seconds"
+done
 # Install the release-owned backfill entrypoints while the writer lock is held
 # and the shared scripts backup can still be restored on failure.
+shared_assets_touched=1
 MARKETHUB_RUNTIME_ROOT="$runtime_root" "$runtime_root/.venv/bin/python" -I -B "$release_root/MarketHub/install_markethub.py" --stock-backfill-scripts-only
 run_privileged_migration
 # Complete all release-owned database migrations before the atomic current switch.
@@ -638,9 +659,9 @@ ExecStart=$runtime_root/.venv/bin/python $remote_root/current/MarketHub/services
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM
-# Capture and isolated provider workers can still be unwinding after the API
-# receives SIGTERM.  Keep enough time for a graceful join; systemd still
-# force-kills the complete service cgroup after this bounded deadline.
+KillMode=mixed
+SendSIGKILL=no
+# Signal the API and allow its provider workers to finish without forced termination.
 TimeoutStopSec=180s
 MemoryHigh=12G
 MemoryMax=18G
@@ -653,7 +674,7 @@ UNIT
 sudo -n install -m 0644 /tmp/markethub-service "/etc/systemd/system/$service_name.service"
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable "$service_name.service"
-sudo -n systemctl restart "$service_name.service"
+sudo -n systemctl start "$service_name.service"
 for attempt in $(seq 1 20); do
   if health_readback "$release_name"; then
     api_base="${health_url%/api/health}"
