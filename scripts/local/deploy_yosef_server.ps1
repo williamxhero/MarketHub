@@ -73,18 +73,16 @@ if (-not [string]::IsNullOrWhiteSpace($StockCatalogAuthorityBundle)) {
         }
     }
 }
-if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
-    $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
-    $ServiceUser = $ServiceUser.Trim()
-}
-if ([string]::IsNullOrWhiteSpace($ServiceUser)) { throw "无法确定远端 MarketHub 服务用户" }
-
 $releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
-$archivePath = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName.tgz"
 $marketHubCommit = Get-PinnedCommit $marketHubRoot
 $quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot
 $quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot
-$stagingRoot = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName-source"
+$tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath()).TrimEnd('\', '/')
+$stagingName = "$releaseName-source-$([guid]::NewGuid().ToString('N'))"
+$stagingRoot = Join-Path $tempRoot $stagingName
+$archivePath = Join-Path $stagingRoot "$releaseName.tgz"
+$remoteArchive = "/tmp/$releaseName.tgz"
+$remoteStockCatalogBundle = ""
 New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop | Out-Null
 try {
     foreach ($source in @(
@@ -104,18 +102,42 @@ try {
         "--exclude=runtime", "--exclude=.runtime", "--exclude=.tmp", "--exclude=scratch", "--exclude=tests",
         "-C", $stagingRoot, "MarketHub", "QuoteMux", "QuoteMux_Packages"
     )
+    if ($stockCatalogBundlePath) {
+        $stagedAuthorityBundle = Join-Path $stagingRoot "stock-catalog-authority.json"
+        Copy-Item -LiteralPath $stockCatalogBundlePath -Destination $stagedAuthorityBundle
+        $gateMember = "MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py"
+        Invoke-NativeCommand -FilePath "tar.exe" -Arguments @("-xf", $archivePath, "-C", $stagingRoot, $gateMember)
+        $localPython = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        Invoke-NativeCommand -FilePath $localPython -Arguments @(
+            "-I", "-B", (Join-Path $stagingRoot $gateMember), "check-release-inputs",
+            "--bundle", $stagedAuthorityBundle,
+            "--expected-market-hub-commit", $marketHubCommit,
+            "--expected-quote-mux-commit", $quoteMuxCommit,
+            "--expected-quote-mux-packages-commit", $quoteMuxPackagesCommit
+        )
+        $remoteStockCatalogBundle = "/tmp/$releaseName-stock-catalog-authority.json"
+    }
+    if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
+        $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($ServiceUser)) {
+            throw "无法确定远端 MarketHub 服务用户"
+        }
+        $ServiceUser = $ServiceUser.Trim()
+    }
+    Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
+    if ($remoteStockCatalogBundle) {
+        Invoke-NativeCommand -FilePath "scp" -Arguments @($stagedAuthorityBundle, ($HostName + ':' + $remoteStockCatalogBundle))
+    }
 }
 finally {
-    if (Test-Path -LiteralPath $stagingRoot) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force }
+    if (Test-Path -LiteralPath $stagingRoot) {
+        $resolvedStage = (Resolve-Path -LiteralPath $stagingRoot).Path
+        if ((Split-Path -Parent $resolvedStage) -eq $tempRoot -and (Split-Path -Leaf $resolvedStage) -ceq $stagingName) {
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $resolvedStage -Recurse -Force
+        }
+    }
 }
 
-$remoteArchive = "/tmp/$releaseName.tgz"
-Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
-$remoteStockCatalogBundle = ""
-if (-not [string]::IsNullOrWhiteSpace($stockCatalogBundlePath)) {
-    $remoteStockCatalogBundle = "/tmp/$releaseName-stock-catalog-authority.json"
-    Invoke-NativeCommand -FilePath "scp" -Arguments @($stockCatalogBundlePath, ($HostName + ':' + $remoteStockCatalogBundle))
-}
 $stockCatalogDirtyJson = ConvertTo-Json -Compress -InputObject @($StockCatalogKnownDirtyDataVersion)
 $stockCatalogDirtyBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($stockCatalogDirtyJson))
 
