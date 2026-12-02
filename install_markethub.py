@@ -127,6 +127,7 @@ def _install_runtime_scripts() -> None:
                 "backfill_stock_money_flow.py",
                 "backfill_stock_market_indicators.py",
                 "backfill_stock_price_band.py",
+                "run_stock_backfill_pair.py",
                 "run_stock_money_flow_backfill.sh",
                 "run_stock_market_indicators_after_money_flow_backfill.sh",
                 "run_stock_market_indicators_backfill.sh",

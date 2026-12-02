@@ -5,3 +5,17 @@
 - `local/`：本地运维、一次性回填和临时脚本；该目录被 Git 忽略，不是部署依赖。
 
 在工作区根目录运行 `MarketHub/install_markethub.py` 完成安装；随后运行 `MarketHub/scripts/deploy/run_api.py` 启动 API。
+
+## 资金流和市场指标同批补数
+
+在 Linux 上使用安装后的 `run_stock_market_indicators_after_money_flow_backfill.sh`。为每批指定稳定的批次号、相同的起止日期和各自的绝对状态文件路径。两步都使用现有的股票补数写锁。
+
+```bash
+"$MARKETHUB_RUNTIME_ROOT/scripts/run_stock_market_indicators_after_money_flow_backfill.sh" \
+  --batch-id example-20261119 \
+  --start-date 20261119 --end-date 20261119 \
+  --money-flow-state "$MARKETHUB_RUNTIME_ROOT/store/backfill_state/stock_money_flow.json" \
+  --market-indicators-state "$MARKETHUB_RUNTIME_ROOT/store/backfill_state/stock_market_indicators.json"
+```
+
+回执保存在 runtime 的 `audit/stock-backfill-batches/<batch-id>.json`。用同一批次号和参数重跑时，已完成的批次会返回原结果，已确认资金流成功的批次会从市场指标继续。worker 失败或结果未知时，应先根据回执核对实际状态，保留原回执和批次号用于追踪。
