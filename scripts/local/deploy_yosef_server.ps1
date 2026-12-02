@@ -183,6 +183,7 @@ shared_assets_touched=0
 candidate_env=""
 env_activated=0
 role_envs_touched=0
+unit_touched=0
 migration_stage=""
 publisher_target_stage=""
 reader_target_stage=""
@@ -293,7 +294,13 @@ restart_on_exit() {
       return
     fi
   fi
-  if sudo -n test -f "$unit_backup"; then sudo -n cp "$unit_backup" "$unit_path"; fi
+  if [ "$unit_touched" = 1 ]; then
+    if sudo -n test -f "$unit_backup"; then
+      sudo -n cp "$unit_backup" "$unit_path" || return 1
+    else
+      sudo -n rm -f -- "$unit_path" || return 1
+    fi
+  fi
   if [ "$shared_assets_touched" = 1 ]; then
     rm -rf "$runtime_root/scripts" "$runtime_root/publisher"
     if [ "$scripts_existed" = 1 ]; then cp -a "$shared_backup/scripts" "$runtime_root/scripts"; fi
@@ -738,7 +745,8 @@ OOMPolicy=stop
 [Install]
 WantedBy=multi-user.target
 UNIT
-sudo -n install -m 0644 /tmp/markethub-service "/etc/systemd/system/$service_name.service"
+unit_touched=1
+sudo -n install -m 0644 /tmp/markethub-service "$unit_path"
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable "$service_name.service"
 sudo -n systemctl start "$service_name.service"
