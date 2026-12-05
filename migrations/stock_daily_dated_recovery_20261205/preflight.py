@@ -197,7 +197,7 @@ def checked_facts(target: date, manifest: dict, directory: Path) -> dict:
     return facts
 
 
-def preflight(args: argparse.Namespace) -> dict:
+def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
     target = exact_day(args.trade_date)
     snapshot = read_json(args.reference, args.reference_sha256)
     receipt = read_json(args.notices, args.notices_sha256)
@@ -216,7 +216,7 @@ def preflight(args: argparse.Namespace) -> dict:
     compare_keys(set(facts["daily"]), listed - halted, "daily")
     compare_keys(set(facts["price_bands"]), listed, "price bands")
     compare_keys(set(facts["adjustment_factors"]), listed - halted, "adjustment factors")
-    return {
+    report = {
         "format": "markethub-dated-stock-reference-scope-v1",
         "target_trade_date": args.trade_date,
         "decision": "ready_for_isolated_replay",
@@ -236,14 +236,24 @@ def preflight(args: argparse.Namespace) -> dict:
         "production_admission": False,
         "production_writes": 0,
     }
+    return report, snapshot, facts
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+def preflight(args: argparse.Namespace) -> dict:
+    report, _, _ = prepare_recovery(args)
+    return report
+
+
+def add_evidence_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--trade-date", required=True)
     for argument in ("reference", "notices", "facts"):
         parser.add_argument("--" + argument, type=Path, required=True)
         parser.add_argument("--" + argument + "-sha256", required=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_evidence_arguments(parser)
     try:
         print(json.dumps(preflight(parser.parse_args()), sort_keys=True))
     except (OSError, TypeError, KeyError, ValueError, OverflowError) as error:
