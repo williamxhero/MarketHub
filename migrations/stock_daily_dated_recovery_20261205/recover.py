@@ -86,7 +86,7 @@ def check_reference(cursor, snapshot: dict, report: dict) -> list[tuple[str, str
                 require(observed["identity_status"] == "provisional"
                         and observed["identity_source"] == "stock_daily_1d"
                         and observed["authority_provider"] is None and observed["authority_input_id"] is None
-                        and observed["listed_date"] is None and observed["delisted_date"] is None,
+                        and observed["listed_date"] == report["target_trade_date"] and observed["delisted_date"] is None,
                         f"live reference appeared since review: {key}")
         else:
             require(observed is not None and all(observed[field] == value for field, value in previous.items()),
@@ -160,15 +160,17 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
                   "existing_rows_missing_factor": len(factor_gaps)}
         if apply:
             if missing_references:
+                # Record the first trade date this transaction actually observes.
+                # A null date expands ordinary coverage into earlier history.
                 cursor.executemany("""
-                    insert into ref.stock (market, code, identity_status, identity_source)
-                    values (%s, %s, 'provisional', 'stock_daily_1d')
-                """, missing_references)
+                    insert into ref.stock (market, code, listed_date, identity_status, identity_source)
+                    values (%s, %s, %s, 'provisional', 'stock_daily_1d')
+                """, [(*key, day) for key in missing_references])
             insert_missing(cursor, "stock_daily_1d", DAILY_COLUMNS, day, daily, current_daily)
             insert_missing(cursor, "stock_price_band_daily", BAND_COLUMNS, day, bands, current_bands)
             if factor_gaps:
                 cursor.executemany("""
-                    update fact.stock_daily_1d set adj_factor = %s
+                    update fact.stock_daily_1d set adj_factor = %s, loaded_at = now()
                     where market = %s and code = %s and trade_date = %s and adj_factor is null
                 """, [(daily[key][-1], *key, day) for key in factor_gaps])
             require(read_target(cursor, "stock_daily_1d", DAILY_COLUMNS, day) == daily,
