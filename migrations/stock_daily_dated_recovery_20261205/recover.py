@@ -206,8 +206,8 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
                 # Record the first trade date this transaction actually observes.
                 # A null date expands ordinary coverage into earlier history.
                 cursor.executemany("""
-                    insert into ref.stock (market, code, listed_date, identity_status, identity_source)
-                    values (%s, %s, %s, 'provisional', 'stock_daily_1d')
+                    insert into ref.stock (market, code, name, listed_date, identity_status, identity_source)
+                    values (%s, %s, '', %s, 'provisional', 'stock_daily_1d')
                 """, [(*key, day) for key in missing_references])
             insert_missing(cursor, "stock_daily_1d", DAILY_COLUMNS, day, daily, current_daily)
             insert_missing(cursor, "stock_price_band_daily", BAND_COLUMNS, day, bands, current_bands)
