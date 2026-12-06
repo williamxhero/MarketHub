@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from psycopg.rows import dict_row
 from services.daily_coverage_read_model import (
     ensure_current_stock_daily_coverage,
+    inspect_stock_daily_day,
     mark_stock_daily_publication_online,
 )
 from services.market_data_version import current_market_data_version
@@ -97,18 +98,43 @@ COVERAGE_SCHEMA = pa.schema(
     metadata={b"schema_version": SCHEMA_VERSION.encode()},
 )
 
-_COVERAGE_SQL = """
-with catalog as materialized (
+# Reviewed dated keys replace the ordinary universe only for their trade date.
+# The publisher checks the receipt against facts and reference in its snapshot.
+_PUBLICATION_SCOPE_SQL = """
+with bounds as not materialized (
+    select %s::date as first, %s::date as end_exclusive
+), recovery_provisional as materialized (
+    select distinct stock.market, stock.code
+    from audit.stock_daily_recovery_scope scope
+    cross join lateral jsonb_to_recordset(scope.provisional_keys) as stock(market text, code text)
+), catalog as materialized (
     select distinct on (code) market,code,listed_date,delisted_date
-    from ref.stock where code<>'000000'
+    from ref.stock
+    where code<>'000000'
+      and not (identity_status='provisional' and exists (
+          select 1 from recovery_provisional recovered
+          where recovered.market=ref.stock.market and recovered.code=ref.stock.code
+      ))
     order by code,(delisted_date is null) desc,listed_date desc,market
-), universe as materialized (
+), reviewed_scope as materialized (
+    select scope.trade_date,scope.expected_priced
+    from audit.stock_daily_recovery_scope scope cross join bounds
+    where scope.trade_date>=bounds.first and scope.trade_date<bounds.end_exclusive
+), reviewed_priced as materialized (
+    select distinct scope.trade_date,stock.market,stock.code
+    from reviewed_scope scope
+    cross join lateral jsonb_to_recordset(scope.expected_priced) as stock(market text, code text)
+)
+"""
+
+_COVERAGE_SQL = _PUBLICATION_SCOPE_SQL + """
+, universe as materialized (
     select market,code,
            case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
            delisted_date
-    from catalog
-    where (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < %s::date
-      and (delisted_date is null or delisted_date > %s::date)
+    from catalog cross join bounds
+    where (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < bounds.end_exclusive
+      and (delisted_date is null or delisted_date > bounds.first)
       and (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < coalesce(delisted_date,date 'infinity')
       and (
         (market='SHSE' and left(code,1)='6')
@@ -125,15 +151,24 @@ with catalog as materialized (
         )
       )
 ), open_dates as materialized (
-    select trade_date from ref.trade_calendar
-    where exchange='SHSE' and is_open and trade_date >= %s::date and trade_date < %s::date
+    select trade_date from ref.trade_calendar cross join bounds
+    where exchange='SHSE' and is_open and trade_date >= bounds.first and trade_date < bounds.end_exclusive
 ), expected as materialized (
     select u.market,u.code,d.trade_date from universe u cross join open_dates d
     where (u.listed_date is null or u.listed_date<=d.trade_date) and (u.delisted_date is null or d.trade_date<u.delisted_date)
+      and not exists (select 1 from reviewed_scope scope where scope.trade_date=d.trade_date)
       and not exists (
         select 1 from fact.stock_suspension_history s where s.market=u.market and s.code=u.code and s.status='suspended'
           and s.suspend_start_date<=d.trade_date and s.suspend_end_date>=d.trade_date
       )
+    union all
+    select priced.market,priced.code,priced.trade_date from reviewed_priced priced
+    join open_dates d on d.trade_date=priced.trade_date
+), coverage_keys as (
+    select market,code from universe
+    union
+    select priced.market,priced.code from reviewed_priced priced
+    join open_dates d on d.trade_date=priced.trade_date
 )
 select u.market,u.code,count(e.trade_date)::int as expected_rows,
        count(e.trade_date)::int as actual_rows,
@@ -141,44 +176,53 @@ select u.market,u.code,count(e.trade_date)::int as expected_rows,
        '{}'::date[] as missing_trade_dates,
        true as complete,
        0::int as duplicate_rows
-from universe u left join expected e on e.market=u.market and e.code=u.code
+from coverage_keys u left join expected e on e.market=u.market and e.code=u.code
 group by u.market,u.code order by u.market,u.code
 """
 
-_BARS_SQL = """
-with catalog as materialized (
-    select distinct on (code) market,code,
+_BARS_SQL = _PUBLICATION_SCOPE_SQL + """
+, bar_catalog as (
+    select market,code,
            case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
            delisted_date
-    from ref.stock where code<>'000000'
-    order by code,(delisted_date is null) desc,listed_date desc,market
+    from catalog
 )
 select b.market,b.code,b.trade_date,b.open,b.high,b.low,b.close,b.volume,b.amount,
        coalesce(b.is_suspended,false) as is_suspended,coalesce(b.is_st,false) as is_st,
        b.pre_close,b.change,b.pct_chg,b.adj_factor,b.loaded_at
 from fact.stock_daily_1d b
-join catalog s on s.market=b.market and s.code=b.code
-where b.trade_date >= %s::date and b.trade_date < %s::date
+cross join bounds
+left join bar_catalog s on s.market=b.market and s.code=b.code
+left join reviewed_scope scope on scope.trade_date=b.trade_date
+left join reviewed_priced priced on priced.trade_date=b.trade_date and priced.market=b.market and priced.code=b.code
+where b.trade_date >= bounds.first and b.trade_date < bounds.end_exclusive
   and (
-    (b.market='SHSE' and left(b.code,1)='6')
-    or (b.market='SZSE' and left(b.code,1) in ('0','3'))
+    (scope.trade_date is not null and priced.code is not null and not coalesce(b.is_suspended,false))
     or (
-        b.market='BJSE'
+        scope.trade_date is null and s.code is not null
         and (
-            (left(b.code,3)='920' and s.listed_date >= date '2024-04-22')
-            or exists (
-                select 1 from ref.stock_code_migration migration
-                where migration.old_market='BJSE' and migration.old_code=b.code
+            (b.market='SHSE' and left(b.code,1)='6')
+            or (b.market='SZSE' and left(b.code,1) in ('0','3'))
+            or (
+                b.market='BJSE'
+                and (
+                    (left(b.code,3)='920' and s.listed_date >= date '2024-04-22')
+                    or exists (
+                        select 1 from ref.stock_code_migration migration
+                        where migration.old_market='BJSE' and migration.old_code=b.code
+                    )
+                )
             )
         )
+        and (s.listed_date is null or s.listed_date<=b.trade_date)
+        and (s.delisted_date is null or b.trade_date<s.delisted_date)
+        and s.listed_date < coalesce(s.delisted_date,date 'infinity')
     )
   )
   and (
     coalesce(b.is_suspended,false)=true
     or (b.open is not null and b.high is not null and b.low is not null and b.close is not null and b.volume is not null)
   )
-  and (s.listed_date is null or s.listed_date<=b.trade_date) and (s.delisted_date is null or b.trade_date<s.delisted_date)
-  and s.listed_date < coalesce(s.delisted_date,date 'infinity')
   and not exists (
     select 1 from fact.stock_suspension_history x where x.market=b.market and x.code=b.code and x.status='suspended'
       and x.suspend_start_date<=b.trade_date and x.suspend_end_date>=b.trade_date
@@ -480,7 +524,7 @@ def _coverage_identity(
     connection: psycopg.Connection[Any], start: date, end: date
 ) -> tuple[list[dict[str, object]], int, str]:
     with connection.cursor() as cursor:
-        cursor.execute(_COVERAGE_SQL, (end, start, start, end))
+        cursor.execute(_COVERAGE_SQL, (start, end))
         rows = cursor.fetchall()
     if not rows:
         raise RuntimeError(f"empty all_a coverage: {start}..{end}")
@@ -634,6 +678,7 @@ def _resume_staging(
     dataset_version: str,
     first: date,
     last: date,
+    reviewed_days: set[date],
 ) -> tuple[Path, dict[date, tuple[list[dict[str, object]], dict[str, object]]]]:
     """Reuse the most complete unfinalized staging directory for this version."""
     candidates: list[
@@ -644,6 +689,9 @@ def _resume_staging(
             continue
         completed: dict[date, tuple[list[dict[str, object]], dict[str, object]]] = {}
         for month_start, month_end in _months(first, last):
+            # Staging metadata contains row counts, not source identities.
+            if any(month_start <= day < month_end for day in reviewed_days):
+                continue
             checkpoint = _staged_month(candidate, month_start, month_end, dataset_version)
             if checkpoint is not None:
                 completed[month_start] = checkpoint
@@ -676,6 +724,21 @@ def publish(
         return _publish_locked(
             export_root, compression, row_group_target_bytes, start=start, end=end
         )
+
+
+def _verify_reviewed_days(snapshot: psycopg.Connection[Any]) -> set[date]:
+    reviewed_days = snapshot.execute(
+        "select trade_date from audit.stock_daily_recovery_scope order by trade_date"
+    ).fetchall()
+    dates = {row["trade_date"] for row in reviewed_days}
+    for trade_date in sorted(dates):
+        markets = inspect_stock_daily_day(snapshot, trade_date)
+        if not markets or any(
+            counts["expected"] <= 0 or counts["expected"] != counts["complete"]
+            for counts in markets.values()
+        ):
+            raise RuntimeError(f"reviewed stock daily coverage is incomplete for {trade_date}: {markets}")
+    return dates
 
 
 def _publish_locked(
@@ -712,6 +775,7 @@ def _publish_locked(
         last = min(bounds["last"], end) if end is not None else bounds["last"]
         if first > last:
             raise RuntimeError(f"empty publication range: {first}..{last}")
+        reviewed_days = _verify_reviewed_days(snapshot)
         final_root = parent / dataset_version
         if final_root.is_dir():
             manifest_path = final_root / "manifest.json"
@@ -739,7 +803,9 @@ def _publish_locked(
             )
             mark_stock_daily_publication_online(dataset_version)
             return manifest
-        staging, completed_months = _resume_staging(staging_parent, dataset_version, first, last)
+        staging, completed_months = _resume_staging(
+            staging_parent, dataset_version, first, last, reviewed_days
+        )
         reusable = discover_reusable_partitions(parent, dataset_version)
         files: list[dict[str, object]] = []
         partitions: list[dict[str, object]] = []

@@ -54,8 +54,7 @@ def _coverage_retry_config() -> tuple[int, float]:
     return attempts, backoff_seconds
 
 
-_CREATE_STATE_SQL = """
-create temporary table query_read_daily_state on commit drop as
+_COVERAGE_STATE_SELECT_SQL = """
 with recovery_provisional as materialized (
     select distinct stock.market, stock.code
     from audit.stock_daily_recovery_scope scope
@@ -137,6 +136,9 @@ left join fact.stock_daily_1d daily
   on daily.market=expected.market and daily.code=expected.code and daily.trade_date=expected.trade_date
 group by expected.market,expected.code,expected.trade_date
 """
+
+
+_CREATE_STATE_SQL = "create temporary table query_read_daily_state on commit drop as" + _COVERAGE_STATE_SELECT_SQL
 
 
 _CHECK_DATED_SCOPE_SQL = """
@@ -317,6 +319,25 @@ def _materialize_daily_coverage(connection, first: date, last: date) -> None:
     mismatch = connection.execute(_CHECK_DATED_SCOPE_SQL, (first, last)).fetchone()
     if mismatch is not None:
         raise RuntimeError(f"reviewed daily recovery coverage differs from the current roster: {dict(mismatch)}")
+
+
+def inspect_stock_daily_day(connection, trade_date: date) -> dict[str, dict[str, int]]:
+    """Check one day inside the caller's snapshot, including reviewed scope drift."""
+    result = connection.execute(f"""
+        with query_read_daily_state as materialized ({_COVERAGE_STATE_SELECT_SQL}),
+        mismatch as materialized ({_CHECK_DATED_SCOPE_SQL}),
+        counts as (
+            select market,count(*)::int as expected,
+                   count(*) filter(where actual_rows=1 and valid_rows=1)::int as complete
+            from query_read_daily_state group by market
+        )
+        select (select row_to_json(mismatch) from mismatch) as mismatch,
+               coalesce((select jsonb_object_agg(market, jsonb_build_object('expected',expected,'complete',complete))
+                         from counts),'{{}}'::jsonb) as markets
+    """, (trade_date, trade_date, trade_date, trade_date)).fetchone()
+    if result["mismatch"] is not None:
+        raise RuntimeError(f"reviewed daily recovery coverage differs from the current roster: {result['mismatch']}")
+    return result["markets"]
 
 
 def _check_bounded_stock_daily_coverage(first: date, last: date, dataset_version: str) -> dict[str, object]:
