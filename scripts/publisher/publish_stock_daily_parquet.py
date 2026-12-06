@@ -1118,12 +1118,19 @@ def main() -> int:
     )
     parser.add_argument("--end", type=date.fromisoformat, default=None)
     args = parser.parse_args()
-    configured_start = os.getenv("MARKETHUB_STOCK_DAILY_EXPORT_START") if args.start is None else None
+    configured_start = None
+    if args.start is None:
+        value = os.getenv("MARKETHUB_STOCK_DAILY_EXPORT_START")
+        if value:
+            try:
+                configured_start = date.fromisoformat(value)
+            except ValueError:
+                parser.error(f"invalid MARKETHUB_STOCK_DAILY_EXPORT_START date: {value!r}")
     manifest = publish(
         args.export_root,
         args.compression,
         args.row_group_mib * 1024**2,
-        configured_start=date.fromisoformat(configured_start) if configured_start else None,
+        configured_start=configured_start,
         start=args.start,
         end=args.end,
     )
