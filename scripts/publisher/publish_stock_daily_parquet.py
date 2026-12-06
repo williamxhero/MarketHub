@@ -740,12 +740,14 @@ def publish(
     compression: str,
     row_group_target_bytes: int,
     *,
+    configured_start: date | None = None,
     start: date | None = None,
     end: date | None = None,
 ) -> dict[str, object]:
     with _publication_lock():
         return _publish_locked(
-            export_root, compression, row_group_target_bytes, start=start, end=end
+            export_root, compression, row_group_target_bytes,
+            configured_start=configured_start, start=start, end=end,
         )
 
 
@@ -769,6 +771,7 @@ def _publish_locked(
     compression: str,
     row_group_target_bytes: int,
     *,
+    configured_start: date | None = None,
     start: date | None = None,
     end: date | None = None,
 ) -> dict[str, object]:
@@ -794,12 +797,15 @@ def _publish_locked(
             bounds = cursor.fetchone()
         if bounds is None or bounds["first"] is None or bounds["last"] is None:
             raise RuntimeError("stock_daily_1d is empty")
-        first = max(bounds["first"], start) if start is not None else bounds["first"]
+        requested_start = start if start is not None else configured_start
+        first = max(bounds["first"], requested_start) if requested_start is not None else bounds["first"]
         last = min(bounds["last"], end) if end is not None else bounds["last"]
         if first > last:
             raise RuntimeError(f"empty publication range: {first}..{last}")
         reviewed_days = _verify_reviewed_days(snapshot)
-        full_publication = first == bounds["first"] and last == bounds["last"]
+        # A deployment may publish its complete supported history from a configured
+        # date. Explicit CLI bounds always produce a separate local export.
+        full_publication = start is None and end is None
         scope_id = "full"
         final_root = parent / dataset_version
         if not full_publication:
@@ -1109,14 +1115,15 @@ def main() -> int:
         "--start",
         help="Start of a bounded local export. Only full exports are published to the API.",
         type=date.fromisoformat,
-        default=os.getenv("MARKETHUB_STOCK_DAILY_EXPORT_START") or None,
     )
     parser.add_argument("--end", type=date.fromisoformat, default=None)
     args = parser.parse_args()
+    configured_start = os.getenv("MARKETHUB_STOCK_DAILY_EXPORT_START") if args.start is None else None
     manifest = publish(
         args.export_root,
         args.compression,
         args.row_group_mib * 1024**2,
+        configured_start=date.fromisoformat(configured_start) if configured_start else None,
         start=args.start,
         end=args.end,
     )
