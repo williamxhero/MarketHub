@@ -343,10 +343,11 @@ def test_catalog_http_keeps_success_shape_and_bypasses_caches_when_unavailable(
     )
     quarantined = client.get("/api/stocks/catalog?data_version=mhf-v1-quarantined")
     catalog_available["value"] = False
-    unavailable = client.get(
+    unavailable_with_etag = client.get(
         "/api/stocks/catalog?data_version=mhf-v1-current",
         headers={"If-None-Match": healthy.headers["ETag"]},
     )
+    unavailable_without_etag = client.get("/api/stocks/catalog?data_version=mhf-v1-current")
 
     assert healthy.status_code == 200
     assert healthy.json() == [
@@ -366,8 +367,10 @@ def test_catalog_http_keeps_success_shape_and_bypasses_caches_when_unavailable(
     assert cached.status_code == 304
     assert quarantined.status_code == 409
     assert quarantined.json()["code"] == "CATALOG_DATA_VERSION_QUARANTINED"
-    assert unavailable.status_code == 503
-    assert unavailable.json()["code"] == "CATALOG_UNAVAILABLE"
+    assert unavailable_with_etag.status_code == 503
+    assert unavailable_with_etag.json()["code"] == "CATALOG_UNAVAILABLE"
+    assert unavailable_without_etag.status_code == 503
+    assert unavailable_without_etag.json()["code"] == "CATALOG_UNAVAILABLE"
     assert page_calls == ["mhc-v1-current"]
 
 
