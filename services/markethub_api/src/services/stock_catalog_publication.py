@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -136,6 +137,25 @@ class CatalogPublicationReadiness:
     current: CatalogCurrentVersion | None
 
 
+def catalog_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={
+            "code": "CATALOG_UNAVAILABLE",
+            "message": "权威股票目录尚无健康版本，拒绝广告 data_version",
+        },
+    )
+
+
+@contextmanager
+def _catalog_read_connection(connection_factory: Callable[[], Any]) -> Iterator[Any]:
+    try:
+        with connection_factory() as connection:
+            yield connection
+    except psycopg.errors.UndefinedTable as error:
+        raise catalog_unavailable() from error
+
+
 def catalog_publication_readiness(
     *,
     connection_factory: Callable[[], Any] = _connect,
@@ -151,19 +171,18 @@ def catalog_publication_readiness(
         connection = connection_factory()
     except KeyError:
         return CatalogPublicationReadiness(registry_active=False, current=None)
-    with connection:
-        registry = connection.execute(
-            "select to_regclass('readmodel.stock_catalog_current')::text as relation_name"
-        ).fetchone()
-        if registry is None or not registry.get("relation_name"):
-            return CatalogPublicationReadiness(registry_active=True, current=None)
-        row = connection.execute(
-            "select current.catalog_version,current.activated_at_utc::text as activated_at_utc "
-            "from readmodel.stock_catalog_current current "
-            "join readmodel.stock_catalog_version version "
-            "on version.catalog_version=current.catalog_version "
-            "where current.singleton=true and version.status='healthy'"
-        ).fetchone()
+    try:
+        with connection:
+            row = connection.execute(
+                "select current.catalog_version,current.activated_at_utc::text as activated_at_utc "
+                + "from readmodel.stock_catalog_current current "
+                + "join readmodel.stock_catalog_version version on version.catalog_version=current.catalog_version "
+                + "where current.singleton=true and version.status='healthy'"
+                + " and to_regclass('readmodel.stock_catalog_item') is not null"
+                + " and to_regclass('readmodel.stock_catalog_data_version') is not null"
+            ).fetchone()
+    except psycopg.errors.UndefinedTable:
+        row = None
     if row is None:
         return CatalogPublicationReadiness(registry_active=True, current=None)
     return CatalogPublicationReadiness(
@@ -263,7 +282,9 @@ def resolve_stock_catalog_data_version(
                 "message": "目录读取必须携带 /api/health 返回的 data_version",
             },
         )
-    with connection_factory() as connection:
+    with _catalog_read_connection(connection_factory) as connection:
+        # Resolve the item relation even when a cached page avoids reading it.
+        connection.execute("select 1 from readmodel.stock_catalog_item limit 0", ())
         row = connection.execute(
             "select mapping.data_version,mapping.catalog_version,mapping.status,mapping.reason "
             "from readmodel.stock_catalog_data_version mapping "
@@ -299,7 +320,7 @@ def resolve_stock_catalog_data_version(
             version_factory = current_market_data_version
         else:
             version_factory = current_data_version_factory
-        with connection_factory() as connection:
+        with _catalog_read_connection(connection_factory) as connection:
             current = connection.execute(
                 "select current.catalog_version "
                 "from readmodel.stock_catalog_current current "
@@ -367,7 +388,7 @@ def read_stock_catalog_page(
         + " and ".join(clauses)
         + " order by code,exchange limit %s offset %s"
     )
-    with connection_factory() as connection:
+    with _catalog_read_connection(connection_factory) as connection:
         rows = connection.execute(query, tuple(params)).fetchall()
     return [
         {
