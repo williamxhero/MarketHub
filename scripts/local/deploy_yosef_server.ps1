@@ -626,10 +626,10 @@ ExecStart=$runtime_root/.venv/bin/python $remote_root/current/MarketHub/services
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM
-# Capture and isolated provider workers can still be unwinding after the API
-# receives SIGTERM.  Keep enough time for a graceful join; systemd still
-# force-kills the complete service cgroup after this bounded deadline.
-TimeoutStopSec=180s
+# Let Uvicorn drain active requests and their background capture tasks before
+# systemd considers the API service stopped.
+KillMode=mixed
+TimeoutStopSec=infinity
 MemoryHigh=12G
 MemoryMax=18G
 MemorySwapMax=2G

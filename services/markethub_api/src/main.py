@@ -9,8 +9,9 @@ try:
 except ImportError as exc:
     raise RuntimeError("请先执行: pip install -r requirements.dev.txt") from exc
 
-from datetime import datetime
+import logging
 import os
+from datetime import datetime
 from pathlib import Path
 
 import anyio.to_thread
@@ -25,6 +26,7 @@ from quotemux.infra.db.client import close_pool, get_pool_metrics
 from quotemux.infra.db.read_client import close_read_pool, get_read_pool_metrics
 from quotemux.runtime_core.audit import read_fallback_summary
 from quotemux.runtime_core.health import get_provider_metrics
+from quotemux.store.capture import reconcile_stale_capture_runs
 from routers.admin import router as admin_router
 from routers.concepts import router as concepts_router
 from routers.concepts_runtime import router as concepts_runtime_router
@@ -106,6 +108,7 @@ install_openapi_schema(app)
 
 
 performance_metrics = PerformanceMetrics()
+logger = logging.getLogger(__name__)
 
 
 def _normalized_route(scope: dict[str, object]) -> str:
@@ -156,6 +159,12 @@ async def on_startup() -> None:
     limiter = anyio.to_thread.current_default_thread_limiter()
     limiter.total_tokens = SYNC_ROUTE_THREAD_TOKENS
     reader_packages.ensure_reader_packages_ready()
+    try:
+        result = await anyio.to_thread.run_sync(reconcile_stale_capture_runs)
+    except Exception:
+        logger.exception("stale capture run reconciliation failed during startup")
+    else:
+        logger.info("stale capture run reconciliation completed: %s", result)
     adj_factor_warmup.resume_tasks()
 
 
