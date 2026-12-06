@@ -8,6 +8,7 @@ import json
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from preflight import (
     ScopeError, add_evidence_arguments, compare_keys, prepare_recovery, real_value, require, rows_by_key,
@@ -126,6 +127,42 @@ def insert_missing(cursor, table: str, cols: tuple[str, ...], day: str, expected
     return len(missing)
 
 
+def stored_coverage_scope(cursor, report: dict, snapshot: dict, apply: bool) -> tuple[bool, dict, bool]:
+    available = cursor.execute(
+        "select to_regclass('audit.stock_daily_recovery_scope') is not null as present"
+    ).fetchone()["present"]
+    require(available or not apply, "dated coverage schema must be installed before applying a recovery")
+    scope = {key: report[key] for key in ("reference_sha256", "notice_receipt_sha256", "fact_rehearsal_sha256",
+                                        "reviewed_changes")}
+    scope["baseline_active"] = sorted(snapshot["active"], key=lambda row: (row["market"], row["code"]))
+    scope["baseline_halted"] = [{"market": market, "code": code} for market, code in report["suspended"]]
+    scope["expected_priced"] = [{"market": market, "code": code} for market, code in report["priced"]]
+    scope["provisional_keys"] = sorted(
+        ({"market": row["market"], "code": row["code"]} for row in snapshot["controls"] if row["reference"] is None),
+        key=lambda row: (row["market"], row["code"]),
+    )
+    if not available:
+        return False, scope, False
+    previous = cursor.execute("""
+        select reference_sha256, notice_receipt_sha256, fact_rehearsal_sha256, reviewed_changes,
+               baseline_active, baseline_halted, expected_priced, provisional_keys
+        from audit.stock_daily_recovery_scope where trade_date = %s
+    """, (report["target_trade_date"],)).fetchone()
+    require(previous is None or previous == scope, "a different coverage receipt already exists for this date")
+    return previous is not None, scope, True
+
+
+def write_coverage_scope(cursor, day: str, scope: dict) -> None:
+    cursor.execute("""
+        insert into audit.stock_daily_recovery_scope
+            (trade_date, reference_sha256, notice_receipt_sha256, fact_rehearsal_sha256,
+             reviewed_changes, baseline_active, baseline_halted, expected_priced, provisional_keys)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+    """, (day, scope["reference_sha256"], scope["notice_receipt_sha256"], scope["fact_rehearsal_sha256"],
+          Jsonb(scope["reviewed_changes"]), Jsonb(scope["baseline_active"]), Jsonb(scope["baseline_halted"]),
+          Jsonb(scope["expected_priced"]), Jsonb(scope["provisional_keys"])))
+
+
 def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expected_database: str, apply: bool) -> dict:
     day = report["target_trade_date"]
     with conn.transaction(), conn.cursor() as cursor:
@@ -146,8 +183,14 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
             # Price band and suspension writers can run without that advisory lock.
             cursor.execute("""
                 lock table ref.stock, fact.stock_suspension_history, fact.stock_daily_1d,
-                           fact.stock_price_band_daily in share row exclusive mode nowait
+                           fact.stock_price_band_daily, ref.trade_calendar in share row exclusive mode nowait
             """)
+        open_day = cursor.execute("""
+            select exists(select 1 from ref.trade_calendar where exchange = 'SHSE'
+                          and trade_date = %s and is_open) as open
+        """, (day,)).fetchone()["open"]
+        require(open_day, "reviewed recovery date is not an open trading day")
+        receipt_exists, scope, schema_ready = stored_coverage_scope(cursor, report, snapshot, apply)
         missing_references = check_reference(cursor, snapshot, report)
         current_daily = read_target(cursor, "stock_daily_1d", DAILY_COLUMNS, day)
         current_bands = read_target(cursor, "stock_price_band_daily", BAND_COLUMNS, day)
@@ -178,6 +221,8 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
             require(read_target(cursor, "stock_price_band_daily", BAND_COLUMNS, day) == bands,
                     "price bands differ after write")
             check_reference(cursor, snapshot, report)
+            if not receipt_exists:
+                write_coverage_scope(cursor, day, scope)
     return {
         "format": "markethub-dated-stock-recovery-run-v1",
         "target_trade_date": day,
@@ -188,6 +233,9 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
         "reference_sha256": report["reference_sha256"],
         "notice_receipt_sha256": report["notice_receipt_sha256"],
         "fact_rehearsal_sha256": report["fact_rehearsal_sha256"],
+        "coverage_schema_ready": schema_ready,
+        "coverage_receipt_present": receipt_exists or apply,
+        "coverage_receipt_written": apply and not receipt_exists,
         "catalog_authority_granted": False,
         "publication_changed": False,
     }

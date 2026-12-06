@@ -63,10 +63,12 @@ begin
         'ref.concept_stock_membership'::regclass,
         'ref.concept'::regclass,
         'ref.stock'::regclass,
-        'ref.trade_calendar'::regclass
+        'ref.trade_calendar'::regclass,
+        to_regclass('audit.stock_daily_recovery_scope'),
+        to_regclass('ref.stock_code_migration')
     ]
     loop
-        if not exists (
+        if target is not null and not exists (
             select 1
             from pg_trigger
             where tgrelid = target

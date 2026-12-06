@@ -542,6 +542,7 @@ def _dataset_vector_grants(database_user: str) -> str:
         f"grant usage on schema audit,readmodel to {role};"
         f"grant select on all tables in schema audit to {role};"
         f"grant insert,update on audit.dataset_version_publication to {role};"
+        f"grant insert on audit.stock_daily_recovery_scope to {role};"
         f"grant select,insert,update,delete on all tables in schema readmodel to {role};"
         f"grant usage,select on all sequences in schema readmodel to {role};"
     )
