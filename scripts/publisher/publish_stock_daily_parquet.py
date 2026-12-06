@@ -368,7 +368,7 @@ def _sha256(path: Path) -> str:
 
 
 def _read_published_manifest(
-    path: Path, dataset_version: str, market_version: str
+    path: Path, dataset_version: str
 ) -> dict[str, object]:
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -381,35 +381,16 @@ def _read_published_manifest(
         or manifest.get("dataset_version") != dataset_version
     ):
         raise RuntimeError(f"published manifest identity mismatch: {path}")
-    if manifest.get("market_data_version") != market_version:
-        raise RuntimeError(
-            f"published manifest market version mismatch: expected={market_version} path={path}"
-        )
     return manifest
 
 
 def _rebind_existing_manifest(
-    final_root: Path, dataset_version: str, market_version: str
+    final_root: Path, manifest: dict[str, object], market_version: str
 ) -> dict[str, object]:
     """Change only the market-version binding while preserving immutable files."""
     manifest_path = final_root / "manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"published manifest is unreadable: {manifest_path}") from exc
-    if (
-        manifest.get("dataset_id") != DATASET_ID
-        or manifest.get("dataset_version") != dataset_version
-    ):
-        raise RuntimeError(f"published manifest identity mismatch: {manifest_path}")
     if manifest.get("market_data_version") == market_version:
         return manifest
-    for file_item in manifest.get("files", []):
-        if not isinstance(file_item, dict):
-            raise RuntimeError("published manifest contains an invalid file record")
-        path = final_root / str(file_item.get("path", ""))
-        if not path.is_file() or _sha256(path) != str(file_item.get("sha256", "")):
-            raise RuntimeError(f"cannot rebind manifest with invalid immutable file: {path}")
     old_market_version = str(manifest.get("market_data_version", ""))
     if old_market_version.startswith("mhf-v1-"):
         history = final_root / "manifests"
@@ -429,7 +410,11 @@ def _rebind_existing_manifest(
 
 
 def _verify_existing_publication(
-    connection: psycopg.Connection[Any], final_root: Path, manifest: dict[str, object]
+    connection: psycopg.Connection[Any],
+    final_root: Path,
+    manifest: dict[str, object],
+    first: date,
+    last: date,
 ) -> None:
     """Re-check every frozen month before a metadata-only rebind.
 
@@ -437,16 +422,40 @@ def _verify_existing_publication(
     here catches an incorrectly unchanged generation and fails closed instead of
     silently advertising a stale or modified frozen publication.
     """
-    for partition in manifest.get("partitions", []):
+    expected_range = {"start": first.isoformat(), "end": last.isoformat()}
+    if manifest.get("range") != expected_range:
+        raise RuntimeError(
+            f"existing immutable publication has different bounds: {final_root}; "
+            f"recorded={manifest.get('range')} expected={expected_range}"
+        )
+    partitions = manifest.get("partitions")
+    months = list(_months(first, last))
+    if not isinstance(partitions, list) or len(partitions) != len(months):
+        raise RuntimeError("existing publication does not contain all expected partitions")
+    files = []
+    for partition, (start, end) in zip(partitions, months, strict=True):
         if not isinstance(partition, dict) or partition.get("status") != "frozen":
             raise RuntimeError("existing publication contains a non-frozen partition")
-        start = date.fromisoformat(str(partition.get("start"))[:10])
-        end = date.fromisoformat(str(partition.get("end_exclusive"))[:10])
-        for file_item in partition.get("files", []):
-            if not isinstance(file_item, dict):
-                raise RuntimeError("existing publication contains an invalid file record")
-            path = (final_root / str(file_item.get("path", ""))).resolve()
-            if path.parent != final_root and final_root not in path.parents:
+        if (
+            partition.get("start") != start.isoformat()
+            or partition.get("end_exclusive") != end.isoformat()
+            or partition.get("partition_key") != partition_key(start, end)
+        ):
+            raise RuntimeError("existing publication partition bounds differ from expected")
+        partition_files = partition.get("files")
+        expected_dir = f"year={start.year:04d}/month={start.month:02d}"
+        if (
+            not isinstance(partition_files, list)
+            or len(partition_files) != 2
+            or not all(isinstance(item, dict) for item in partition_files)
+            or {item.get("path") for item in partition_files}
+            != {f"{expected_dir}/bars.parquet", f"{expected_dir}/coverage.parquet"}
+        ):
+            raise RuntimeError("existing publication partition files differ from expected")
+        files.extend(partition_files)
+        for file_item in partition_files:
+            path = (final_root / str(file_item["path"])).resolve()
+            if final_root not in path.parents:
                 raise RuntimeError("existing publication file escapes its immutable root")
             if not path.is_file() or _sha256(path) != str(file_item.get("sha256", "")):
                 raise RuntimeError(f"existing publication file changed: {path}")
@@ -465,6 +474,8 @@ def _verify_existing_publication(
             raise RuntimeError(
                 f"existing frozen partition content identity changed: {partition.get('partition_key')}"
             )
+    if manifest.get("files") != files:
+        raise RuntimeError("existing publication file index differs from its partitions")
 
 
 def _file_record(root: Path, path: Path, rows: int, dataset_version: str) -> dict[str, object]:
@@ -679,12 +690,14 @@ def _resume_staging(
     first: date,
     last: date,
     reviewed_days: set[date],
+    scope_id: str,
 ) -> tuple[Path, dict[date, tuple[list[dict[str, object]], dict[str, object]]]]:
     """Reuse the most complete unfinalized staging directory for this version."""
     candidates: list[
         tuple[Path, dict[date, tuple[list[dict[str, object]], dict[str, object]]]]
     ] = []
-    for candidate in staging_parent.glob(f"{dataset_version}-*"):
+    staging_prefix = f"{dataset_version}-{scope_id}-"
+    for candidate in staging_parent.glob(f"{staging_prefix}*"):
         if not candidate.is_dir() or (candidate / "manifest.json").exists():
             continue
         completed: dict[date, tuple[list[dict[str, object]], dict[str, object]]] = {}
@@ -707,7 +720,7 @@ def _resume_staging(
             len(completed),
         )
         return staging, completed
-    staging = staging_parent / f"{dataset_version}-{uuid.uuid4().hex}"
+    staging = staging_parent / f"{staging_prefix}{uuid.uuid4().hex}"
     staging.mkdir()
     return staging, {}
 
@@ -776,24 +789,26 @@ def _publish_locked(
         if first > last:
             raise RuntimeError(f"empty publication range: {first}..{last}")
         reviewed_days = _verify_reviewed_days(snapshot)
+        full_publication = first == bounds["first"] and last == bounds["last"]
+        scope_id = "full"
         final_root = parent / dataset_version
+        if not full_publication:
+            range_id = f"{first}_{last}"
+            final_root = parent / ".bounded" / dataset_version / range_id / market_version_start
+            final_root.parent.mkdir(parents=True, exist_ok=True)
+            scope_id = f"bounded-{range_id}-{market_version_start}"
         if final_root.is_dir():
             manifest_path = final_root / "manifest.json"
-            try:
-                existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise RuntimeError(f"published manifest is unreadable: {manifest_path}") from exc
-            if (
-                not isinstance(existing_manifest, dict)
-                or existing_manifest.get("dataset_id") != DATASET_ID
-                or existing_manifest.get("dataset_version") != dataset_version
-            ):
-                raise RuntimeError(f"published manifest identity mismatch: {manifest_path}")
-            _verify_existing_publication(snapshot, final_root, existing_manifest)
+            existing_manifest = _read_published_manifest(manifest_path, dataset_version)
+            _verify_existing_publication(snapshot, final_root, existing_manifest, first, last)
             current_dataset, market_version = _current_versions()
-            if current_dataset != dataset_version:
-                raise RuntimeError("dataset version changed before mapping existing publication")
-            manifest = _rebind_existing_manifest(final_root, dataset_version, market_version)
+            _require_version_unchanged("dataset", dataset_version, current_dataset)
+            _require_version_unchanged("market data version", market_version_start, market_version)
+            if not full_publication:
+                if existing_manifest.get("market_data_version") != market_version:
+                    raise RuntimeError(f"bounded manifest market version mismatch: {manifest_path}")
+                return existing_manifest
+            manifest = _rebind_existing_manifest(final_root, existing_manifest, market_version)
             manifest_sha = _sha256(manifest_path)
             _record_mapping(
                 dataset_version,
@@ -804,7 +819,7 @@ def _publish_locked(
             mark_stock_daily_publication_online(dataset_version)
             return manifest
         staging, completed_months = _resume_staging(
-            staging_parent, dataset_version, first, last, reviewed_days
+            staging_parent, dataset_version, first, last, reviewed_days, scope_id
         )
         reusable = discover_reusable_partitions(parent, dataset_version)
         files: list[dict[str, object]] = []
@@ -1031,6 +1046,10 @@ def _publish_locked(
                 "published_at_utc": datetime.now(UTC),
                 "publication_stats": publication_stats,
             }
+            if not full_publication:
+                manifest["relative_root"] = final_root.relative_to(export_root).as_posix()
+                for item in files:
+                    item.pop("url", None)
             manifest_path = staging / "manifest.json"
             manifest_path.write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2, default=str) + "\n",
@@ -1038,6 +1057,8 @@ def _publish_locked(
             )
             manifest_sha = _sha256(manifest_path)
             os.replace(staging, final_root)
+            if not full_publication:
+                return manifest
             _record_mapping(
                 dataset_version,
                 market_version,
@@ -1068,6 +1089,7 @@ def main() -> int:
     parser.add_argument("--row-group-mib", type=int, choices=(64, 128), default=128)
     parser.add_argument(
         "--start",
+        help="Start of a bounded local export. Only full exports are published to the API.",
         type=date.fromisoformat,
         default=os.getenv("MARKETHUB_STOCK_DAILY_EXPORT_START") or None,
     )
