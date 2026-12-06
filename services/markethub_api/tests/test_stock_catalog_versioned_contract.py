@@ -284,12 +284,13 @@ def test_health_data_version_changes_only_when_catalog_snapshot_or_market_facts_
     assert switched != first
 
 
-def test_catalog_http_keeps_success_shape_etag_and_304_while_quarantine_bypasses_caches(
+def test_catalog_http_keeps_success_shape_and_bypasses_caches_when_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     versioned_object_cache.clear()
     stocks._REFERENCE_RESPONSE_CACHE.clear()
     page_calls: list[str] = []
+    catalog_available = {"value": True}
     monkeypatch.setattr(
         stocks,
         "catalog_publication_readiness",
@@ -303,6 +304,11 @@ def test_catalog_http_keeps_success_shape_etag_and_304_while_quarantine_bypasses
             raise HTTPException(
                 status_code=409,
                 detail={"code": "CATALOG_DATA_VERSION_QUARANTINED", "message": "re-pin"},
+            )
+        if not catalog_available["value"]:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "CATALOG_UNAVAILABLE", "message": "catalog unavailable"},
             )
         return ResolvedCatalogVersion(data_version, "mhc-v1-current")
 
@@ -336,6 +342,11 @@ def test_catalog_http_keeps_success_shape_etag_and_304_while_quarantine_bypasses
         headers={"If-None-Match": healthy.headers["ETag"]},
     )
     quarantined = client.get("/api/stocks/catalog?data_version=mhf-v1-quarantined")
+    catalog_available["value"] = False
+    unavailable = client.get(
+        "/api/stocks/catalog?data_version=mhf-v1-current",
+        headers={"If-None-Match": healthy.headers["ETag"]},
+    )
 
     assert healthy.status_code == 200
     assert healthy.json() == [
@@ -355,6 +366,8 @@ def test_catalog_http_keeps_success_shape_etag_and_304_while_quarantine_bypasses
     assert cached.status_code == 304
     assert quarantined.status_code == 409
     assert quarantined.json()["code"] == "CATALOG_DATA_VERSION_QUARANTINED"
+    assert unavailable.status_code == 503
+    assert unavailable.json()["code"] == "CATALOG_UNAVAILABLE"
     assert page_calls == ["mhc-v1-current"]
 
 
