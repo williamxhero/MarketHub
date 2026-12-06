@@ -1,0 +1,265 @@
+"""Check a one-day daily recovery roster against reviewed evidence and dated facts.
+
+This entry point prepares the exact roster for an isolated or separately admitted
+recovery. It has no database connection or catalogue/publication write path.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import date
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+import stat
+from urllib.parse import urlsplit
+
+
+MARKETS = {"SHSE", "SZSE", "BJSE"}
+AUTHORITY_HOSTS = {
+    "SHSE": {"www.sse.com.cn", "static.sse.com.cn", "static.cninfo.com.cn"},
+    "SZSE": {"www.szse.cn", "disc.static.szse.cn", "static.cninfo.com.cn"},
+    "BJSE": {"www.bse.cn", "www.bseinfo.net", "static.cninfo.com.cn"},
+}
+SHA256 = re.compile(r"[a-f0-9]{64}")
+ARTIFACTS = ("daily", "price_bands", "adjustment_factors")
+MAX_BYTES = 40 * 1024 * 1024
+
+
+class ScopeError(ValueError):
+    """The input cannot prove the exact requested recovery scope."""
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ScopeError(message)
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON member: {key}")
+        result[key] = value
+    return result
+
+
+def require_local_regular_path(path: Path) -> Path:
+    if str(path).startswith(("\\\\", "//")):
+        raise ScopeError("network or device paths are not supported")
+    absolute = path.absolute()
+    if os.name == "nt":
+        require(re.fullmatch(r"[A-Za-z]:", absolute.drive) is not None,
+                "only local drive paths are supported")
+        import ctypes
+
+        drive_type = ctypes.windll.kernel32.GetDriveTypeW(str(absolute.anchor))
+        # Unknown, disconnected, remote, and device roots cannot establish a
+        # local evidence source. Check the root before stat'ing any descendants.
+        require(drive_type in {2, 3, 5, 6}, "only local drive paths are supported")
+    for component in (*reversed(absolute.parents), absolute):
+        attributes = component.lstat()
+        require(not stat.S_ISLNK(attributes.st_mode)
+                and not (getattr(attributes, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                f"linked input paths are not supported: {path.name}")
+    require(stat.S_ISREG(attributes.st_mode), f"expected a regular local file: {path.name}")
+    return absolute
+
+
+def read_verified(path: Path, expected: str, *, size: int | None = None) -> bytes:
+    require(isinstance(expected, str) and SHA256.fullmatch(expected) is not None,
+            f"invalid SHA-256: {path.name}")
+    local_path = require_local_regular_path(path)
+    with local_path.open("rb") as stream:
+        data = stream.read(MAX_BYTES + 1)
+    require(len(data) <= MAX_BYTES and (size is None or len(data) == size)
+            and sha256(data).hexdigest() == expected, f"size or SHA-256 mismatch: {path.name}")
+    return data
+
+
+def read_json(path: Path, expected: str, *, size: int | None = None) -> dict:
+    result = json.loads(read_verified(path, expected, size=size), object_pairs_hook=unique_object)
+    require(isinstance(result, dict), f"expected a JSON object: {path.name}")
+    return result
+
+
+def child(directory: Path, file_name: str) -> Path:
+    require(isinstance(file_name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", file_name) is not None
+            and file_name not in {".", ".."}, "invalid input member name")
+    return directory / file_name
+
+
+def exact_day(value: str) -> date:
+    day = date.fromisoformat(value)
+    require(day.isoformat() == value, f"invalid date form: {value}")
+    return day
+
+
+def rows_by_key(rows: list[dict], label: str) -> dict[tuple[str, str], dict]:
+    require(isinstance(rows, list), f"{label} is not a row list")
+    result = {}
+    for row in rows:
+        require(isinstance(row, dict), f"invalid {label} row")
+        market, code = row.get("market"), row.get("code")
+        require(isinstance(market, str) and market in MARKETS and isinstance(code, str)
+                and re.fullmatch(r"[0-9]{6}", code) is not None and code != "000000",
+                f"invalid {label} A-share identity")
+        require(not ((market == "SHSE" and code.startswith("900"))
+                     or (market == "SZSE" and code.startswith("200"))), f"B-share in {label}: {market}:{code}")
+        key = market, code
+        require(key not in result, f"duplicate {label} identity: {market}:{code}")
+        result[key] = row
+    require(len({code for _, code in result}) == len(result), f"ambiguous {label} code across markets")
+    return result
+
+
+def compare_keys(actual: set, expected: set, label: str) -> None:
+    if actual != expected:
+        missing, extra = sorted(expected - actual), sorted(actual - expected)
+        raise ScopeError(f"{label} identity mismatch: missing={len(missing)} {missing[:5]}, "
+                         f"extra={len(extra)} {extra[:5]}")
+
+
+def reviewed_roster(target: date, snapshot: dict, receipt: dict, notice_path: Path) -> tuple[set, set, list]:
+    active = set(rows_by_key(snapshot["active"], "active reference"))
+    halted = set(rows_by_key(snapshot["halted"], "suspension"))
+    controls = rows_by_key(snapshot["controls"], "production comparison")
+    events = rows_by_key(receipt["identity_differences"], "notice evidence")
+    require(events and set(controls) == set(events), "notice list differs from the reference comparison")
+    require(halted <= active, "a suspended identity is missing from the active reference")
+    added, removed = set(), set()
+    changes = []
+    for key, event in sorted(events.items()):
+        market, code = key
+        reference = controls[key]["reference"]
+        require(reference == event["production_reference"], f"reference state changed: {market}:{code}")
+        effective = exact_day(event["effective_date"])
+        require(effective <= target, f"notice is not effective by the target date: {market}:{code}")
+        url = urlsplit(event["url"])
+        require(url.scheme == "https" and url.hostname in AUTHORITY_HOSTS[market]
+                and not url.username and not url.password and not url.port and not url.query
+                and not url.fragment and url.path.lower().endswith(".pdf"),
+                f"unexpected disclosure origin: {market}:{code}")
+        size, page = event["bytes"], event["pdf_page"]
+        require(type(size) is int and size > 5 and type(page) is int and page > 0,
+                f"invalid PDF receipt: {market}:{code}")
+        pdf = read_verified(child(notice_path, event["file"]), event["sha256"], size=size)
+        require(pdf.startswith(b"%PDF-"), f"invalid PDF header: {market}:{code}")
+        action = event["action"]
+        if action == "listed":
+            require(key not in active and (reference is None or reference["identity_status"] == "provisional"),
+                    f"listing conflicts with current authoritative roster: {market}:{code}")
+            added.add(key)
+        elif action == "delisted":
+            require(key in active and key not in halted and reference is not None
+                    and reference["identity_status"] == "authoritative",
+                    f"delisting cannot remove an unproven baseline identity: {market}:{code}")
+            removed.add(key)
+        else:
+            raise ScopeError(f"unsupported lifecycle event: {action}")
+        changes.append({"market": market, "code": code, "action": action,
+                        "effective_date": effective.isoformat(), "notice_sha256": event["sha256"]})
+    effective_roster = active - removed | added
+    require(len({code for _, code in effective_roster}) == len(effective_roster),
+            "effective roster contains an ambiguous code across markets")
+    return effective_roster, halted, changes
+
+
+def real_value(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def checked_facts(target: date, manifest: dict, directory: Path) -> dict:
+    artifacts = manifest["facts"]["input_artifacts"]
+    require(set(artifacts) == set(ARTIFACTS), "rehearsal must contain all three fact files")
+    facts = {}
+    for kind in ARTIFACTS:
+        item = artifacts[kind]
+        require(type(item["bytes"]) is int and type(item["row_count"]) is int,
+                f"invalid {kind} file receipt")
+        file = child(directory, item["file"])
+        data = read_json(file, item["sha256"], size=item["bytes"])
+        require(data["trade_date"] == target.isoformat(), f"wrong trade date for {kind}")
+        rows = rows_by_key(data["rows"], kind)
+        require(len(rows) == item["row_count"] and rows, f"wrong row count for {kind}")
+        facts[kind] = rows
+    for row in facts["daily"].values():
+        require(row["is_suspended"] is False and all(real_value(row[field]) and row[field] > 0 for field in
+                ("open", "high", "low", "close", "volume", "amount")), "daily contains an incomplete traded row")
+    for row in facts["adjustment_factors"].values():
+        require(real_value(row["adj_factor"]) and row["adj_factor"] > 0, "invalid adjustment factor")
+    tdx_hash = manifest["source_inputs"]["tdx_daily_and_price_band_sha256"]
+    require(isinstance(tdx_hash, str) and SHA256.fullmatch(tdx_hash) is not None, "invalid TDX source digest")
+    require(all(row["source_evidence_sha256"] == tdx_hash for row in facts["price_bands"].values()),
+            "price band source digest differs from the rehearsed archive")
+    return facts
+
+
+def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
+    target = exact_day(args.trade_date)
+    snapshot = read_json(args.reference, args.reference_sha256)
+    receipt = read_json(args.notices, args.notices_sha256)
+    manifest = read_json(args.facts, args.facts_sha256)
+    require(all(doc["target_trade_date"] == args.trade_date for doc in (snapshot, receipt, manifest)),
+            "inputs describe a different trade date")
+    require(snapshot.get("format") == "markethub-stock-reference-observation-v1"
+            and snapshot.get("read_only") is True, "expected a read-only reference observation")
+    require(snapshot.get("evidence_receipt_sha256") == args.notices_sha256,
+            "reference observation did not reconcile these notices")
+    require(receipt.get("catalog_population_complete") is False and receipt.get("production_writes") == 0
+            and manifest.get("format") == "markethub-dated-stock-data-rehearsal-v1"
+            and manifest.get("production_writes") == 0, "inputs must be scoped recovery evidence")
+    listed, halted, changes = reviewed_roster(target, snapshot, receipt, args.notices.parent)
+    facts = checked_facts(target, manifest, args.facts.parent)
+    compare_keys(set(facts["daily"]), listed - halted, "daily")
+    compare_keys(set(facts["price_bands"]), listed, "price bands")
+    compare_keys(set(facts["adjustment_factors"]), listed - halted, "adjustment factors")
+    report = {
+        "format": "markethub-dated-stock-reference-scope-v1",
+        "target_trade_date": args.trade_date,
+        "decision": "ready_for_isolated_replay",
+        "reference_sha256": args.reference_sha256,
+        "notice_receipt_sha256": args.notices_sha256,
+        "fact_rehearsal_sha256": args.facts_sha256,
+        "native_release_archive_sha256": manifest["native_release_archive_sha256"],
+        "baseline_release": snapshot["release"],
+        "scope_counts": {market: {"listed": sum(entry[0] == market for entry in listed),
+                                  "halted": sum(entry[0] == market for entry in halted),
+                                  "priced": sum(entry[0] == market for entry in listed - halted)}
+                         for market in sorted(MARKETS)},
+        "reviewed_changes": changes,
+        "priced": sorted(listed - halted),
+        "suspended": sorted(halted),
+        "catalog_authority_granted": False,
+        "production_admission": False,
+        "production_writes": 0,
+    }
+    return report, snapshot, facts
+
+
+def preflight(args: argparse.Namespace) -> dict:
+    report, _, _ = prepare_recovery(args)
+    return report
+
+
+def add_evidence_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--trade-date", required=True)
+    for argument in ("reference", "notices", "facts"):
+        parser.add_argument("--" + argument, type=Path, required=True)
+        parser.add_argument("--" + argument + "-sha256", required=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_evidence_arguments(parser)
+    try:
+        print(json.dumps(preflight(parser.parse_args()), sort_keys=True))
+    except (OSError, TypeError, KeyError, ValueError, OverflowError) as error:
+        parser.exit(2, f"{parser.prog}: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

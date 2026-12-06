@@ -18,6 +18,7 @@ import pyarrow.parquet as pq
 from psycopg.rows import dict_row
 from services.daily_coverage_read_model import (
     ensure_current_stock_daily_coverage,
+    inspect_stock_daily_day,
     mark_stock_daily_publication_online,
 )
 from services.market_data_version import current_market_data_version
@@ -97,18 +98,43 @@ COVERAGE_SCHEMA = pa.schema(
     metadata={b"schema_version": SCHEMA_VERSION.encode()},
 )
 
-_COVERAGE_SQL = """
-with catalog as materialized (
+# Reviewed dated keys replace the ordinary universe only for their trade date.
+# The publisher checks the receipt against facts and reference in its snapshot.
+_PUBLICATION_SCOPE_SQL = """
+with bounds as not materialized (
+    select %s::date as first, %s::date as end_exclusive
+), recovery_provisional as materialized (
+    select distinct stock.market, stock.code
+    from audit.stock_daily_recovery_scope scope
+    cross join lateral jsonb_to_recordset(scope.provisional_keys) as stock(market text, code text)
+), catalog as materialized (
     select distinct on (code) market,code,listed_date,delisted_date
-    from ref.stock where code<>'000000'
+    from ref.stock
+    where code<>'000000'
+      and not (identity_status='provisional' and exists (
+          select 1 from recovery_provisional recovered
+          where recovered.market=ref.stock.market and recovered.code=ref.stock.code
+      ))
     order by code,(delisted_date is null) desc,listed_date desc,market
-), universe as materialized (
+), reviewed_scope as materialized (
+    select scope.trade_date,scope.expected_priced
+    from audit.stock_daily_recovery_scope scope cross join bounds
+    where scope.trade_date>=bounds.first and scope.trade_date<bounds.end_exclusive
+), reviewed_priced as materialized (
+    select distinct scope.trade_date,stock.market,stock.code
+    from reviewed_scope scope
+    cross join lateral jsonb_to_recordset(scope.expected_priced) as stock(market text, code text)
+)
+"""
+
+_COVERAGE_SQL = _PUBLICATION_SCOPE_SQL + """
+, universe as materialized (
     select market,code,
            case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
            delisted_date
-    from catalog
-    where (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < %s::date
-      and (delisted_date is null or delisted_date > %s::date)
+    from catalog cross join bounds
+    where (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < bounds.end_exclusive
+      and (delisted_date is null or delisted_date > bounds.first)
       and (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < coalesce(delisted_date,date 'infinity')
       and (
         (market='SHSE' and left(code,1)='6')
@@ -125,15 +151,24 @@ with catalog as materialized (
         )
       )
 ), open_dates as materialized (
-    select trade_date from ref.trade_calendar
-    where exchange='SHSE' and is_open and trade_date >= %s::date and trade_date < %s::date
+    select trade_date from ref.trade_calendar cross join bounds
+    where exchange='SHSE' and is_open and trade_date >= bounds.first and trade_date < bounds.end_exclusive
 ), expected as materialized (
     select u.market,u.code,d.trade_date from universe u cross join open_dates d
     where (u.listed_date is null or u.listed_date<=d.trade_date) and (u.delisted_date is null or d.trade_date<u.delisted_date)
+      and not exists (select 1 from reviewed_scope scope where scope.trade_date=d.trade_date)
       and not exists (
         select 1 from fact.stock_suspension_history s where s.market=u.market and s.code=u.code and s.status='suspended'
           and s.suspend_start_date<=d.trade_date and s.suspend_end_date>=d.trade_date
       )
+    union all
+    select priced.market,priced.code,priced.trade_date from reviewed_priced priced
+    join open_dates d on d.trade_date=priced.trade_date
+), coverage_keys as (
+    select market,code from universe
+    union
+    select priced.market,priced.code from reviewed_priced priced
+    join open_dates d on d.trade_date=priced.trade_date
 )
 select u.market,u.code,count(e.trade_date)::int as expected_rows,
        count(e.trade_date)::int as actual_rows,
@@ -141,44 +176,53 @@ select u.market,u.code,count(e.trade_date)::int as expected_rows,
        '{}'::date[] as missing_trade_dates,
        true as complete,
        0::int as duplicate_rows
-from universe u left join expected e on e.market=u.market and e.code=u.code
+from coverage_keys u left join expected e on e.market=u.market and e.code=u.code
 group by u.market,u.code order by u.market,u.code
 """
 
-_BARS_SQL = """
-with catalog as materialized (
-    select distinct on (code) market,code,
+_BARS_SQL = _PUBLICATION_SCOPE_SQL + """
+, bar_catalog as (
+    select market,code,
            case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
            delisted_date
-    from ref.stock where code<>'000000'
-    order by code,(delisted_date is null) desc,listed_date desc,market
+    from catalog
 )
 select b.market,b.code,b.trade_date,b.open,b.high,b.low,b.close,b.volume,b.amount,
        coalesce(b.is_suspended,false) as is_suspended,coalesce(b.is_st,false) as is_st,
        b.pre_close,b.change,b.pct_chg,b.adj_factor,b.loaded_at
 from fact.stock_daily_1d b
-join catalog s on s.market=b.market and s.code=b.code
-where b.trade_date >= %s::date and b.trade_date < %s::date
+cross join bounds
+left join bar_catalog s on s.market=b.market and s.code=b.code
+left join reviewed_scope scope on scope.trade_date=b.trade_date
+left join reviewed_priced priced on priced.trade_date=b.trade_date and priced.market=b.market and priced.code=b.code
+where b.trade_date >= bounds.first and b.trade_date < bounds.end_exclusive
   and (
-    (b.market='SHSE' and left(b.code,1)='6')
-    or (b.market='SZSE' and left(b.code,1) in ('0','3'))
+    (scope.trade_date is not null and priced.code is not null and not coalesce(b.is_suspended,false))
     or (
-        b.market='BJSE'
+        scope.trade_date is null and s.code is not null
         and (
-            (left(b.code,3)='920' and s.listed_date >= date '2024-04-22')
-            or exists (
-                select 1 from ref.stock_code_migration migration
-                where migration.old_market='BJSE' and migration.old_code=b.code
+            (b.market='SHSE' and left(b.code,1)='6')
+            or (b.market='SZSE' and left(b.code,1) in ('0','3'))
+            or (
+                b.market='BJSE'
+                and (
+                    (left(b.code,3)='920' and s.listed_date >= date '2024-04-22')
+                    or exists (
+                        select 1 from ref.stock_code_migration migration
+                        where migration.old_market='BJSE' and migration.old_code=b.code
+                    )
+                )
             )
         )
+        and (s.listed_date is null or s.listed_date<=b.trade_date)
+        and (s.delisted_date is null or b.trade_date<s.delisted_date)
+        and s.listed_date < coalesce(s.delisted_date,date 'infinity')
     )
   )
   and (
     coalesce(b.is_suspended,false)=true
     or (b.open is not null and b.high is not null and b.low is not null and b.close is not null and b.volume is not null)
   )
-  and (s.listed_date is null or s.listed_date<=b.trade_date) and (s.delisted_date is null or b.trade_date<s.delisted_date)
-  and s.listed_date < coalesce(s.delisted_date,date 'infinity')
   and not exists (
     select 1 from fact.stock_suspension_history x where x.market=b.market and x.code=b.code and x.status='suspended'
       and x.suspend_start_date<=b.trade_date and x.suspend_end_date>=b.trade_date
@@ -324,7 +368,7 @@ def _sha256(path: Path) -> str:
 
 
 def _read_published_manifest(
-    path: Path, dataset_version: str, market_version: str
+    path: Path, dataset_version: str
 ) -> dict[str, object]:
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -337,35 +381,16 @@ def _read_published_manifest(
         or manifest.get("dataset_version") != dataset_version
     ):
         raise RuntimeError(f"published manifest identity mismatch: {path}")
-    if manifest.get("market_data_version") != market_version:
-        raise RuntimeError(
-            f"published manifest market version mismatch: expected={market_version} path={path}"
-        )
     return manifest
 
 
 def _rebind_existing_manifest(
-    final_root: Path, dataset_version: str, market_version: str
+    final_root: Path, manifest: dict[str, object], market_version: str
 ) -> dict[str, object]:
     """Change only the market-version binding while preserving immutable files."""
     manifest_path = final_root / "manifest.json"
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"published manifest is unreadable: {manifest_path}") from exc
-    if (
-        manifest.get("dataset_id") != DATASET_ID
-        or manifest.get("dataset_version") != dataset_version
-    ):
-        raise RuntimeError(f"published manifest identity mismatch: {manifest_path}")
     if manifest.get("market_data_version") == market_version:
         return manifest
-    for file_item in manifest.get("files", []):
-        if not isinstance(file_item, dict):
-            raise RuntimeError("published manifest contains an invalid file record")
-        path = final_root / str(file_item.get("path", ""))
-        if not path.is_file() or _sha256(path) != str(file_item.get("sha256", "")):
-            raise RuntimeError(f"cannot rebind manifest with invalid immutable file: {path}")
     old_market_version = str(manifest.get("market_data_version", ""))
     if old_market_version.startswith("mhf-v1-"):
         history = final_root / "manifests"
@@ -385,7 +410,11 @@ def _rebind_existing_manifest(
 
 
 def _verify_existing_publication(
-    connection: psycopg.Connection[Any], final_root: Path, manifest: dict[str, object]
+    connection: psycopg.Connection[Any],
+    final_root: Path,
+    manifest: dict[str, object],
+    first: date,
+    last: date,
 ) -> None:
     """Re-check every frozen month before a metadata-only rebind.
 
@@ -393,16 +422,40 @@ def _verify_existing_publication(
     here catches an incorrectly unchanged generation and fails closed instead of
     silently advertising a stale or modified frozen publication.
     """
-    for partition in manifest.get("partitions", []):
+    expected_range = {"start": first.isoformat(), "end": last.isoformat()}
+    if manifest.get("range") != expected_range:
+        raise RuntimeError(
+            f"existing immutable publication has different bounds: {final_root}; "
+            f"recorded={manifest.get('range')} expected={expected_range}"
+        )
+    partitions = manifest.get("partitions")
+    months = list(_months(first, last))
+    if not isinstance(partitions, list) or len(partitions) != len(months):
+        raise RuntimeError("existing publication does not contain all expected partitions")
+    files = []
+    for partition, (start, end) in zip(partitions, months, strict=True):
         if not isinstance(partition, dict) or partition.get("status") != "frozen":
             raise RuntimeError("existing publication contains a non-frozen partition")
-        start = date.fromisoformat(str(partition.get("start"))[:10])
-        end = date.fromisoformat(str(partition.get("end_exclusive"))[:10])
-        for file_item in partition.get("files", []):
-            if not isinstance(file_item, dict):
-                raise RuntimeError("existing publication contains an invalid file record")
-            path = (final_root / str(file_item.get("path", ""))).resolve()
-            if path.parent != final_root and final_root not in path.parents:
+        if (
+            partition.get("start") != start.isoformat()
+            or partition.get("end_exclusive") != end.isoformat()
+            or partition.get("partition_key") != partition_key(start, end)
+        ):
+            raise RuntimeError("existing publication partition bounds differ from expected")
+        partition_files = partition.get("files")
+        expected_dir = f"year={start.year:04d}/month={start.month:02d}"
+        if (
+            not isinstance(partition_files, list)
+            or len(partition_files) != 2
+            or not all(isinstance(item, dict) for item in partition_files)
+            or {item.get("path") for item in partition_files}
+            != {f"{expected_dir}/bars.parquet", f"{expected_dir}/coverage.parquet"}
+        ):
+            raise RuntimeError("existing publication partition files differ from expected")
+        files.extend(partition_files)
+        for file_item in partition_files:
+            path = (final_root / str(file_item["path"])).resolve()
+            if final_root not in path.parents:
                 raise RuntimeError("existing publication file escapes its immutable root")
             if not path.is_file() or _sha256(path) != str(file_item.get("sha256", "")):
                 raise RuntimeError(f"existing publication file changed: {path}")
@@ -421,6 +474,8 @@ def _verify_existing_publication(
             raise RuntimeError(
                 f"existing frozen partition content identity changed: {partition.get('partition_key')}"
             )
+    if manifest.get("files") != files:
+        raise RuntimeError("existing publication file index differs from its partitions")
 
 
 def _file_record(root: Path, path: Path, rows: int, dataset_version: str) -> dict[str, object]:
@@ -480,7 +535,7 @@ def _coverage_identity(
     connection: psycopg.Connection[Any], start: date, end: date
 ) -> tuple[list[dict[str, object]], int, str]:
     with connection.cursor() as cursor:
-        cursor.execute(_COVERAGE_SQL, (end, start, start, end))
+        cursor.execute(_COVERAGE_SQL, (start, end))
         rows = cursor.fetchall()
     if not rows:
         raise RuntimeError(f"empty all_a coverage: {start}..{end}")
@@ -602,12 +657,14 @@ def _staged_month(
     """Return one fully written monthly checkpoint, or make it eligible for rewrite."""
     part = staging / f"year={month_start.year:04d}" / f"month={month_start.month:02d}"
     bars_path, coverage_path = part / "bars.parquet", part / "coverage.parquet"
-    if not bars_path.is_file() or not coverage_path.is_file():
+    receipt_path = part / "checkpoint.json"
+    if not bars_path.is_file() or not coverage_path.is_file() or not receipt_path.is_file():
         return None
     try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         bars_rows = int(pq.ParquetFile(bars_path).metadata.num_rows)
         coverage_rows = int(pq.ParquetFile(coverage_path).metadata.num_rows)
-    except (OSError, pa.ArrowException):
+    except (OSError, ValueError, pa.ArrowException):
         LOGGER.warning(
             "discarding unreadable stock daily publication checkpoint month=%s staging=%s",
             month_start,
@@ -618,7 +675,15 @@ def _staged_month(
         _file_record(staging, bars_path, bars_rows, dataset_version),
         _file_record(staging, coverage_path, coverage_rows, dataset_version),
     ]
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("partition_key") != partition_key(month_start, month_end)
+        or receipt.get("files") != [item["sha256"] for item in files]
+    ):
+        return None
     return files, {
+        "source_sha256": receipt.get("source_sha256"),
+        "coverage_sha256": receipt.get("coverage_sha256"),
         "start": month_start,
         "end_exclusive": month_end,
         "partition_key": partition_key(month_start, month_end),
@@ -634,16 +699,22 @@ def _resume_staging(
     dataset_version: str,
     first: date,
     last: date,
+    reviewed_days: set[date],
+    scope_id: str,
 ) -> tuple[Path, dict[date, tuple[list[dict[str, object]], dict[str, object]]]]:
     """Reuse the most complete unfinalized staging directory for this version."""
     candidates: list[
         tuple[Path, dict[date, tuple[list[dict[str, object]], dict[str, object]]]]
     ] = []
-    for candidate in staging_parent.glob(f"{dataset_version}-*"):
+    staging_prefix = f"{dataset_version}-{scope_id}-"
+    for candidate in staging_parent.glob(f"{staging_prefix}*"):
         if not candidate.is_dir() or (candidate / "manifest.json").exists():
             continue
         completed: dict[date, tuple[list[dict[str, object]], dict[str, object]]] = {}
         for month_start, month_end in _months(first, last):
+            # Rebuild months carrying an explicitly reviewed recovery scope.
+            if any(month_start <= day < month_end for day in reviewed_days):
+                continue
             checkpoint = _staged_month(candidate, month_start, month_end, dataset_version)
             if checkpoint is not None:
                 completed[month_start] = checkpoint
@@ -659,7 +730,7 @@ def _resume_staging(
             len(completed),
         )
         return staging, completed
-    staging = staging_parent / f"{dataset_version}-{uuid.uuid4().hex}"
+    staging = staging_parent / f"{staging_prefix}{uuid.uuid4().hex}"
     staging.mkdir()
     return staging, {}
 
@@ -676,6 +747,21 @@ def publish(
         return _publish_locked(
             export_root, compression, row_group_target_bytes, start=start, end=end
         )
+
+
+def _verify_reviewed_days(snapshot: psycopg.Connection[Any]) -> set[date]:
+    reviewed_days = snapshot.execute(
+        "select trade_date from audit.stock_daily_recovery_scope order by trade_date"
+    ).fetchall()
+    dates = {row["trade_date"] for row in reviewed_days}
+    for trade_date in sorted(dates):
+        markets = inspect_stock_daily_day(snapshot, trade_date)
+        if not markets or any(
+            counts["expected"] <= 0 or counts["expected"] != counts["complete"]
+            for counts in markets.values()
+        ):
+            raise RuntimeError(f"reviewed stock daily coverage is incomplete for {trade_date}: {markets}")
+    return dates
 
 
 def _publish_locked(
@@ -712,24 +798,27 @@ def _publish_locked(
         last = min(bounds["last"], end) if end is not None else bounds["last"]
         if first > last:
             raise RuntimeError(f"empty publication range: {first}..{last}")
+        reviewed_days = _verify_reviewed_days(snapshot)
+        full_publication = first == bounds["first"] and last == bounds["last"]
+        scope_id = "full"
         final_root = parent / dataset_version
+        if not full_publication:
+            range_id = f"{first}_{last}"
+            final_root = parent / ".bounded" / dataset_version / range_id / market_version_start
+            final_root.parent.mkdir(parents=True, exist_ok=True)
+            scope_id = f"bounded-{range_id}-{market_version_start}"
         if final_root.is_dir():
             manifest_path = final_root / "manifest.json"
-            try:
-                existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise RuntimeError(f"published manifest is unreadable: {manifest_path}") from exc
-            if (
-                not isinstance(existing_manifest, dict)
-                or existing_manifest.get("dataset_id") != DATASET_ID
-                or existing_manifest.get("dataset_version") != dataset_version
-            ):
-                raise RuntimeError(f"published manifest identity mismatch: {manifest_path}")
-            _verify_existing_publication(snapshot, final_root, existing_manifest)
+            existing_manifest = _read_published_manifest(manifest_path, dataset_version)
+            _verify_existing_publication(snapshot, final_root, existing_manifest, first, last)
             current_dataset, market_version = _current_versions()
-            if current_dataset != dataset_version:
-                raise RuntimeError("dataset version changed before mapping existing publication")
-            manifest = _rebind_existing_manifest(final_root, dataset_version, market_version)
+            _require_version_unchanged("dataset", dataset_version, current_dataset)
+            _require_version_unchanged("market data version", market_version_start, market_version)
+            if not full_publication:
+                if existing_manifest.get("market_data_version") != market_version:
+                    raise RuntimeError(f"bounded manifest market version mismatch: {manifest_path}")
+                return existing_manifest
+            manifest = _rebind_existing_manifest(final_root, existing_manifest, market_version)
             manifest_sha = _sha256(manifest_path)
             _record_mapping(
                 dataset_version,
@@ -739,7 +828,9 @@ def _publish_locked(
             )
             mark_stock_daily_publication_online(dataset_version)
             return manifest
-        staging, completed_months = _resume_staging(staging_parent, dataset_version, first, last)
+        staging, completed_months = _resume_staging(
+            staging_parent, dataset_version, first, last, reviewed_days, scope_id
+        )
         reusable = discover_reusable_partitions(parent, dataset_version)
         files: list[dict[str, object]] = []
         partitions: list[dict[str, object]] = []
@@ -756,23 +847,17 @@ def _publish_locked(
         try:
             for month_start, month_end in _months(first, last):
                 checkpoint = completed_months.get(month_start)
-                if checkpoint is not None:
-                    checkpoint_files, checkpoint_partition = checkpoint
-                    source_rows, source_sha = _bars_identity(snapshot, month_start, month_end)
-                    _coverage_records, expected_bars, coverage_sha = _coverage_identity(
-                        snapshot, month_start, month_end
-                    )
-                    if (
-                        source_rows != int(checkpoint_partition.get("rows", -1))
-                        or expected_bars != source_rows
-                    ):
-                        raise RuntimeError(f"resumable staging identity changed: {month_start}")
-                    for item in checkpoint_files:
-                        if (
-                            not isinstance(item, dict)
-                            or not (staging / str(item.get("path", ""))).is_file()
-                        ):
-                            raise RuntimeError(f"resumable staging file is missing: {month_start}")
+                source_rows, source_sha = _bars_identity(snapshot, month_start, month_end)
+                coverage_records, expected_bars, coverage_sha = _coverage_identity(
+                    snapshot, month_start, month_end
+                )
+                if (
+                    checkpoint is not None
+                    and source_rows == expected_bars == checkpoint[1]["rows"]
+                    and source_sha == checkpoint[1]["source_sha256"]
+                    and coverage_sha == checkpoint[1]["coverage_sha256"]
+                ):
+                    checkpoint_files, _checkpoint_partition = checkpoint
                     files.extend(checkpoint_files)
                     partitions.append(
                         {
@@ -803,10 +888,6 @@ def _publish_locked(
                     )
                     continue
                 part = staging / f"year={month_start.year:04d}" / f"month={month_start.month:02d}"
-                source_rows, source_sha = _bars_identity(snapshot, month_start, month_end)
-                coverage_records, expected_bars, coverage_sha = _coverage_identity(
-                    snapshot, month_start, month_end
-                )
                 coverage_rows = len(coverage_records)
                 decision = plan_partition(
                     partition_key_value=partition_key(month_start, month_end),
@@ -834,6 +915,12 @@ def _publish_locked(
                         f"frozen stock daily partition changed: {decision.partition_key}; {decision.reason}"
                     )
                 part.mkdir(parents=True, exist_ok=True)
+                receipt_path = part / "checkpoint.json"
+                receipt_path.unlink(missing_ok=True)
+                # A rejected checkpoint may have reused hardlinks. Detach them before writing.
+                if decision.action != "reuse":
+                    (part / "bars.parquet").unlink(missing_ok=True)
+                    (part / "coverage.parquet").unlink(missing_ok=True)
                 if decision.action == "reuse":
                     candidate = decision.source or {}
                     source_root = Path(str(candidate["root"]))
@@ -913,6 +1000,15 @@ def _publish_locked(
                     publication_stats["bytes_written"] += sum(
                         int(item["bytes"]) for item in partition_files
                     )
+                receipt_path.write_text(
+                    json.dumps({
+                        "partition_key": partition_key(month_start, month_end),
+                        "source_sha256": source_sha,
+                        "coverage_sha256": coverage_sha,
+                        "files": [item["sha256"] for item in partition_files],
+                    }),
+                    encoding="utf-8",
+                )
                 files.extend(partition_files)
                 partitions.append(
                     {
@@ -965,6 +1061,13 @@ def _publish_locked(
                 "published_at_utc": datetime.now(UTC),
                 "publication_stats": publication_stats,
             }
+            if not full_publication:
+                manifest["relative_root"] = final_root.relative_to(export_root).as_posix()
+                for item in files:
+                    item.pop("url", None)
+            for partition_start, _ in _months(first, last):
+                month_root = staging / f"year={partition_start.year:04d}" / f"month={partition_start.month:02d}"
+                (month_root / "checkpoint.json").unlink(missing_ok=True)
             manifest_path = staging / "manifest.json"
             manifest_path.write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2, default=str) + "\n",
@@ -972,6 +1075,8 @@ def _publish_locked(
             )
             manifest_sha = _sha256(manifest_path)
             os.replace(staging, final_root)
+            if not full_publication:
+                return manifest
             _record_mapping(
                 dataset_version,
                 market_version,
@@ -1002,6 +1107,7 @@ def main() -> int:
     parser.add_argument("--row-group-mib", type=int, choices=(64, 128), default=128)
     parser.add_argument(
         "--start",
+        help="Start of a bounded local export. Only full exports are published to the API.",
         type=date.fromisoformat,
         default=os.getenv("MARKETHUB_STOCK_DAILY_EXPORT_START") or None,
     )

@@ -52,6 +52,21 @@ create table if not exists audit.dataset_version_publication (
     unique (dataset_id, dataset_version, market_data_version)
 );
 
+-- Each explicitly reviewed recovery is bound to one trade date. Store only
+-- the identity decisions and hashes of the verified input files.
+create table if not exists audit.stock_daily_recovery_scope (
+    trade_date date primary key,
+    reference_sha256 text not null check (reference_sha256 ~ '^[0-9a-f]{64}$'),
+    notice_receipt_sha256 text not null check (notice_receipt_sha256 ~ '^[0-9a-f]{64}$'),
+    fact_rehearsal_sha256 text not null check (fact_rehearsal_sha256 ~ '^[0-9a-f]{64}$'),
+    reviewed_changes jsonb not null check (jsonb_typeof(reviewed_changes) = 'array'),
+    baseline_active jsonb not null check (jsonb_typeof(baseline_active) = 'array'),
+    baseline_halted jsonb not null check (jsonb_typeof(baseline_halted) = 'array'),
+    expected_priced jsonb not null check (jsonb_typeof(expected_priced) = 'array'),
+    provisional_keys jsonb not null check (jsonb_typeof(provisional_keys) = 'array'),
+    recorded_at_utc timestamptz not null default clock_timestamp()
+);
+
 insert into audit.dataset_version_state(dataset_id,baseline_id,generation)
 select dataset_id,md5(dataset_id || clock_timestamp()::text || random()::text || txid_current()::text),1
 from unnest(array[
@@ -60,6 +75,14 @@ from unnest(array[
 ]::text[]) dataset_id
 on conflict (dataset_id) do nothing;
 
+-- Bounded legacy builds could populate the same cache as a full build.
+-- Invalidate that cache on the first installation of the dated scope input.
+update audit.dataset_version_state
+set generation=generation+1,updated_at_utc=clock_timestamp()
+where dataset_id='stock_daily_1d' and not exists (
+    select 1 from audit.dataset_version_dependency
+    where dataset_id='stock_daily_1d' and source_schema='audit' and source_table='stock_daily_recovery_scope'
+);
 delete from audit.dataset_version_dependency where managed_by='query_read_v3';
 
 insert into audit.dataset_version_dependency(dataset_id,source_schema,source_table,managed_by)
@@ -71,6 +94,8 @@ values
     ('stock_daily_1d','fact','stock_suspension_history','query_read_v3'),
     ('stock_daily_1d','ref','stock','query_read_v3'),
     ('stock_daily_1d','ref','trade_calendar','query_read_v3'),
+    ('stock_daily_1d','ref','stock_code_migration','query_read_v3'),
+    ('stock_daily_1d','audit','stock_daily_recovery_scope','query_read_v3'),
     ('stock_bar_1m','audit','stock_bar_1m_write_event','query_read_v3'),
     ('stock_bar_1m','fact','stock_suspension_history','query_read_v3'),
     ('stock_bar_1m','ref','stock','query_read_v3'),
@@ -135,6 +160,30 @@ begin
             );
         end if;
     end loop;
+end;
+$$;
+
+-- Receipt-only and code-mapping changes can both change coverage identity.
+-- Attach the public-version trigger on servers that already installed it.
+do $$
+declare target regclass;
+begin
+    if to_regprocedure('audit.bump_market_data_version()') is not null then
+        foreach target in array array[
+            to_regclass('audit.stock_daily_recovery_scope'),
+            to_regclass('ref.stock_code_migration')
+        ] loop
+            if target is not null and not exists (
+                select 1 from pg_trigger
+                where tgrelid=target and tgname='markethub_market_data_version_bump' and not tgisinternal
+            ) then
+                execute format(
+                    'create trigger markethub_market_data_version_bump after insert or update or delete or truncate on %s for each statement execute function audit.bump_market_data_version()',
+                    target
+                );
+            end if;
+        end loop;
+    end if;
 end;
 $$;
 

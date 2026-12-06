@@ -54,14 +54,21 @@ def _coverage_retry_config() -> tuple[int, float]:
     return attempts, backoff_seconds
 
 
-_CREATE_STATE_SQL = """
-create temporary table query_read_daily_state on commit drop as
-with catalog as materialized (
+_COVERAGE_STATE_SELECT_SQL = """
+with recovery_provisional as materialized (
+    select distinct stock.market, stock.code
+    from audit.stock_daily_recovery_scope scope
+    cross join lateral jsonb_to_recordset(scope.provisional_keys) as stock(market text, code text)
+), catalog as materialized (
     select distinct on (code) market,code,
            case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
            delisted_date
     from ref.stock
     where code<>'000000'
+      and not (identity_status='provisional' and exists (
+          select 1 from recovery_provisional recovered
+          where recovered.market=ref.stock.market and recovered.code=ref.stock.code
+      ))
       and ((market='SHSE' and left(code,1)='6')
         or (market='SZSE' and left(code,1) in ('0','3'))
         or (
@@ -78,22 +85,42 @@ with catalog as materialized (
 ), open_dates as materialized (
     select trade_date from ref.trade_calendar
     where exchange='SHSE' and is_open and trade_date between %s::date and %s::date
-), expected as materialized (
+), reviewed_actions as materialized (
+    select scope.trade_date, decision.market, decision.code, decision.action
+    from audit.stock_daily_recovery_scope scope join open_dates using (trade_date)
+    cross join lateral jsonb_to_recordset(scope.reviewed_changes) as decision(market text, code text, action text)
+), dated_catalog as (
     select catalog.market,catalog.code,open_dates.trade_date
     from catalog cross join open_dates
     where (catalog.listed_date is null or catalog.listed_date<=open_dates.trade_date)
       and (catalog.delisted_date is null or open_dates.trade_date<catalog.delisted_date)
       and not exists (
+        select 1 from reviewed_actions decision
+        where decision.trade_date=open_dates.trade_date and decision.market=catalog.market
+          and decision.code=catalog.code and decision.action='delisted'
+      )
+    union all
+    select decision.market,decision.code,decision.trade_date
+    from reviewed_actions decision
+    where decision.action='listed' and not exists (
+        select 1 from catalog
+        where catalog.market=decision.market and catalog.code=decision.code
+          and (catalog.listed_date is null or catalog.listed_date<=decision.trade_date)
+          and (catalog.delisted_date is null or decision.trade_date<catalog.delisted_date)
+    )
+), expected as materialized (
+    select catalog.market,catalog.code,catalog.trade_date
+    from dated_catalog catalog
+    where not exists (
         select 1 from fact.stock_suspension_history suspension
         where suspension.market=catalog.market and suspension.code=catalog.code
           and suspension.status='suspended'
-          and suspension.suspend_start_date<=open_dates.trade_date
-          and suspension.suspend_end_date>=open_dates.trade_date
+          and catalog.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
       )
       and not exists (
         select 1 from fact.stock_daily_1d suspended_daily
         where suspended_daily.market=catalog.market and suspended_daily.code=catalog.code
-          and suspended_daily.trade_date=open_dates.trade_date
+          and suspended_daily.trade_date=catalog.trade_date
           and coalesce(suspended_daily.is_suspended,false)=true
       )
 )
@@ -108,6 +135,81 @@ from expected
 left join fact.stock_daily_1d daily
   on daily.market=expected.market and daily.code=expected.code and daily.trade_date=expected.trade_date
 group by expected.market,expected.code,expected.trade_date
+"""
+
+
+_CREATE_STATE_SQL = "create temporary table query_read_daily_state on commit drop as" + _COVERAGE_STATE_SELECT_SQL
+
+
+_CHECK_DATED_SCOPE_SQL = """
+with scopes as materialized (
+    select trade_date,baseline_active,baseline_halted,expected_priced
+    from audit.stock_daily_recovery_scope where trade_date between %s::date and %s::date
+), reviewed_sets as materialized (
+    select scope.trade_date, stock.market, stock.code, 'active' as kind from scopes scope
+    cross join lateral jsonb_to_recordset(scope.baseline_active) as stock(market text, code text)
+    union all
+    select scope.trade_date, stock.market, stock.code, 'halted' as kind from scopes scope
+    cross join lateral jsonb_to_recordset(scope.baseline_halted) as stock(market text, code text)
+), live_active as materialized (
+    select scope.trade_date, stock.market, stock.code
+    from scopes scope join ref.stock stock
+      on stock.listed_date <= scope.trade_date
+     and (stock.delisted_date is null or stock.delisted_date > scope.trade_date)
+    where stock.market in ('SHSE','SZSE','BJSE') and stock.code <> '000000'
+      and stock.identity_status = 'authoritative'
+      and not (stock.market = 'SHSE' and left(stock.code,3) = '900')
+      and not (stock.market = 'SZSE' and left(stock.code,3) = '200')
+), live_sets as materialized (
+    select trade_date,market,code,'active' as kind from live_active
+    union all
+    select active.trade_date,active.market,active.code,'halted' as kind from live_active active
+    where exists (
+        select 1 from fact.stock_suspension_history halt
+        where halt.market=active.market and halt.code=active.code and halt.status='suspended'
+          and active.trade_date between halt.suspend_start_date and halt.suspend_end_date
+    )
+), roster_differences as (
+    (select * from reviewed_sets except select * from live_sets)
+    union all
+    (select * from live_sets except select * from reviewed_sets)
+), approved_priced as materialized (
+    select scope.trade_date, stock.market, stock.code from scopes scope
+    cross join lateral jsonb_to_recordset(scope.expected_priced) as stock(market text, code text)
+), calculated_priced as (
+    select state.trade_date,state.market,state.code
+    from query_read_daily_state state join scopes using (trade_date)
+), priced_differences as (
+    (select * from approved_priced except select * from calculated_priced)
+    union all
+    (select * from calculated_priced except select * from approved_priced)
+), permitted_facts as (
+    select trade_date,market,code from approved_priced
+    union all
+    select trade_date,market,code from reviewed_sets where kind='halted'
+)
+select trade_date,market,code,kind
+from (
+    select scope.trade_date,null as market,null as code,'calendar' as kind,1 as priority from scopes scope
+    where not exists (
+        select 1 from ref.trade_calendar cal
+        where cal.exchange='SHSE' and cal.trade_date=scope.trade_date and cal.is_open
+    )
+    union all
+    select trade_date,market,code,kind,2 from roster_differences
+    union all
+    select trade_date,market,code,'priced',3 from priced_differences
+    union all
+    select daily.trade_date,daily.market,daily.code,'unexpected_fact',4
+    from scopes scope join fact.stock_daily_1d daily using (trade_date)
+    where daily.market in ('SHSE','SZSE','BJSE')
+      and not exists (
+        select 1 from permitted_facts permitted
+        where (permitted.trade_date,permitted.market,permitted.code)=(daily.trade_date,daily.market,daily.code)
+      )
+) mismatches
+order by trade_date,priority,market,code
+limit 1
 """
 
 
@@ -212,6 +314,57 @@ def _build_current_stock_daily_coverage_once(start: date | None = None, end: dat
         return _build_stock_daily_coverage_locked(start, end)
 
 
+def _materialize_daily_coverage(connection, first: date, last: date) -> None:
+    connection.execute(_CREATE_STATE_SQL, (first, last))
+    mismatch = connection.execute(_CHECK_DATED_SCOPE_SQL, (first, last)).fetchone()
+    if mismatch is not None:
+        raise RuntimeError(f"reviewed daily recovery coverage differs from the current roster: {dict(mismatch)}")
+
+
+def inspect_stock_daily_day(connection, trade_date: date) -> dict[str, dict[str, int]]:
+    """Check one day inside the caller's snapshot, including reviewed scope drift."""
+    result = connection.execute(f"""
+        with query_read_daily_state as materialized ({_COVERAGE_STATE_SELECT_SQL}),
+        mismatch as materialized ({_CHECK_DATED_SCOPE_SQL}),
+        counts as (
+            select market,count(*)::int as expected,
+                   count(*) filter(where actual_rows=1 and valid_rows=1)::int as complete
+            from query_read_daily_state group by market
+        )
+        select (select row_to_json(mismatch) from mismatch) as mismatch,
+               coalesce((select jsonb_object_agg(market, jsonb_build_object('expected',expected,'complete',complete))
+                         from counts),'{{}}'::jsonb) as markets
+    """, (trade_date, trade_date, trade_date, trade_date)).fetchone()
+    if result["mismatch"] is not None:
+        raise RuntimeError(f"reviewed daily recovery coverage differs from the current roster: {result['mismatch']}")
+    return result["markets"]
+
+
+def _check_bounded_stock_daily_coverage(first: date, last: date, dataset_version: str) -> dict[str, object]:
+    with _connect() as connection:
+        connection.execute("set transaction isolation level repeatable read")
+        _, generation, snapshot_version = _dataset_state(connection)
+        if snapshot_version != dataset_version:
+            raise DatasetVersionChanged(f"dataset changed before bounded coverage check: {snapshot_version}")
+        _materialize_daily_coverage(connection, first, last)
+        counts = connection.execute("""
+            select count(distinct (trade_date, market)) as day_rows,
+                   count(*) filter(where actual_rows<>1 or valid_rows<>1) as gap_rows
+            from query_read_daily_state
+        """).fetchone()
+    with _connect() as connection:
+        _, _, current_version = _dataset_state(connection)
+    if current_version != dataset_version:
+        raise DatasetVersionChanged(f"dataset changed during bounded coverage check: {current_version}")
+    complete = bool(counts["day_rows"]) and not counts["gap_rows"]
+    return {
+        "dataset_id": STOCK_DAILY_DATASET_ID, "dataset_version": dataset_version, "generation": generation,
+        "start": first.isoformat(), "end": last.isoformat(), "day_rows": counts["day_rows"],
+        "gap_rows": counts["gap_rows"], "complete": complete, "scope": "bounded",
+        "status": "checked" if complete else "failed",
+    }
+
+
 def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> dict[str, object]:
     with _connect() as probe:
         _, generation, dataset_version = _dataset_state(probe)
@@ -226,6 +379,8 @@ def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> 
     last = min(end, bounds["last"]) if end else bounds["last"]
     if first > last:
         raise RuntimeError(f"empty coverage range: {first}..{last}")
+    if start is not None or end is not None:
+        return _check_bounded_stock_daily_coverage(first, last, dataset_version)
     _set_build_state(dataset_version, generation, "building", coverage_ready=False, complete=False)
     try:
         with _connect() as connection:
@@ -233,9 +388,16 @@ def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> 
             _, snapshot_generation, snapshot_version = _dataset_state(connection)
             if snapshot_version != dataset_version:
                 raise DatasetVersionChanged(f"dataset changed before coverage build: {dataset_version} -> {snapshot_version}")
+            uncovered = connection.execute("""
+                select trade_date from audit.stock_daily_recovery_scope
+                where trade_date not between %s and %s
+                order by trade_date limit 1
+            """, (first, last)).fetchone()
+            if uncovered is not None:
+                raise RuntimeError(f"reviewed daily recovery is outside the fact horizon: {uncovered['trade_date']}")
             connection.execute("delete from readmodel.stock_daily_coverage_day where dataset_version=%s", (dataset_version,))
             connection.execute("delete from readmodel.stock_daily_coverage_gap where dataset_version=%s", (dataset_version,))
-            connection.execute(_CREATE_STATE_SQL, (first, last))
+            _materialize_daily_coverage(connection, first, last)
             connection.execute(_INSERT_DAY_SQL, (dataset_version,))
             connection.execute(_INSERT_GAP_SQL, (dataset_version,))
             day_rows = connection.execute(
