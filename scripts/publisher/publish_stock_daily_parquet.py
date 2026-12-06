@@ -657,12 +657,14 @@ def _staged_month(
     """Return one fully written monthly checkpoint, or make it eligible for rewrite."""
     part = staging / f"year={month_start.year:04d}" / f"month={month_start.month:02d}"
     bars_path, coverage_path = part / "bars.parquet", part / "coverage.parquet"
-    if not bars_path.is_file() or not coverage_path.is_file():
+    receipt_path = part / "checkpoint.json"
+    if not bars_path.is_file() or not coverage_path.is_file() or not receipt_path.is_file():
         return None
     try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         bars_rows = int(pq.ParquetFile(bars_path).metadata.num_rows)
         coverage_rows = int(pq.ParquetFile(coverage_path).metadata.num_rows)
-    except (OSError, pa.ArrowException):
+    except (OSError, ValueError, pa.ArrowException):
         LOGGER.warning(
             "discarding unreadable stock daily publication checkpoint month=%s staging=%s",
             month_start,
@@ -673,7 +675,15 @@ def _staged_month(
         _file_record(staging, bars_path, bars_rows, dataset_version),
         _file_record(staging, coverage_path, coverage_rows, dataset_version),
     ]
+    if (
+        not isinstance(receipt, dict)
+        or receipt.get("partition_key") != partition_key(month_start, month_end)
+        or receipt.get("files") != [item["sha256"] for item in files]
+    ):
+        return None
     return files, {
+        "source_sha256": receipt.get("source_sha256"),
+        "coverage_sha256": receipt.get("coverage_sha256"),
         "start": month_start,
         "end_exclusive": month_end,
         "partition_key": partition_key(month_start, month_end),
@@ -702,7 +712,7 @@ def _resume_staging(
             continue
         completed: dict[date, tuple[list[dict[str, object]], dict[str, object]]] = {}
         for month_start, month_end in _months(first, last):
-            # Staging metadata contains row counts, not source identities.
+            # Rebuild months carrying an explicitly reviewed recovery scope.
             if any(month_start <= day < month_end for day in reviewed_days):
                 continue
             checkpoint = _staged_month(candidate, month_start, month_end, dataset_version)
@@ -837,23 +847,17 @@ def _publish_locked(
         try:
             for month_start, month_end in _months(first, last):
                 checkpoint = completed_months.get(month_start)
-                if checkpoint is not None:
-                    checkpoint_files, checkpoint_partition = checkpoint
-                    source_rows, source_sha = _bars_identity(snapshot, month_start, month_end)
-                    _coverage_records, expected_bars, coverage_sha = _coverage_identity(
-                        snapshot, month_start, month_end
-                    )
-                    if (
-                        source_rows != int(checkpoint_partition.get("rows", -1))
-                        or expected_bars != source_rows
-                    ):
-                        raise RuntimeError(f"resumable staging identity changed: {month_start}")
-                    for item in checkpoint_files:
-                        if (
-                            not isinstance(item, dict)
-                            or not (staging / str(item.get("path", ""))).is_file()
-                        ):
-                            raise RuntimeError(f"resumable staging file is missing: {month_start}")
+                source_rows, source_sha = _bars_identity(snapshot, month_start, month_end)
+                coverage_records, expected_bars, coverage_sha = _coverage_identity(
+                    snapshot, month_start, month_end
+                )
+                if (
+                    checkpoint is not None
+                    and source_rows == expected_bars == checkpoint[1]["rows"]
+                    and source_sha == checkpoint[1]["source_sha256"]
+                    and coverage_sha == checkpoint[1]["coverage_sha256"]
+                ):
+                    checkpoint_files, _checkpoint_partition = checkpoint
                     files.extend(checkpoint_files)
                     partitions.append(
                         {
@@ -884,10 +888,6 @@ def _publish_locked(
                     )
                     continue
                 part = staging / f"year={month_start.year:04d}" / f"month={month_start.month:02d}"
-                source_rows, source_sha = _bars_identity(snapshot, month_start, month_end)
-                coverage_records, expected_bars, coverage_sha = _coverage_identity(
-                    snapshot, month_start, month_end
-                )
                 coverage_rows = len(coverage_records)
                 decision = plan_partition(
                     partition_key_value=partition_key(month_start, month_end),
@@ -915,6 +915,12 @@ def _publish_locked(
                         f"frozen stock daily partition changed: {decision.partition_key}; {decision.reason}"
                     )
                 part.mkdir(parents=True, exist_ok=True)
+                receipt_path = part / "checkpoint.json"
+                receipt_path.unlink(missing_ok=True)
+                # A rejected checkpoint may have reused hardlinks. Detach them before writing.
+                if decision.action != "reuse":
+                    (part / "bars.parquet").unlink(missing_ok=True)
+                    (part / "coverage.parquet").unlink(missing_ok=True)
                 if decision.action == "reuse":
                     candidate = decision.source or {}
                     source_root = Path(str(candidate["root"]))
@@ -994,6 +1000,15 @@ def _publish_locked(
                     publication_stats["bytes_written"] += sum(
                         int(item["bytes"]) for item in partition_files
                     )
+                receipt_path.write_text(
+                    json.dumps({
+                        "partition_key": partition_key(month_start, month_end),
+                        "source_sha256": source_sha,
+                        "coverage_sha256": coverage_sha,
+                        "files": [item["sha256"] for item in partition_files],
+                    }),
+                    encoding="utf-8",
+                )
                 files.extend(partition_files)
                 partitions.append(
                     {
@@ -1050,6 +1065,9 @@ def _publish_locked(
                 manifest["relative_root"] = final_root.relative_to(export_root).as_posix()
                 for item in files:
                     item.pop("url", None)
+            for partition_start, _ in _months(first, last):
+                month_root = staging / f"year={partition_start.year:04d}" / f"month={partition_start.month:02d}"
+                (month_root / "checkpoint.json").unlink(missing_ok=True)
             manifest_path = staging / "manifest.json"
             manifest_path.write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2, default=str) + "\n",
