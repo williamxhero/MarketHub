@@ -1,15 +1,396 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
+from datetime import date
+from decimal import Decimal
+from hashlib import sha256
+import json
 import math
+from numbers import Real
+import os
+from pathlib import Path
+import re
+import select
+import stat
+import tempfile
 
 
-def _missing(value: object) -> bool:
-    if value is None:
-        return True
+MIN_ACTIVE_BACKFILL_STOCKS = 1000
+WORKER_RUN_ID_ENV = "MARKETHUB_BACKFILL_WORKER_RUN_ID"
+FUNDED_SCOPE_RECEIPT_ENV = "MARKETHUB_BACKFILL_FUNDED_SCOPE_RECEIPT"
+FUNDED_SCOPE_RECEIPT_SHA256_ENV = "MARKETHUB_BACKFILL_FUNDED_SCOPE_RECEIPT_SHA256"
+EXPECTED_CHECKPOINT_ENV = "MARKETHUB_BACKFILL_EXPECTED_CHECKPOINT_SHA256"
+FILE_INPUT_ENV = "MARKETHUB_BACKFILL_INPUT_BUNDLE"
+FILE_INPUT_SHA256_ENV = "MARKETHUB_BACKFILL_INPUT_SHA256"
+FILE_INTENT_ENV = "MARKETHUB_BACKFILL_FILE_INTENT"
+FILE_INTENT_SHA256_ENV = "MARKETHUB_BACKFILL_FILE_INTENT_SHA256"
+FILE_DISPATCH_FD_ENV = "MARKETHUB_BACKFILL_FILE_DISPATCH_FD"
+MAX_WORKER_STATE_BYTES = 1024 * 1024
+MAX_FILE_INPUT_BYTES = 64 * 1024 * 1024
+FILE_INPUT_FORMAT = "markethub-stock-backfill-input-v1"
+
+
+def unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def validate_completed_trade_dates(
+    dates: object, start_date: str, end_date: str, path: Path
+) -> tuple[str, ...]:
+    if (
+        not isinstance(dates, list) or not dates
+        or any(not isinstance(day, str) or not re.fullmatch(r"[0-9]{8}", day)
+               or not start_date <= day <= end_date for day in dates)
+        or len(dates) != len(set(dates))
+    ):
+        raise ValueError(f"expected unique completed dates inside this batch: {path}")
+    for day in dates:
+        date.fromisoformat(day)
+    return tuple(sorted(dates))
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_date: str) -> dict:
+    if not path.is_absolute() or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise ValueError("stock backfill requires an absolute input path and a SHA-256")
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"stock backfill input is not a regular file: {path}")
+        data = stream.read(MAX_FILE_INPUT_BYTES + 1)
+    if len(data) > MAX_FILE_INPUT_BYTES or sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f"stock backfill input size or SHA-256 disagrees: {path}")
+    document = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
+    if (
+        not isinstance(document, dict)
+        or set(document) != {"format", "days"}
+        or document["format"] != FILE_INPUT_FORMAT
+        or not isinstance(document["days"], dict)
+    ):
+        raise ValueError(f"unsupported stock backfill input: {path}")
+    days = document["days"]
+    validate_completed_trade_dates(list(days), start_date, end_date, path)
+    for day, sections in days.items():
+        if not isinstance(sections, dict) or set(sections) != {"money_flow", "market_indicators"}:
+            raise ValueError(f"stock backfill input must cover both stages: {day}")
+        for stage, entry in sections.items():
+            if not isinstance(entry, dict) or set(entry) != {"provider", "raw_sha256", "rows"}:
+                raise ValueError(f"invalid input provenance: {day} {stage}")
+            provider, raw_hash, rows = entry["provider"], entry["raw_sha256"], entry["rows"]
+            if (
+                not isinstance(provider, str)
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", provider) is None
+                or not isinstance(raw_hash, str)
+                or re.fullmatch(r"[0-9a-f]{64}", raw_hash) is None
+                or not isinstance(rows, list)
+            ):
+                raise ValueError(f"invalid input provenance or rows: {day} {stage}")
+            for row in rows:
+                if (
+                    not isinstance(row, dict)
+                    or row.get("market") not in ("SHSE", "SZSE", "BJSE")
+                    or not isinstance(row.get("code"), str)
+                    or re.fullmatch(r"[0-9]{6}", row["code"]) is None
+                    or row.get("trade_date") != day
+                ):
+                    raise ValueError(f"invalid stock identity or trade date in input: {day} {stage}")
+    return days
+
+
+def read_backfill_worker_input(start_date: str, end_date: str, stage: str, state_path: Path) -> dict | None:
+    path = os.getenv(FILE_INPUT_ENV, "")
+    digest = os.getenv(FILE_INPUT_SHA256_ENV, "")
+    if not path and not digest:
+        return None
+    intent_path = os.getenv(FILE_INTENT_ENV, "")
+    intent_digest = os.getenv(FILE_INTENT_SHA256_ENV, "")
+    worker_run_id = os.getenv(WORKER_RUN_ID_ENV, "")
+    directory = Path(os.environ["MARKETHUB_RUNTIME_ROOT"]).resolve() / "stock-backfill-batches"
+    if not intent_path or Path(intent_path).parent != directory or not worker_run_id:
+        raise ValueError("stock backfill file inputs require a paired batch intent")
+    descriptor = os.open(intent_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        status = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(status.st_mode) or status.st_uid != os.geteuid()
+                or status.st_mode & 0o077 or status.st_nlink != 1):
+            raise ValueError("stock backfill intent must be a private regular file")
+        intent_bytes = stream.read(MAX_WORKER_STATE_BYTES + 1)
+    if len(intent_bytes) > MAX_WORKER_STATE_BYTES or sha256(intent_bytes).hexdigest() != intent_digest:
+        raise ValueError("stock backfill intent changed after dispatch")
+    intent = json.loads(intent_bytes, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
+    if not isinstance(intent, dict) or not isinstance(intent.get("identity"), dict):
+        raise ValueError("invalid paired batch intent for stock backfill")
+    identity = intent["identity"]
+    dispatch = {
+        "start_date": start_date,
+        "end_date": end_date,
+        f"{stage}_state": str(state_path),
+        "input_sha256": digest,
+    }
+    if (
+        intent.get("phase") != f"{stage}_intent"
+        or intent.get("file_input_worker_run_id") != worker_run_id
+        or Path(intent_path).name != f"{identity.get('batch_id')}.json"
+        or any(identity.get(key) != value for key, value in dispatch.items())
+    ):
+        raise ValueError("stock backfill input does not match its paired batch intent")
+    dispatch_fd = os.getenv(FILE_DISPATCH_FD_ENV, "")
+    if re.fullmatch(r"[0-9]{2,8}", dispatch_fd) is None:
+        raise ValueError("stock backfill file inputs require a live paired dispatch")
+    fd = int(dispatch_fd)
+    status = os.fstat(fd)
+    # The controller retains the only writer; an empty pipe becomes readable on EOF.
+    if (
+        not stat.S_ISFIFO(status.st_mode)
+        or intent.get("file_input_dispatch") != [status.st_dev, status.st_ino]
+    ):
+        raise ValueError("stock backfill file dispatch does not match its live controller")
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    if poller.poll(0):
+        raise ValueError("stock backfill file dispatch controller is no longer active")
+    return read_backfill_file(Path(path), digest, start_date, end_date)
+
+
+def backfill_file_rows(days: dict, trade_date: str, stage: str, markets: Mapping[str, str]) -> tuple[list[dict], str]:
+    entry = days[trade_date][stage]
+    for row in entry["rows"]:
+        code = row["code"]
+        if code not in markets:
+            raise ValueError(f"stock backfill input code is not in the traded stock scope: {trade_date} {code}")
+        if row["market"] != markets[code]:
+            raise ValueError(f"stock backfill input market differs from the active stock: {trade_date} {code}")
+    return entry["rows"], f"file.{entry['provider']}@{entry['raw_sha256']}"
+
+
+def read_paired_worker_checkpoint(
+    path: Path, worker_run_id: str, expected_sha256: str
+) -> dict[str, object]:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f"worker state is not a regular file: {path}")
+        data = stream.read(MAX_WORKER_STATE_BYTES + 1)
+    if len(data) > MAX_WORKER_STATE_BYTES:
+        raise ValueError(f"worker state exceeds the size limit: {path}")
+    if sha256(data).hexdigest() != expected_sha256:
+        raise ValueError(f"worker state changed after it was saved: {path}")
+    state = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
+    if not isinstance(state, dict) or state.get("worker_run_id") != worker_run_id:
+        raise ValueError(f"worker state belongs to a different execution: {path}")
+    if set(state) != {"worker_run_id", "completed_trade_dates", "completed_stock_universes"}:
+        raise ValueError(f"invalid paired worker state fields: {path}")
+    return state
+
+
+def read_backfill_checkpoint(
+    path: Path, start_date: str, end_date: str
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    worker_run_id = os.getenv(WORKER_RUN_ID_ENV)
+    if worker_run_id:
+        expected = os.getenv(EXPECTED_CHECKPOINT_ENV) or None
+        if expected is None:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return (), {}
+            raise ValueError(f"配对补数首次执行前发现已有断点: {path}")
+        try:
+            payload = read_paired_worker_checkpoint(path, worker_run_id, expected)
+        except FileNotFoundError:
+            raise ValueError(f"配对补数进度文件丢失: {path}") from None
+        dates = validate_completed_trade_dates(payload.get("completed_trade_dates"), start_date, end_date, path)
+        return dates, validate_stock_universes(payload.get("completed_stock_universes"), dates)
+    if not path.is_file():
+        return (), {}
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    completed = payload.get("completed_trade_dates", []) if isinstance(payload, dict) else None
+    if not isinstance(completed, list) or any(not isinstance(day, str) for day in completed):
+        raise ValueError(f"断点状态格式无效: {path}")
+    return tuple(sorted(set(completed))), {}
+
+
+def write_backfill_checkpoint(path: Path, dates: Iterable[str], stock_universes: Mapping[str, str]) -> str:
+    payload: dict[str, object] = {"completed_trade_dates": sorted(dates)}
+    worker_run_id = os.getenv(WORKER_RUN_ID_ENV)
+    if worker_run_id:
+        payload["worker_run_id"] = worker_run_id
+        payload["completed_stock_universes"] = dict(stock_universes)
+    data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending: Path | None = None
     try:
-        return math.isnan(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+        with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
+            pending = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending.replace(path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+    return sha256(data).hexdigest()
+
+
+def validate_stock_universes(value: object, dates: Iterable[str] | None = None) -> dict[str, str]:
+    if (
+        not isinstance(value, dict) or (dates is not None and set(value) != set(dates))
+        or any(not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+               for digest in value.values())
+    ):
+        raise ValueError("股票池凭据与已补交易日不符")
+    return value
+
+
+def stock_universe_digest(markets: Mapping[str, str]) -> str:
+    # Hash the same normalized code and market keys that the fact writers use.
+    entries = sorted(markets.items())
+    return sha256(json.dumps(entries, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def active_stock_universe(
+    trade_date: str, *, read_rows: Callable[[str, tuple[str]], list[dict]] | None = None, cursor=None,
+) -> dict[str, str]:
+    statement = """
+        with target as (
+            select %s::date as trade_date
+        ), active as materialized (
+            select market::text as market, code::text as code
+            from fact.stock_daily_1d join target using (trade_date)
+            where coalesce(amount, 0) > 0
+        ), reviewed as materialized (
+            select expected_priced
+            from audit.stock_daily_recovery_scope join target using (trade_date)
+        )
+        select active.market, active.code,
+               not exists (select 1 from reviewed) or (
+                   (select array_agg(array[market, code] order by market, code) from active)
+                   is not distinct from
+                   (select array_agg(array[key.market, key.code] order by key.market, key.code)
+                    from reviewed
+                    cross join lateral jsonb_to_recordset(reviewed.expected_priced)
+                        as key(market text, code text))
+               ) as matches_reviewed_scope
+        from active
+    """
+    if cursor is not None:
+        cursor.execute(statement, (trade_date,))
+        rows = cursor.fetchall()
+    elif read_rows is not None:
+        rows = read_rows(statement, (trade_date,))
+    else:
+        from quotemux.infra.db.client import query_dataframe
+
+        rows = query_dataframe(statement, (trade_date,)).to_dict("records")
+    markets = {str(row["code"]).zfill(6): str(row["market"]) for row in rows}
+    if len(markets) < MIN_ACTIVE_BACKFILL_STOCKS or len(markets) != len(rows):
+        raise RuntimeError(f"日线股票池缺失或代码重复: trade_date={trade_date}")
+    if not all(row["matches_reviewed_scope"] for row in rows):
+        raise RuntimeError(f"日线股票池与定日复核名册不一致: trade_date={trade_date}")
+    return markets
+
+
+def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=None) -> None:
+    from psycopg import sql
+
+    # The backfill wrappers hold the shared writer lock across validation and writes.
+    # The upserts cannot remove old keys that are outside a reviewed day's stock scope.
+    statement = sql.SQL(
+            """
+            with reviewed as materialized (
+                select trade_date, expected_priced
+                from audit.stock_daily_recovery_scope
+                where trade_date = %s::date
+            ), expected as materialized (
+                select key.market, key.code
+                from reviewed
+                cross join lateral jsonb_to_recordset(reviewed.expected_priced)
+                    as key(market text, code text)
+            )
+            select (
+                select array[stored.market, stored.code]
+                from {} stored join reviewed using (trade_date)
+                where not exists (
+                    select 1 from expected
+                    where expected.market = stored.market and expected.code = stored.code
+                )
+                order by stored.market, stored.code
+                limit 1
+            ) as unexpected
+            """
+        ).format(sql.Identifier("fact", table)).as_string()
+    if cursor is not None:
+        cursor.execute(statement, (trade_date,))
+        row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
+        unexpected = row["unexpected"]
+    else:
+        from quotemux.infra.db.client import query_dataframe
+
+        result = query_dataframe(statement, (trade_date,))
+        if len(result) != 1:
+            raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
+        unexpected = result.iloc[0]["unexpected"]
+    if unexpected is not None:
+        market, code = unexpected
+        raise RuntimeError(
+            f"财务事实存在定日复核范围外的证券: trade_date={trade_date} table={table} market={market} code={code}"
+        )
+
+
+def eligible_active_trade_dates(start_date: str, end_date: str) -> tuple[str, ...]:
+    from quotemux.infra.db.client import query_dataframe
+
+    frame = query_dataframe(
+        """
+        select coalesce(array_agg(trade_date::text order by trade_date), array[]::text[]) as dates
+        from (
+            select trade_date
+            from fact.stock_daily_1d
+            where trade_date >= %s::date
+              and trade_date <= coalesce(nullif(%s, '')::date, current_date)
+            group by trade_date
+            having count(*) filter (where coalesce(amount, 0) > 0) >= %s
+        ) eligible
+        """,
+        (start_date, end_date, MIN_ACTIVE_BACKFILL_STOCKS),
+    )
+    # The database reader returns an empty frame on error. A successful
+    # aggregate always contains a row, even for an empty trading window.
+    if len(frame) != 1:
+        raise RuntimeError("无法读取补数所需的股票日线交易日")
+    return tuple(day.replace("-", "") for day in frame.iloc[0]["dates"])
+
+
+def require_enabled_backfill_source(package_id: str):
+    from quotemux.runtime_core.registry import _default_source_instance
+
+    instance = _default_source_instance(package_id)
+    if instance is None:
+        raise RuntimeError(f"补数来源 {package_id} 未启用")
+    return instance
+
+
+def _valid_metric(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (Real, Decimal)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
         return False
 
 
@@ -24,9 +405,7 @@ def require_complete_rows(
     """Require one complete provider row for every expected active stock.
 
     Provider snapshots may contain extra codes, but an expected code must occur
-    exactly once and every field that the destination fact contract publishes
-    must be present.  This keeps a single populated field from masking a
-    partial snapshot.
+    exactly once and every required fact field must be a finite number.
     """
     expected = {str(code).zfill(6) for code in expected_codes}
     fields = tuple(required_fields)
@@ -42,11 +421,11 @@ def require_complete_rows(
     if missing:
         raise RuntimeError(f"{label} 缺少股票代码: trade_date={trade_date} missing={','.join(missing[:20])}")
     incomplete = {
-        code: [field for field in fields if _missing(by_code[code].get(field))]
+        code: [field for field in fields if not _valid_metric(by_code[code].get(field))]
         for code in sorted(expected)
     }
     incomplete = {code: values for code, values in incomplete.items() if values}
     if incomplete:
         sample = ";".join(f"{code}:{','.join(values)}" for code, values in list(incomplete.items())[:20])
-        raise RuntimeError(f"{label} 必填字段缺失: trade_date={trade_date} rows={sample}")
+        raise RuntimeError(f"{label} 必填字段缺失或数值无效: trade_date={trade_date} rows={sample}")
     return by_code

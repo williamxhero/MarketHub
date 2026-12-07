@@ -48,16 +48,39 @@ if [[ "$LOCK_PATH" != /* || "$LOCK_PATH" == */ ]]; then
 fi
 mkdir -p -- "$(dirname "$LOCK_PATH")"
 exec 9>>"$LOCK_PATH"
+lock_status_fd="${MARKETHUB_BACKFILL_LOCK_STATUS_FD:-}"
 if ! flock -n 9; then
+    if [[ "$lock_status_fd" =~ ^[1-9][0-9]+$ ]]; then
+        printf 'shared-lock-busy\n' >&"$lock_status_fd"
+    fi
     echo "stock-bar maintenance writer already active" >&2
     exit 75
 fi
+unset MARKETHUB_BACKFILL_LOCK_STATUS_FD
+
+# Check while holding the writer lock, before starting this batch's first worker.
+if [[ "${MARKETHUB_BACKFILL_REQUIRE_FRESH_STATE:-}" == "1" && ( -e "$STATE_PATH" || -L "$STATE_PATH" ) ]]; then
+    echo "Paired money-flow backfill requires a new state file: $STATE_PATH" >&2
+    exit 64
+fi
+unset MARKETHUB_BACKFILL_REQUIRE_FRESH_STATE
 
 while true; do
     output=$("$PYTHON_BIN" "$SCRIPT_DIR/backfill_stock_money_flow.py" --start-date "$START_DATE" --end-date "$END_DATE" --batch-days "$BATCH_DAYS" --state-path "$STATE_PATH")
     printf '%s\n' "$output"
     if [[ "$output" == *"stock_money_flow_backfill=complete"* ]]; then
+        if [[ "$lock_status_fd" =~ ^[1-9][0-9]+$ && -n "${MARKETHUB_BACKFILL_EXPECTED_CHECKPOINT_SHA256:-}" ]]; then
+            printf 'checkpoint-sha256 %s\n' "$MARKETHUB_BACKFILL_EXPECTED_CHECKPOINT_SHA256" >&"$lock_status_fd"
+        fi
         exit 0
+    fi
+    if [[ -n "${MARKETHUB_BACKFILL_WORKER_RUN_ID:-}" ]]; then
+        if [[ "$output" =~ (^|$'\n')stock_backfill_checkpoint_sha256=([a-f0-9]{64})($'\n'|$) ]]; then
+            export MARKETHUB_BACKFILL_EXPECTED_CHECKPOINT_SHA256="${BASH_REMATCH[2]}"
+        else
+            echo "Paired money-flow worker did not report a checkpoint hash" >&2
+            exit 65
+        fi
     fi
     sleep "$SLEEP_SECONDS"
 done

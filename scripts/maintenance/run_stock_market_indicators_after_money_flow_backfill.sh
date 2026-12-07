@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$#" -gt 0 || -n "${MARKETHUB_STOCK_BACKFILL_BATCH_ID:-}" ]]; then
+    RUNTIME_ROOT="${MARKETHUB_RUNTIME_ROOT:-}"
+    PYTHON_BIN="${MARKETHUB_PYTHON:-$RUNTIME_ROOT/.venv/bin/python}"
+    if [[ ! -x "$PYTHON_BIN" ]]; then
+        echo "MARKETHUB_PYTHON is not executable: $PYTHON_BIN" >&2
+        exit 64
+    fi
+    exec "$PYTHON_BIN" -I -B "$SCRIPT_DIR/run_stock_backfill_pair.py" "$@"
+fi
+
 PREVIOUS_SERVICE="markethub-stock-money-flow-backfill.service"
 
 while true; do
@@ -29,4 +40,4 @@ if [[ "$result" != "success" ]]; then
     exit 1
 fi
 
-exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/run_stock_market_indicators_backfill.sh"
+exec "$SCRIPT_DIR/run_stock_market_indicators_backfill.sh"
