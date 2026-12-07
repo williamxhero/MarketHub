@@ -208,7 +208,6 @@ def _write_rows(
         )
         for code in codes
     ]
-    require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily")
     statement = """
         insert into fact.stock_market_indicators_daily (market, code, trade_date, turnover_rate, total_mv, float_mv, total_share, float_share, free_share, dv_ratio, dv_ttm, source)
         values (%s, %s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s)
@@ -228,8 +227,10 @@ def _write_rows(
         if funded_file is None:
             raise RuntimeError(f"缺少配对资金流文件: trade_date={trade_date}")
         _write_file_rows(trade_date, markets, statement, rows, funded_file)
-    elif not execute_many(statement, rows):
-        raise RuntimeError(f"流通市值和换手率写入失败: trade_date={trade_date}")
+    else:
+        require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily")
+        if not execute_many(statement, rows):
+            raise RuntimeError(f"流通市值和换手率写入失败: trade_date={trade_date}")
     return len(rows)
 
 
@@ -244,6 +245,9 @@ def _write_file_rows(
     try:
         with connection.transaction(), connection.cursor() as cursor:
             acquire_stock_fact_publication_lock(cursor)
+            if active_stock_universe(trade_date, cursor=cursor) != markets:
+                raise RuntimeError(f"市场指标写入时日线股票池已变化: trade_date={trade_date}")
+            require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily", cursor=cursor)
             cursor.execute(
                 "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
                 (trade_date,),

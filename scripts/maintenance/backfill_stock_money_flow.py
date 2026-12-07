@@ -199,6 +199,9 @@ def _write_file_rows(
     try:
         with connection.transaction(), connection.cursor() as cursor:
             acquire_stock_fact_publication_lock(cursor)
+            if active_stock_universe(trade_date, cursor=cursor) != markets:
+                raise RuntimeError(f"资金流写入时日线股票池已变化: trade_date={trade_date}")
+            require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily", cursor=cursor)
             cursor.execute(
                 "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date", (trade_date,),
             )
@@ -239,7 +242,6 @@ def _write_rows(
         )
         for code in codes
     ]
-    require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily")
     statement = """
         insert into fact.stock_money_flow_daily (market, code, trade_date, main_inflow, main_outflow, net_inflow, active_buy_amount, source)
         values (%s, %s, %s::date, %s, %s, %s, %s, %s)
@@ -253,8 +255,10 @@ def _write_rows(
     """
     if source.startswith("file."):
         _write_file_rows(trade_date, markets, by_code, statement, rows)
-    elif not execute_many(statement, rows):
-        raise RuntimeError(f"资金流写入失败: trade_date={trade_date}")
+    else:
+        require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily")
+        if not execute_many(statement, rows):
+            raise RuntimeError(f"资金流写入失败: trade_date={trade_date}")
     return len({row[1] for row in rows})
 
 

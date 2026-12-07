@@ -226,10 +226,22 @@ def write_backfill_checkpoint(path: Path, dates: Iterable[str], stock_universes:
         payload["completed_stock_universes"] = dict(stock_universes)
     data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
-        handle.write(data)
-        pending = Path(handle.name)
-    pending.replace(path)
+    pending: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as handle:
+            pending = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending.replace(path)
+        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
     return sha256(data).hexdigest()
 
 
@@ -250,16 +262,9 @@ def stock_universe_digest(markets: Mapping[str, str]) -> str:
 
 
 def active_stock_universe(
-    trade_date: str, *, read_rows: Callable[[str, tuple[str]], list[dict]] | None = None,
+    trade_date: str, *, read_rows: Callable[[str, tuple[str]], list[dict]] | None = None, cursor=None,
 ) -> dict[str, str]:
-    if read_rows is None:
-        from quotemux.infra.db.client import query_dataframe
-
-        def read_rows(statement, params):
-            return query_dataframe(statement, params).to_dict("records")
-
-    rows = read_rows(
-        """
+    statement = """
         with target as (
             select %s::date as trade_date
         ), active as materialized (
@@ -280,9 +285,16 @@ def active_stock_universe(
                         as key(market text, code text))
                ) as matches_reviewed_scope
         from active
-        """,
-        (trade_date,),
-    )
+    """
+    if cursor is not None:
+        cursor.execute(statement, (trade_date,))
+        rows = cursor.fetchall()
+    elif read_rows is not None:
+        rows = read_rows(statement, (trade_date,))
+    else:
+        from quotemux.infra.db.client import query_dataframe
+
+        rows = query_dataframe(statement, (trade_date,)).to_dict("records")
     markets = {str(row["code"]).zfill(6): str(row["market"]) for row in rows}
     if len(markets) < MIN_ACTIVE_BACKFILL_STOCKS or len(markets) != len(rows):
         raise RuntimeError(f"日线股票池缺失或代码重复: trade_date={trade_date}")
@@ -291,14 +303,12 @@ def active_stock_universe(
     return markets
 
 
-def require_dated_financial_fact_scope(trade_date: str, table: str) -> None:
+def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=None) -> None:
     from psycopg import sql
-    from quotemux.infra.db.client import query_dataframe
 
     # The backfill wrappers hold the shared writer lock across validation and writes.
     # The upserts cannot remove old keys that are outside a reviewed day's stock scope.
-    result = query_dataframe(
-        sql.SQL(
+    statement = sql.SQL(
             """
             with reviewed as materialized (
                 select trade_date, expected_priced
@@ -321,12 +331,20 @@ def require_dated_financial_fact_scope(trade_date: str, table: str) -> None:
                 limit 1
             ) as unexpected
             """
-        ).format(sql.Identifier("fact", table)).as_string(),
-        (trade_date,),
-    )
-    if len(result) != 1:
-        raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
-    unexpected = result.iloc[0]["unexpected"]
+        ).format(sql.Identifier("fact", table)).as_string()
+    if cursor is not None:
+        cursor.execute(statement, (trade_date,))
+        row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
+        unexpected = row["unexpected"]
+    else:
+        from quotemux.infra.db.client import query_dataframe
+
+        result = query_dataframe(statement, (trade_date,))
+        if len(result) != 1:
+            raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
+        unexpected = result.iloc[0]["unexpected"]
     if unexpected is not None:
         market, code = unexpected
         raise RuntimeError(
