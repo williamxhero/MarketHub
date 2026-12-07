@@ -7,6 +7,7 @@ from math import isclose, isfinite
 import os
 import sys
 from pathlib import Path
+from typing import Callable
 
 from backfill_contracts import (
     FUNDED_SCOPE_RECEIPT_ENV,
@@ -19,6 +20,7 @@ from backfill_contracts import (
     read_backfill_worker_input,
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
+    require_non_tushare_source_package,
     stock_universe_digest,
     unique_json_keys,
     validate_stock_universes,
@@ -90,6 +92,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--end-date", default="", help="结束交易日，YYYYMMDD，默认最新完整交易日")
     parser.add_argument("--batch-days", type=int, default=DEFAULT_BATCH_DAYS, help="本次最多处理的交易日数")
     parser.add_argument("--state-path", default="", help="断点状态文件路径")
+    parser.add_argument(
+        "--source-package",
+        default=os.getenv("MARKETHUB_MARKET_INDICATORS_SOURCE_PACKAGE", ""),
+        help="提供全部市场指标字段的启用来源包，不允许 Tushare",
+    )
     return parser.parse_args()
 
 
@@ -99,15 +106,16 @@ def _state_path(value: str) -> Path:
     return Path(os.environ["MARKETHUB_DATA_ROOT"]) / "backfill_state" / "stock_market_indicators.json"
 
 
-def _fetch_indicators(trade_date: str) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+def _fetch_indicators(
+    trade_date: str,
+    source_package_id: str,
+    *,
+    resolved_source: tuple[object, tuple[Callable[..., object], ...]] | None = None,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
     from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux.source_packages.registry import get_default_source_package_registry
 
-    source_instance = require_enabled_backfill_source("tushare")
-    registry = get_default_source_package_registry()
-    basic_handler = registry.get_handler("tushare", "get_stock_daily_basic")
-    valuation_handler = registry.get_handler("tushare", "get_stock_daily_valuation")
-    market_value_handler = registry.get_handler("tushare", "get_stock_daily_market_value")
+    source_instance, handlers = resolved_source or _resolve_source_handlers(source_package_id)
+    basic_handler, valuation_handler, market_value_handler = handlers
     with use_source_instance(source_instance):
         basic_items = basic_handler("", "", trade_date, "", "")
         valuation_items = valuation_handler("", "", trade_date, "", "")
@@ -117,6 +125,24 @@ def _fetch_indicators(trade_date: str) -> tuple[list[dict[str, object]], list[di
         [item.model_dump() for item in valuation_items],
         [item.model_dump() for item in market_value_items],
     )
+
+
+def _resolve_source_handlers(
+    source_package_id: str,
+) -> tuple[object, tuple[Callable[..., object], ...]]:
+    from quotemux.source_packages.registry import get_default_source_package_registry
+
+    source_instance = require_enabled_backfill_source(source_package_id)
+    registry = get_default_source_package_registry()
+    handlers = tuple(
+        registry.get_handler(source_package_id, handler_name)
+        for handler_name in (
+            "get_stock_daily_basic",
+            "get_stock_daily_valuation",
+            "get_stock_daily_market_value",
+        )
+    )
+    return source_instance, handlers
 
 
 def _ensure_table() -> None:
@@ -161,10 +187,9 @@ def _write_rows(
     valuation_items: list[dict[str, object]],
     market_value_items: list[dict[str, object]],
     *,
-    source: str = "tushare",
+    source: str,
     funded_file: tuple[list[dict[str, object]], str] | None = None,
 ) -> int:
-    from quotemux.infra.db.client import execute_many
     from backfill_contracts import require_complete_rows
 
     expected_codes = set(markets)
@@ -223,20 +248,13 @@ def _write_rows(
             source = excluded.source,
             loaded_at = now()
         """
-    if source.startswith("file."):
-        if funded_file is None:
-            raise RuntimeError(f"缺少配对资金流文件: trade_date={trade_date}")
-        _write_file_rows(trade_date, markets, statement, rows, funded_file)
-    else:
-        require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily")
-        if not execute_many(statement, rows):
-            raise RuntimeError(f"流通市值和换手率写入失败: trade_date={trade_date}")
+    _write_fact_rows(trade_date, markets, statement, rows, funded_file)
     return len(rows)
 
 
-def _write_file_rows(
+def _write_fact_rows(
     trade_date: str, markets: dict[str, str], statement: str, rows: list[tuple],
-    funded_file: tuple[list[dict[str, object]], str],
+    funded_file: tuple[list[dict[str, object]], str] | None,
 ) -> None:
     from quotemux.infra.db.client import _acquire_connection, _release_connection
     from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
@@ -254,7 +272,8 @@ def _write_file_rows(
             )
             if cursor.fetchone() is not None:
                 _check_reviewed_quote_values(cursor, trade_date, rows)
-            require_recorded_file_money_flow(trade_date, markets, *funded_file, cursor=cursor)
+            if funded_file is not None:
+                require_recorded_file_money_flow(trade_date, markets, *funded_file, cursor=cursor)
             cursor.executemany(statement, rows)
     finally:
         _release_connection(connection)
@@ -293,10 +312,27 @@ def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> 
                 )
 
 
-def _backfill_trade_date(trade_date: str, markets: dict[str, str]) -> None:
+def _backfill_trade_date(
+    trade_date: str,
+    markets: dict[str, str],
+    source_package_id: str,
+    *,
+    resolved_source: tuple[object, tuple[Callable[..., object], ...]] | None = None,
+) -> None:
     expected = len(markets)
-    basic_items, valuation_items, market_value_items = _fetch_indicators(trade_date)
-    written = _write_rows(trade_date, markets, basic_items, valuation_items, market_value_items)
+    basic_items, valuation_items, market_value_items = _fetch_indicators(
+        trade_date,
+        source_package_id,
+        resolved_source=resolved_source,
+    )
+    written = _write_rows(
+        trade_date,
+        markets,
+        basic_items,
+        valuation_items,
+        market_value_items,
+        source=source_package_id,
+    )
     if written != expected:
         raise RuntimeError(f"stock_market_indicators 覆盖不足: trade_date={trade_date} expected={expected} actual={written}")
 
@@ -329,9 +365,18 @@ def main() -> int:
     state_path = _state_path(args.state_path)
     inputs = read_backfill_worker_input(args.start_date, args.end_date, "market_indicators", state_path)
     if inputs is None:
-        require_enabled_backfill_source("tushare")
+        source_package_id = require_non_tushare_source_package(args.source_package)
+        resolved_source = _resolve_source_handlers(source_package_id)
+    else:
+        source_package_id = None
+        resolved_source = None
 
-    days, stock_universes = read_backfill_checkpoint(state_path, args.start_date, args.end_date)
+    days, stock_universes = read_backfill_checkpoint(
+        state_path,
+        args.start_date,
+        args.end_date,
+        source_package_id=source_package_id,
+    )
     completed = set(days)
     eligible = eligible_active_trade_dates(args.start_date, args.end_date)
     paired = bool(os.getenv(WORKER_RUN_ID_ENV))
@@ -367,7 +412,12 @@ def main() -> int:
     for trade_date in batch:
         markets = paired_markets[trade_date] if paired else active_stock_universe(trade_date)
         if inputs is None:
-            _backfill_trade_date(trade_date, markets)
+            _backfill_trade_date(
+                trade_date,
+                markets,
+                source_package_id,
+                resolved_source=resolved_source,
+            )
         else:
             items, source = backfill_file_rows(inputs, trade_date, "market_indicators", markets)
             funded_file = backfill_file_rows(inputs, trade_date, "money_flow", markets)
@@ -375,7 +425,12 @@ def main() -> int:
         completed.add(trade_date)
         if paired:
             stock_universes[trade_date] = funded[trade_date]
-        checkpoint_sha256 = write_backfill_checkpoint(state_path, completed, stock_universes)
+        checkpoint_sha256 = write_backfill_checkpoint(
+            state_path,
+            completed,
+            stock_universes,
+            source_package_id=source_package_id,
+        )
         print(f"stock_market_indicators_backfill=success trade_date={trade_date}")
     if paired:
         print(f"stock_backfill_checkpoint_sha256={checkpoint_sha256}")

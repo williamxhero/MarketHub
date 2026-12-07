@@ -6,6 +6,7 @@ import sys
 from fractions import Fraction
 from math import isfinite
 from pathlib import Path
+from typing import Callable
 
 from backfill_contracts import (
     WORKER_RUN_ID_ENV,
@@ -16,6 +17,7 @@ from backfill_contracts import (
     read_backfill_worker_input,
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
+    require_non_tushare_source_package,
     stock_universe_digest,
     write_backfill_checkpoint,
 )
@@ -80,6 +82,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--end-date", default="")
     parser.add_argument("--batch-days", type=int, default=DEFAULT_BATCH_DAYS)
     parser.add_argument("--state-path", default="")
+    parser.add_argument(
+        "--source-package",
+        default=os.getenv("MARKETHUB_MONEY_FLOW_SOURCE_PACKAGE", ""),
+        help="提供四项合格资金流字段的启用来源包，不允许 Tushare",
+    )
     return parser.parse_args()
 
 
@@ -115,12 +122,26 @@ def _ensure_table() -> None:
             raise RuntimeError("创建资金流事实表失败")
 
 
-def _fetch_snapshot(trade_date: str) -> list[dict[str, object]]:
-    from quotemux.source_packages.instance_context import use_source_instance
+def _resolve_source_handlers(source_package_id: str) -> tuple[object, Callable[..., object]]:
     from quotemux.source_packages.registry import get_default_source_package_registry
 
-    source_instance = require_enabled_backfill_source("tushare")
-    handler = get_default_source_package_registry().get_handler("tushare", "get_stock_money_flow_snapshot")
+    source_instance = require_enabled_backfill_source(source_package_id)
+    handler = get_default_source_package_registry().get_handler(
+        source_package_id,
+        "get_stock_money_flow_snapshot",
+    )
+    return source_instance, handler
+
+
+def _fetch_snapshot(
+    trade_date: str,
+    source_package_id: str,
+    *,
+    resolved_source: tuple[object, Callable[..., object]] | None = None,
+) -> list[dict[str, object]]:
+    from quotemux.source_packages.instance_context import use_source_instance
+
+    source_instance, handler = resolved_source or _resolve_source_handlers(source_package_id)
     with use_source_instance(source_instance):
         items = handler(trade_date, "main")
     if not isinstance(items, list):
@@ -189,7 +210,7 @@ def _check_reviewed_turnover(cursor, trade_date: str, markets: dict[str, str], b
                 )
 
 
-def _write_file_rows(
+def _write_fact_rows(
     trade_date: str, markets: dict[str, str], by_code: dict[str, dict], statement: str, rows: list[tuple],
 ) -> None:
     from quotemux.infra.db.client import _acquire_connection, _release_connection
@@ -213,9 +234,8 @@ def _write_file_rows(
 
 
 def _write_rows(
-    trade_date: str, markets: dict[str, str], items: list[dict[str, object]], *, source: str = "tushare",
+    trade_date: str, markets: dict[str, str], items: list[dict[str, object]], *, source: str,
 ) -> int:
-    from quotemux.infra.db.client import execute_many
     from backfill_contracts import require_complete_rows
 
     by_code = require_complete_rows(
@@ -253,18 +273,19 @@ def _write_rows(
             source = excluded.source,
             loaded_at = now()
     """
-    if source.startswith("file."):
-        _write_file_rows(trade_date, markets, by_code, statement, rows)
-    else:
-        require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily")
-        if not execute_many(statement, rows):
-            raise RuntimeError(f"资金流写入失败: trade_date={trade_date}")
-    return len({row[1] for row in rows})
+    _write_fact_rows(trade_date, markets, by_code, statement, rows)
+    return len(rows)
 
 
-def _backfill_day(trade_date: str, markets: dict[str, str]) -> int:
-    items = _fetch_snapshot(trade_date)
-    written = _write_rows(trade_date, markets, items)
+def _backfill_day(
+    trade_date: str,
+    markets: dict[str, str],
+    source_package_id: str,
+    *,
+    resolved_source: tuple[object, Callable[..., object]] | None = None,
+) -> int:
+    items = _fetch_snapshot(trade_date, source_package_id, resolved_source=resolved_source)
+    written = _write_rows(trade_date, markets, items, source=source_package_id)
     if written != len(markets):
         raise RuntimeError(f"资金流覆盖不足: trade_date={trade_date} expected={len(markets)} actual={written}")
     return written
@@ -278,8 +299,17 @@ def main() -> int:
     state_path = _state_path(args.state_path)
     inputs = read_backfill_worker_input(args.start_date, args.end_date, "money_flow", state_path)
     if inputs is None:
-        require_enabled_backfill_source("tushare")
-    days, stock_universes = read_backfill_checkpoint(state_path, args.start_date, args.end_date)
+        source_package_id = require_non_tushare_source_package(args.source_package)
+        resolved_source = _resolve_source_handlers(source_package_id)
+    else:
+        source_package_id = None
+        resolved_source = None
+    days, stock_universes = read_backfill_checkpoint(
+        state_path,
+        args.start_date,
+        args.end_date,
+        source_package_id=source_package_id,
+    )
     completed = set(days)
     paired = bool(os.getenv(WORKER_RUN_ID_ENV))
     eligible = eligible_active_trade_dates(args.start_date, args.end_date)
@@ -294,14 +324,24 @@ def main() -> int:
     for trade_date in batch:
         markets = active_stock_universe(trade_date)
         if inputs is None:
-            rows = _backfill_day(trade_date, markets)
+            rows = _backfill_day(
+                trade_date,
+                markets,
+                source_package_id,
+                resolved_source=resolved_source,
+            )
         else:
             items, source = backfill_file_rows(inputs, trade_date, "money_flow", markets)
             rows = _write_rows(trade_date, markets, items, source=source)
         completed.add(trade_date)
         if paired:
             stock_universes[trade_date] = stock_universe_digest(markets)
-        checkpoint_sha256 = write_backfill_checkpoint(state_path, completed, stock_universes)
+        checkpoint_sha256 = write_backfill_checkpoint(
+            state_path,
+            completed,
+            stock_universes,
+            source_package_id=source_package_id,
+        )
         print(f"stock_money_flow_backfill=success trade_date={trade_date} rows={rows}", flush=True)
     if paired:
         print(f"stock_backfill_checkpoint_sha256={checkpoint_sha256}")

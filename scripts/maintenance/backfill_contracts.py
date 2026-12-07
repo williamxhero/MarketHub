@@ -58,6 +58,17 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def require_non_tushare_source_package(package_id: str) -> str:
+    if (
+        not isinstance(package_id, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", package_id) is None
+        or package_id.casefold() == "tushare"
+        or package_id.casefold().startswith("file.")
+    ):
+        raise ValueError("股票财务补数必须指定有效的非 Tushare source package")
+    return package_id
+
+
 def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_date: str) -> dict:
     if not path.is_absolute() or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
         raise ValueError("stock backfill requires an absolute input path and a SHA-256")
@@ -87,12 +98,12 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
             provider, raw_hash, rows = entry["provider"], entry["raw_sha256"], entry["rows"]
             if (
                 not isinstance(provider, str)
-                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", provider) is None
                 or not isinstance(raw_hash, str)
                 or re.fullmatch(r"[0-9a-f]{64}", raw_hash) is None
                 or not isinstance(rows, list)
             ):
                 raise ValueError(f"invalid input provenance or rows: {day} {stage}")
+            require_non_tushare_source_package(provider)
             for row in rows:
                 if (
                     not isinstance(row, dict)
@@ -186,13 +197,16 @@ def read_paired_worker_checkpoint(
     state = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
     if not isinstance(state, dict) or state.get("worker_run_id") != worker_run_id:
         raise ValueError(f"worker state belongs to a different execution: {path}")
-    if set(state) != {"worker_run_id", "completed_trade_dates", "completed_stock_universes"}:
+    allowed_fields = {"worker_run_id", "completed_trade_dates", "completed_stock_universes"}
+    if set(state) not in (allowed_fields, allowed_fields | {"source_package_id"}):
         raise ValueError(f"invalid paired worker state fields: {path}")
+    if "source_package_id" in state:
+        require_non_tushare_source_package(state["source_package_id"])
     return state
 
 
 def read_backfill_checkpoint(
-    path: Path, start_date: str, end_date: str
+    path: Path, start_date: str, end_date: str, *, source_package_id: str | None = None
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     worker_run_id = os.getenv(WORKER_RUN_ID_ENV)
     if worker_run_id:
@@ -207,6 +221,8 @@ def read_backfill_checkpoint(
             payload = read_paired_worker_checkpoint(path, worker_run_id, expected)
         except FileNotFoundError:
             raise ValueError(f"配对补数进度文件丢失: {path}") from None
+        if payload.get("source_package_id") != source_package_id:
+            raise ValueError(f"断点来源与当前 source package 不一致，请使用新 state 文件: {path}")
         dates = validate_completed_trade_dates(payload.get("completed_trade_dates"), start_date, end_date, path)
         return dates, validate_stock_universes(payload.get("completed_stock_universes"), dates)
     if not path.is_file():
@@ -215,15 +231,29 @@ def read_backfill_checkpoint(
     completed = payload.get("completed_trade_dates", []) if isinstance(payload, dict) else None
     if not isinstance(completed, list) or any(not isinstance(day, str) for day in completed):
         raise ValueError(f"断点状态格式无效: {path}")
+    if source_package_id is not None:
+        expected_source = require_non_tushare_source_package(source_package_id)
+        if payload.get("source_package_id") != expected_source:
+            if completed:
+                raise ValueError(f"断点来源与当前 source package 不一致，请使用新 state 文件: {path}")
+            return (), {}
     return tuple(sorted(set(completed))), {}
 
 
-def write_backfill_checkpoint(path: Path, dates: Iterable[str], stock_universes: Mapping[str, str]) -> str:
+def write_backfill_checkpoint(
+    path: Path,
+    dates: Iterable[str],
+    stock_universes: Mapping[str, str],
+    *,
+    source_package_id: str | None = None,
+) -> str:
     payload: dict[str, object] = {"completed_trade_dates": sorted(dates)}
     worker_run_id = os.getenv(WORKER_RUN_ID_ENV)
     if worker_run_id:
         payload["worker_run_id"] = worker_run_id
         payload["completed_stock_universes"] = dict(stock_universes)
+    if source_package_id is not None:
+        payload["source_package_id"] = require_non_tushare_source_package(source_package_id)
     data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     pending: Path | None = None
