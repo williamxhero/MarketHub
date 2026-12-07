@@ -36,6 +36,7 @@ from backfill_contracts import (
     read_backfill_file,
     read_paired_worker_checkpoint,
     require_complete_rows,
+    require_non_tushare_source_package,
     stock_universe_digest,
     unique_json_keys,
     validate_completed_trade_dates,
@@ -101,6 +102,8 @@ def _arguments() -> argparse.Namespace:
             "confirmed money-flow success. A failed or unconfirmed worker needs reconciliation "
             "before any new dispatch. Each newly dispatched stage requires a new worker state file. "
             "The indicator stage uses the money-flow dates and stock universes recorded in the batch receipt. "
+            "Without an input bundle, set MARKETHUB_MONEY_FLOW_SOURCE_PACKAGE and "
+            "MARKETHUB_MARKET_INDICATORS_SOURCE_PACKAGE to the enabled online sources. "
             "With --inspect and the original input SHA-256, the launcher prints the receipt phase and "
             "per-date fact comparison as JSON. This reports the current database snapshot. "
             "With no arguments, a service may set all five "
@@ -205,7 +208,7 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
     if (
         not isinstance(value, dict)
         or type(value.get("version")) is not int
-        or value["version"] not in (1, 2, 3, 4, RECEIPT_VERSION)
+        or value["version"] not in (1, 2, 3, 4, RECEIPT_VERSION, RECEIPT_VERSION + 1)
     ):
         raise ValueError(f"unsupported batch receipt: {path}")
     version = value["version"]
@@ -222,6 +225,23 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
                     or any(type(value) is not int or value <= 0 for value in dispatch)):
                 raise ValueError(f"file-backed batch intent is missing its dispatch identity: {path}")
             fields.update(("file_input_worker_run_id", "file_input_dispatch"))
+    elif version == RECEIPT_VERSION + 1:
+        fields.update(("money_flow_scope", "source_packages"))
+        packages = value.get("source_packages")
+        if (
+            not isinstance(packages, dict)
+            or set(packages) != {stage.name for stage in STAGES}
+            or any(not isinstance(package, str) for package in packages.values())
+        ):
+            raise ValueError(f"invalid batch source packages: {path}")
+        for package in packages.values():
+            require_non_tushare_source_package(package)
+        expected_packages = {
+            stage.name: identity.get(f"{stage.name}_source_package")
+            for stage in STAGES
+        }
+        if packages != expected_packages:
+            raise ValueError(f"batch source packages differ from its identity: {path}")
     if set(value) != fields:
         raise ValueError(f"unsupported batch receipt: {path}")
     phase, exit_code = value["phase"], value["exit_code"]
@@ -266,6 +286,12 @@ def _save_receipt(
         "exit_code": exit_code,
         "money_flow_scope": funded_scope,
     }
+    if f"{STAGES[0].name}_source_package" in identity:
+        value["source_packages"] = {
+            stage.name: identity[f"{stage.name}_source_package"]
+            for stage in STAGES
+        }
+        value["version"] = RECEIPT_VERSION + 1
     if file_dispatch is not None:
         worker_run_id, fd = file_dispatch
         status = os.fstat(fd)
@@ -336,10 +362,13 @@ def _run_worker(wrapper: Path, environment: dict[str, str]) -> tuple[int, bool, 
 
 def _verify_worker_state(
     state_path: Path, start_date: str, end_date: str, worker_run_id: str, expected_sha256: str | None,
+    source_package_id: str | None,
 ) -> dict[str, str]:
     if expected_sha256 is None:
         raise ValueError(f"worker did not confirm its final checkpoint: {state_path}")
     state = read_paired_worker_checkpoint(state_path, worker_run_id, expected_sha256)
+    if state.get("source_package_id") != source_package_id:
+        raise ValueError(f"worker state source package differs from the batch identity: {state_path}")
     dates = validate_completed_trade_dates(state.get("completed_trade_dates"), start_date, end_date, state_path)
     return validate_stock_universes(state.get("completed_stock_universes"), dates)
 
@@ -396,7 +425,9 @@ def _run_batch(
             try:
                 scope = _verify_worker_state(
                     Path(identity[f"{stage.name}_state"]), identity["start_date"], identity["end_date"],
-                    worker_run_id, checkpoint_sha256,
+                    worker_run_id,
+                    checkpoint_sha256,
+                    None if "input_sha256" in identity else identity[f"{stage.name}_source_package"],
                 )
                 if stage == STAGES[0]:
                     funded_scope = scope
@@ -595,6 +626,17 @@ def main() -> int:
             identity["input_sha256"] = args.input_sha256
             environment[FILE_INPUT_ENV] = str(input_path)
             environment[FILE_INPUT_SHA256_ENV] = args.input_sha256
+        else:
+            for stage in STAGES:
+                env_key = f"MARKETHUB_{stage.name.upper()}_SOURCE_PACKAGE"
+                identity[f"{stage.name}_source_package"] = require_non_tushare_source_package(
+                    environment.get(env_key, ""),
+                )
+            environment.update({
+                f"MARKETHUB_{stage.name.upper()}_SOURCE_PACKAGE":
+                    identity[f"{stage.name}_source_package"]
+                for stage in STAGES
+            })
         with _receipt_directory(root, create=not args.inspect) as directory_fd:
             path = directory / f"{args.batch_id}.json"
             return _with_batch_lock(directory_fd, path, identity, environment, inspect_days=days if args.inspect else None)
