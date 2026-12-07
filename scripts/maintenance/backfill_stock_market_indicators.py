@@ -1,13 +1,30 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
+from math import isclose, isfinite
 import os
 import sys
-import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 
+from backfill_contracts import (
+    FUNDED_SCOPE_RECEIPT_ENV,
+    FUNDED_SCOPE_RECEIPT_SHA256_ENV,
+    WORKER_RUN_ID_ENV,
+    active_stock_universe,
+    backfill_file_rows,
+    eligible_active_trade_dates,
+    read_backfill_checkpoint,
+    read_backfill_worker_input,
+    require_dated_financial_fact_scope,
+    require_enabled_backfill_source,
+    stock_universe_digest,
+    unique_json_keys,
+    validate_stock_universes,
+    write_backfill_checkpoint,
+)
+from backfill_stock_money_flow import require_recorded_file_money_flow
 
 DEFAULT_START_DATE = "20200101"
 DEFAULT_BATCH_DAYS = 5
@@ -67,11 +84,6 @@ def _bootstrap_env() -> None:
     os.environ.setdefault("MARKETHUB_DATA_ROOT", str(runtime_path))
 
 
-@dataclass(frozen=True)
-class BackfillState:
-    completed_trade_dates: tuple[str, ...]
-
-
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="按交易日回填全市场换手率和流通市值")
     parser.add_argument("--start-date", default=DEFAULT_START_DATE, help="起始交易日，YYYYMMDD")
@@ -87,76 +99,11 @@ def _state_path(value: str) -> Path:
     return Path(os.environ["MARKETHUB_DATA_ROOT"]) / "backfill_state" / "stock_market_indicators.json"
 
 
-def _read_state(path: Path) -> BackfillState:
-    if not path.is_file():
-        return BackfillState(())
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    values = payload.get("completed_trade_dates", [])
-    if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
-        raise ValueError(f"断点状态格式无效: {path}")
-    return BackfillState(tuple(sorted(set(values))))
-
-
-def _write_state(path: Path, state: BackfillState) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"completed_trade_dates": list(state.completed_trade_dates)}
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-        temp_path = Path(handle.name)
-    temp_path.replace(path)
-
-
-def _trade_dates(start_date: str, end_date: str) -> tuple[str, ...]:
-    from quotemux.infra.db.client import query_dataframe
-
-    sql = """
-        select trade_date::text as trade_date
-        from fact.stock_daily_1d
-        where trade_date >= %s::date
-          and trade_date <= coalesce(nullif(%s, '')::date, current_date)
-        group by trade_date
-        having count(*) filter (where coalesce(amount, 0) > 0) >= 1000
-        order by trade_date asc
-    """
-    frame = query_dataframe(sql, (start_date, end_date))
-    return tuple(str(row["trade_date"]).replace("-", "") for row in frame.to_dict("records"))
-
-
-def _expected_stock_count(trade_date: str) -> int:
-    from quotemux.infra.db.client import query_dataframe
-
-    frame = query_dataframe(
-        "select count(*) as row_count from fact.stock_daily_1d where trade_date = %s::date and coalesce(amount, 0) > 0",
-        (trade_date,),
-    )
-    return int(frame.iloc[0].to_dict()["row_count"])
-
-
-def _markets_by_code(trade_date: str) -> dict[str, str]:
-    from quotemux.infra.db.client import query_dataframe
-
-    frame = query_dataframe(
-        """
-        select market, code
-        from fact.stock_daily_1d
-        where trade_date = %s::date
-          and coalesce(amount, 0) > 0
-        order by code
-        """,
-        (trade_date,),
-    )
-    return {str(row["code"]).zfill(6): str(row["market"]) for row in frame.to_dict("records")}
-
-
 def _fetch_indicators(trade_date: str) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
-    from quotemux.runtime_core.registry import _default_source_instance
     from quotemux.source_packages.instance_context import use_source_instance
     from quotemux.source_packages.registry import get_default_source_package_registry
 
-    source_instance = _default_source_instance("tushare")
-    if source_instance is None:
-        raise RuntimeError("未找到启用的 Tushare source instance")
+    source_instance = require_enabled_backfill_source("tushare")
     registry = get_default_source_package_registry()
     basic_handler = registry.get_handler("tushare", "get_stock_daily_basic")
     valuation_handler = registry.get_handler("tushare", "get_stock_daily_valuation")
@@ -213,6 +160,9 @@ def _write_rows(
     basic_items: list[dict[str, object]],
     valuation_items: list[dict[str, object]],
     market_value_items: list[dict[str, object]],
+    *,
+    source: str = "tushare",
+    funded_file: tuple[list[dict[str, object]], str] | None = None,
 ) -> int:
     from quotemux.infra.db.client import execute_many
     from backfill_contracts import require_complete_rows
@@ -231,6 +181,16 @@ def _write_rows(
         required_fields=REQUIRED_MARKET_VALUE_FIELDS, label="市场指标 market_value",
     )
     codes = sorted(expected_codes)
+    for code in codes:
+        basic = basic_by_code[code]
+        free_share = float(basic["free_share"])
+        float_share = float(basic["float_share"])
+        total_share = float(basic["total_share"])
+        if not 0 <= free_share <= float_share <= total_share:
+            raise RuntimeError(
+                f"市场指标股本关系无效: trade_date={trade_date} code={code} "
+                "expected 0 <= free_share <= float_share <= total_share"
+            )
     rows = [
         (
             markets[code],
@@ -244,12 +204,12 @@ def _write_rows(
             basic_by_code[code]["free_share"],
             valuation_by_code[code]["dv_ratio"],
             valuation_by_code[code]["dv_ttm"],
-            "tushare",
+            source,
         )
         for code in codes
     ]
-    if not execute_many(
-        """
+    require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily")
+    statement = """
         insert into fact.stock_market_indicators_daily (market, code, trade_date, turnover_rate, total_mv, float_mv, total_share, float_share, free_share, dv_ratio, dv_ttm, source)
         values (%s, %s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (market, code, trade_date) do update set
@@ -263,22 +223,98 @@ def _write_rows(
             dv_ttm = excluded.dv_ttm,
             source = excluded.source,
             loaded_at = now()
-        """,
-        rows,
-    ):
+        """
+    if source.startswith("file."):
+        if funded_file is None:
+            raise RuntimeError(f"缺少配对资金流文件: trade_date={trade_date}")
+        _write_file_rows(trade_date, markets, statement, rows, funded_file)
+    elif not execute_many(statement, rows):
         raise RuntimeError(f"流通市值和换手率写入失败: trade_date={trade_date}")
     return len(rows)
 
 
-def _backfill_trade_date(trade_date: str) -> None:
-    expected = _expected_stock_count(trade_date)
-    markets = _markets_by_code(trade_date)
-    if len(markets) != expected:
-        raise RuntimeError(f"日线股票池不一致: trade_date={trade_date} expected={expected} codes={len(markets)}")
+def _write_file_rows(
+    trade_date: str, markets: dict[str, str], statement: str, rows: list[tuple],
+    funded_file: tuple[list[dict[str, object]], str],
+) -> None:
+    from quotemux.infra.db.client import _acquire_connection, _release_connection
+    from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
+
+    connection = _acquire_connection()
+    try:
+        with connection.transaction(), connection.cursor() as cursor:
+            acquire_stock_fact_publication_lock(cursor)
+            cursor.execute(
+                "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
+                (trade_date,),
+            )
+            if cursor.fetchone() is not None:
+                _check_reviewed_quote_values(cursor, trade_date, rows)
+            require_recorded_file_money_flow(trade_date, markets, *funded_file, cursor=cursor)
+            cursor.executemany(statement, rows)
+    finally:
+        _release_connection(connection)
+
+
+def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> None:
+    cursor.execute(
+        """
+        select market, code, close, volume from fact.stock_daily_1d
+        where trade_date = %s::date and coalesce(amount, 0) > 0
+        """,
+        (trade_date,),
+    )
+    daily = cursor.fetchall()
+    by_key = {(row["market"], row["code"]): row for row in daily}
+    if len(by_key) != len(daily) or set(by_key) != {(row[0], row[1]) for row in rows}:
+        raise RuntimeError(f"市场指标与定日行情证券范围不一致: trade_date={trade_date}")
+    for market, code, _, turnover_rate, total_mv, float_mv, total_share, float_share, *_ in rows:
+        quote = by_key[(market, code)]
+        close, volume = quote["close"], quote["volume"]
+        if any(value is None or not isfinite(value) or value <= 0 for value in (close, volume)):
+            raise RuntimeError(f"市场指标定日行情无有效收盘价或成交量: trade_date={trade_date} market={market} code={code}")
+        if float_share <= 0:
+            raise RuntimeError(f"市场指标流通股本必须为正: trade_date={trade_date} market={market} code={code}")
+        # Shares are in ten thousands, market values in ten thousand yuan, and turnover is a percent.
+        expected = {
+            "turnover_rate": (turnover_rate, volume / float(float_share) / 100),
+            "total_mv": (total_mv, close * float(total_share)),
+            "float_mv": (float_mv, close * float(float_share)),
+        }
+        for field, (reported, calculated) in expected.items():
+            # Allow rounding to four decimal places in the file and binary64 precision at scale.
+            if not isfinite(calculated) or not isclose(reported, calculated, rel_tol=1e-12, abs_tol=0.00005):
+                raise RuntimeError(
+                    f"市场指标与定日行情不一致: trade_date={trade_date} market={market} code={code} field={field}"
+                )
+
+
+def _backfill_trade_date(trade_date: str, markets: dict[str, str]) -> None:
+    expected = len(markets)
     basic_items, valuation_items, market_value_items = _fetch_indicators(trade_date)
     written = _write_rows(trade_date, markets, basic_items, valuation_items, market_value_items)
     if written != expected:
         raise RuntimeError(f"stock_market_indicators 覆盖不足: trade_date={trade_date} expected={expected} actual={written}")
+
+
+def _funded_stock_universes(eligible: tuple[str, ...]) -> dict[str, str]:
+    receipt_path = os.getenv(FUNDED_SCOPE_RECEIPT_ENV)
+    expected = os.getenv(FUNDED_SCOPE_RECEIPT_SHA256_ENV)
+    if not receipt_path or not expected:
+        raise RuntimeError("配对指标补数缺少已验证的资金流股票池")
+    data = Path(receipt_path).read_bytes()
+    if sha256(data).hexdigest() != expected:
+        raise RuntimeError("配对指标补数的资金流凭据在启动后发生变化")
+    receipt = json.loads(data, object_pairs_hook=unique_json_keys)
+    if not isinstance(receipt, dict) or receipt.get("phase") != "market_indicators_intent":
+        raise RuntimeError("配对指标补数的资金流凭据无效")
+    scope = validate_stock_universes(receipt.get("money_flow_scope"))
+    if not scope:
+        raise RuntimeError("配对指标补数缺少已验证的资金流股票池")
+    missing = sorted(set(scope) - set(eligible))
+    if missing:
+        raise RuntimeError(f"资金流已补日期缺少可用的日线股票池: {','.join(missing[:20])}")
+    return scope
 
 
 def main() -> int:
@@ -286,22 +322,59 @@ def main() -> int:
     args = _parse_args()
     if args.batch_days < 1:
         raise ValueError("batch_days 必须大于 0")
-    _ensure_table()
-
     state_path = _state_path(args.state_path)
-    state = _read_state(state_path)
-    completed = set(state.completed_trade_dates)
-    candidates = [day for day in _trade_dates(args.start_date, args.end_date) if day not in completed]
+    inputs = read_backfill_worker_input(args.start_date, args.end_date, "market_indicators", state_path)
+    if inputs is None:
+        require_enabled_backfill_source("tushare")
+
+    days, stock_universes = read_backfill_checkpoint(state_path, args.start_date, args.end_date)
+    completed = set(days)
+    eligible = eligible_active_trade_dates(args.start_date, args.end_date)
+    paired = bool(os.getenv(WORKER_RUN_ID_ENV))
+    funded = _funded_stock_universes(eligible) if paired else {}
+    if inputs is not None and set(inputs) != set(funded):
+        raise RuntimeError("市场指标文件的交易日与已验证的资金流交易日不一致")
+    if paired and any(funded.get(day) != digest for day, digest in stock_universes.items()):
+        raise RuntimeError("已补指标的股票池与资金流凭据不一致")
+    planned = sorted(funded) if paired else eligible
+    candidates = [day for day in planned if day not in completed]
     batch = candidates[: args.batch_days]
     if batch == []:
         print("stock_market_indicators_backfill=complete")
         return 0
+    paired_markets = {}
+    if paired:
+        selected = set(batch)
+        # The wrapper holds the shared writer lock across all worker invocations.
+        # Check the whole funded scope before the first indicator write, then recheck each batch as it runs.
+        dates_to_check = batch if completed else candidates
+        for trade_date in dates_to_check:
+            markets = active_stock_universe(trade_date)
+            if stock_universe_digest(markets) != funded[trade_date]:
+                raise RuntimeError(f"日线股票池与资金流补数时的股票池不一致: trade_date={trade_date}")
+            if inputs is not None:
+                # Another batch can take the writer lock between the two wrappers.
+                items, source = backfill_file_rows(inputs, trade_date, "money_flow", markets)
+                require_recorded_file_money_flow(trade_date, markets, items, source)
+            if trade_date in selected:
+                paired_markets[trade_date] = markets
 
+    _ensure_table()
     for trade_date in batch:
-        _backfill_trade_date(trade_date)
+        markets = paired_markets[trade_date] if paired else active_stock_universe(trade_date)
+        if inputs is None:
+            _backfill_trade_date(trade_date, markets)
+        else:
+            items, source = backfill_file_rows(inputs, trade_date, "market_indicators", markets)
+            funded_file = backfill_file_rows(inputs, trade_date, "money_flow", markets)
+            _write_rows(trade_date, markets, items, items, items, source=source, funded_file=funded_file)
         completed.add(trade_date)
-        _write_state(state_path, BackfillState(tuple(sorted(completed))))
+        if paired:
+            stock_universes[trade_date] = funded[trade_date]
+        checkpoint_sha256 = write_backfill_checkpoint(state_path, completed, stock_universes)
         print(f"stock_market_indicators_backfill=success trade_date={trade_date}")
+    if paired:
+        print(f"stock_backfill_checkpoint_sha256={checkpoint_sha256}")
     print(f"stock_market_indicators_backfill=batch_complete processed={len(batch)} remaining={len(candidates) - len(batch)}")
     return 0
 

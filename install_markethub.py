@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 import os
 import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
@@ -120,19 +122,6 @@ def _install_runtime_scripts() -> None:
             ),
         ),
         ("scripts/local", ("monitor_stock_backfill_chain.sh",)),
-        (
-            "scripts/maintenance",
-            (
-                "backfill_contracts.py",
-                "backfill_stock_money_flow.py",
-                "backfill_stock_market_indicators.py",
-                "backfill_stock_price_band.py",
-                "run_stock_money_flow_backfill.sh",
-                "run_stock_market_indicators_after_money_flow_backfill.sh",
-                "run_stock_market_indicators_backfill.sh",
-                "run_stock_price_band_backfill.sh",
-            ),
-        ),
     ):
         for script_name in script_names:
             source_path = MARKETHUB_ROOT / source_directory / script_name
@@ -140,6 +129,35 @@ def _install_runtime_scripts() -> None:
             shutil.copyfile(source_path, target_path)
             if not sys.platform.startswith("win"):
                 target_path.chmod(0o755)
+    _install_stock_backfill_scripts()
+
+
+def _install_stock_backfill_scripts() -> None:
+    names = (
+        "backfill_contracts.py",
+        "backfill_stock_money_flow.py",
+        "backfill_stock_market_indicators.py",
+        "backfill_stock_price_band.py",
+        "run_stock_backfill_pair.py",
+        "run_stock_money_flow_backfill.sh",
+        "run_stock_market_indicators_after_money_flow_backfill.sh",
+        "run_stock_market_indicators_backfill.sh",
+        "run_stock_price_band_backfill.sh",
+    )
+    source = MARKETHUB_ROOT / "scripts" / "maintenance"
+    target = RUNTIME_ROOT / "scripts"
+    target.mkdir(parents=True, exist_ok=True)
+
+    # Stage the complete set before publishing any executable.
+    with tempfile.TemporaryDirectory(prefix=".stock-backfill-", dir=target) as directory:
+        staged = Path(directory)
+        for name in names:
+            path = staged / name
+            shutil.copyfile(source / name, path)
+            if not sys.platform.startswith("win"):
+                path.chmod(0o755)
+        for name in names:
+            os.replace(staged / name, target / name)
 
 
 def _build_console() -> None:
@@ -179,4 +197,13 @@ def _print_next_steps(python_executable: Path) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="安装 MarketHub")
+    parser.add_argument(
+        "--stock-backfill-scripts-only",
+        action="store_true",
+        help="只安装资金流、市场指标和价格带补数脚本",
+    )
+    if parser.parse_args().stock_backfill_scripts_only:
+        _install_stock_backfill_scripts()
+    else:
+        main()
