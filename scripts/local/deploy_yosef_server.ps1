@@ -16,7 +16,9 @@ param(
     [switch]$AllowCaptureDrainServiceStop,
     [string]$StockCatalogAuthorityBundle = "",
     [string]$StockCatalogRunKey = "",
-    [string[]]$StockCatalogKnownDirtyDataVersion = @()
+    [string[]]$StockCatalogKnownDirtyDataVersion = @(),
+    [string]$PreparedReleaseArchive = "",
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$PreparedReleaseArchiveSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,19 +75,37 @@ if (-not [string]::IsNullOrWhiteSpace($StockCatalogAuthorityBundle)) {
         }
     }
 }
-if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
-    $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
-    $ServiceUser = $ServiceUser.Trim()
+$preparedArchivePath = ""
+if ($PreparedReleaseArchive -or $PreparedReleaseArchiveSha256) {
+    if (-not $PreparedReleaseArchive -or -not $PreparedReleaseArchiveSha256) {
+        throw "PreparedReleaseArchive and PreparedReleaseArchiveSha256 are required together"
+    }
+    $preparedArchivePath = (Resolve-Path -LiteralPath $PreparedReleaseArchive).Path
+    if (-not (Test-Path -LiteralPath $preparedArchivePath -PathType Leaf)) {
+        throw "Prepared release archive must be a file"
+    }
+    if ((Get-FileHash -LiteralPath $preparedArchivePath -Algorithm SHA256).Hash -ne $PreparedReleaseArchiveSha256) {
+        throw "Prepared release archive SHA-256 differs from the approved digest"
+    }
+    $PreparedReleaseArchiveSha256 = $PreparedReleaseArchiveSha256.ToLowerInvariant()
 }
-if ([string]::IsNullOrWhiteSpace($ServiceUser)) { throw "无法确定远端 MarketHub 服务用户" }
 
 $releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
-$archivePath = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName.tgz"
+$temporaryRoot = [System.IO.Path]::GetTempPath()
+if ($preparedArchivePath) {
+    $temporaryRoot = Split-Path -LiteralPath $preparedArchivePath
+}
 $marketHubCommit = Get-PinnedCommit $marketHubRoot
 $quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot
 $quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot
-$stagingRoot = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName-source"
-New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop | Out-Null
+$stagingRoot = Join-Path $temporaryRoot "$releaseName-source-$([guid]::NewGuid().ToString('N'))"
+$stagingRoot = (New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop).FullName
+$archivePath = Join-Path $temporaryRoot "$releaseName.tgz"
+$referenceArchive = $archivePath
+if ($preparedArchivePath) {
+    $archivePath = $preparedArchivePath
+    $referenceArchive = Join-Path $stagingRoot "pinned-release.tgz"
+}
 try {
     foreach ($source in @(
         @{ Path = $marketHubRoot; Commit = $marketHubCommit; Name = "MarketHub" },
@@ -93,21 +113,34 @@ try {
         @{ Path = $quoteMuxPackagesRoot; Commit = $quoteMuxPackagesCommit; Name = "QuoteMux_Packages" }
     )) {
         $sourceArchive = Join-Path $stagingRoot ("$($source.Name).tar")
-        Invoke-NativeCommand -FilePath "git" -Arguments @("-C", $source.Path, "archive", "--format=tar", "--prefix=$($source.Name)/", "--output=$sourceArchive", $source.Commit)
+        Invoke-NativeCommand -FilePath "git" -Arguments @("-C", $source.Path, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", "--prefix=$($source.Name)/", "--output=$sourceArchive", $source.Commit)
         Invoke-NativeCommand -FilePath "tar.exe" -Arguments @("-xf", $sourceArchive, "-C", $stagingRoot)
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $sourceArchive -Force
     }
     Invoke-NativeCommand -FilePath "tar.exe" -Arguments @(
-        "-czf", $archivePath,
+        "-czf", $referenceArchive,
         "--exclude=.git", "--exclude=.pytest_cache", "--exclude=__pycache__",
         "--exclude=.venv", "--exclude=build", "--exclude=*.egg-info", "--exclude=quotemux_packages.egg-info",
         "--exclude=runtime", "--exclude=.runtime", "--exclude=.tmp", "--exclude=scratch", "--exclude=tests",
         "-C", $stagingRoot, "MarketHub", "QuoteMux", "QuoteMux_Packages"
     )
+    if ($preparedArchivePath) {
+        Invoke-NativeCommand -FilePath "python" -Arguments @(
+            (Join-Path $PSScriptRoot "verify_release_archive.py"), $referenceArchive, $preparedArchivePath
+        )
+    }
 }
 finally {
-    if (Test-Path -LiteralPath $stagingRoot) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force }
+    if ((Resolve-Path -LiteralPath $stagingRoot).Path -eq $stagingRoot) {
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+    }
 }
+
+if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
+    $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
+    $ServiceUser = $ServiceUser.Trim()
+}
+if ([string]::IsNullOrWhiteSpace($ServiceUser)) { throw "无法确定远端 MarketHub 服务用户" }
 
 $remoteArchive = "/tmp/$releaseName.tgz"
 Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
@@ -141,6 +174,14 @@ reuse_package_venv_root="${17}"
 stock_catalog_bundle="${18}"
 stock_catalog_run_key="${19}"
 stock_catalog_dirty_base64="${20}"
+prepared_archive_sha256="${21:-}"
+if [ -n "$prepared_archive_sha256" ]; then
+  actual_archive_sha256="$(sha256sum < "$remote_archive")"
+  if [ "${actual_archive_sha256%% *}" != "$prepared_archive_sha256" ]; then
+    echo "uploaded prepared release archive SHA-256 mismatch" >&2
+    exit 65
+  fi
+fi
 reader_env_path="$(dirname "$env_path")/quotemux-public-reader.env"
 publisher_env_path="$(dirname "$env_path")/quotemux-futures-partial-publisher.env"
 release_root="$remote_root/releases/$release_name"
@@ -935,7 +976,7 @@ exit 1
 '@
 $encodedRemoteScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteScript.Replace("`r", "")))
 $captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }
-$encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64'"
+$encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64' '$PreparedReleaseArchiveSha256'"
 if ($LASTEXITCODE -ne 0) {
     throw "远端发布失败"
 }
