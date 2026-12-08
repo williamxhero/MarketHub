@@ -250,9 +250,11 @@ stock_catalog_run_key="${19}"
 stock_catalog_dirty_base64="${20}"
 prepared_archive_sha256="${21:-}"
 cleanup_upload_files() {
-  rm -f -- "$remote_archive" || true
-  if [ -n "$prepared_archive_snapshot" ]; then rm -f -- "$prepared_archive_snapshot" || true; fi
-  if [ -n "$stock_catalog_bundle" ]; then rm -f -- "$stock_catalog_bundle" || true; fi
+  local status=0
+  rm -f -- "$remote_archive" || status=1
+  if [ -n "$prepared_archive_snapshot" ]; then rm -f -- "$prepared_archive_snapshot" || status=1; fi
+  if [ -n "$stock_catalog_bundle" ]; then rm -f -- "$stock_catalog_bundle" || status=1; fi
+  return "$status"
 }
 trap 'cleanup_upload_files || true' EXIT
 if [ -n "$prepared_archive_sha256" ]; then
@@ -1074,7 +1076,8 @@ exit 1
 $encodedRemoteScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteScript.Replace("`r", "")))
 $captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }
 try {
-    $encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64' '$PreparedReleaseArchiveSha256'"
+    $remoteLauncher = 'bash -o pipefail -c ''base64 --decode --ignore-garbage | bash -s -- "$@"'' --'
+    $encodedRemoteScript | ssh $HostName "$remoteLauncher '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64' '$PreparedReleaseArchiveSha256'"
     if ($LASTEXITCODE -ne 0) {
         throw "远端发布失败"
     }
