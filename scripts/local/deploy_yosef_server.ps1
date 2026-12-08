@@ -46,6 +46,21 @@ function Get-PinnedCommit {
     return $commit
 }
 
+function Clear-RemoteUpload {
+    param([string[]]$Paths)
+
+    $uploadPaths = @($Paths | Where-Object { $_ } | ForEach-Object { "'$_'" })
+    if ($uploadPaths.Count -eq 0) { return }
+    try {
+        Invoke-NativeCommand -FilePath "ssh" -Arguments @(
+            $HostName, ("rm -f -- " + ($uploadPaths -join " "))
+        )
+    }
+    catch {
+        Write-Warning "Could not remove deployment uploads on ${HostName}: $($uploadPaths -join ', ')"
+    }
+}
+
 $marketHubRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $workspaceRoot = Split-Path $marketHubRoot -Parent
 $quoteMuxRoot = if ([string]::IsNullOrWhiteSpace($QuoteMuxSourceRoot)) { Join-Path $workspaceRoot "QuoteMux" } else { $QuoteMuxSourceRoot }
@@ -172,6 +187,8 @@ finally {
     }
 }
 
+$remoteArchive = ""
+$remoteStockCatalogBundle = ""
 try {
     if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
         $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
@@ -181,11 +198,14 @@ try {
 
     $remoteArchive = "/tmp/$releaseName.tgz"
     Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
-    $remoteStockCatalogBundle = ""
     if (-not [string]::IsNullOrWhiteSpace($stockCatalogBundlePath)) {
         $remoteStockCatalogBundle = "/tmp/$releaseName-stock-catalog-authority.json"
         Invoke-NativeCommand -FilePath "scp" -Arguments @($stockCatalogBundlePath, ($HostName + ':' + $remoteStockCatalogBundle))
     }
+}
+catch {
+    Clear-RemoteUpload @($remoteArchive, $remoteStockCatalogBundle)
+    throw
 }
 finally {
     if ($null -ne $archiveSnapshotStream) {
@@ -227,6 +247,7 @@ prepared_archive_sha256="${21:-}"
 cleanup_upload_files() {
   rm -f -- "$remote_archive" || true
   if [ -n "$prepared_archive_snapshot" ]; then rm -f -- "$prepared_archive_snapshot" || true; fi
+  if [ -n "$stock_catalog_bundle" ]; then rm -f -- "$stock_catalog_bundle" || true; fi
 }
 trap 'cleanup_upload_files || true' EXIT
 if [ -n "$prepared_archive_sha256" ]; then
@@ -301,8 +322,6 @@ restart_on_exit() {
   if [ -n "$reader_target_stage" ]; then sudo -n rm -f "$reader_target_stage" || true; fi
   if [ "$catalog_recovery_started" = 1 ]; then
     sudo -n systemctl stop "$service_name.service" >/dev/null 2>&1 || true
-    cleanup_upload_files || true
-    if [ -n "$stock_catalog_bundle" ]; then rm -f "$stock_catalog_bundle" || true; fi
     echo "stock catalog recovery started; refusing incompatible legacy rollback and keeping MarketHub stopped" >&2
     return
   fi
@@ -323,7 +342,6 @@ restart_on_exit() {
       echo "rollback failed: previous release health check also failed" >&2
     fi
   fi
-  cleanup_upload_files || true
 }
 trap restart_on_exit EXIT
 
@@ -1037,7 +1055,6 @@ RECOVERY_TIMER
     trap - EXIT
     cleanup_upload_files
     rm -f /tmp/markethub-service /tmp/markethub-live-bar-recovery.service /tmp/markethub-live-bar-recovery.timer
-    if [ -n "$stock_catalog_bundle" ]; then rm -f "$stock_catalog_bundle"; fi
     exit 0
   fi
   sleep 2
@@ -1051,9 +1068,15 @@ exit 1
 '@
 $encodedRemoteScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteScript.Replace("`r", "")))
 $captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }
-$encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64' '$PreparedReleaseArchiveSha256'"
-if ($LASTEXITCODE -ne 0) {
-    throw "远端发布失败"
+try {
+    $encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64' '$PreparedReleaseArchiveSha256'"
+    if ($LASTEXITCODE -ne 0) {
+        throw "远端发布失败"
+    }
+}
+catch {
+    Clear-RemoteUpload @($remoteArchive, $remoteStockCatalogBundle)
+    throw
 }
 # 服务重启后允许短暂启动窗口，健康检查固定在远端执行，避免本机解析或转发时序造成误报。
 Invoke-NativeCommand -FilePath "ssh" -Arguments @($HostName, "curl -fsS --retry 20 --retry-delay 2 --retry-connrefused '$HealthUrl'")
