@@ -58,6 +58,8 @@ REHEARSAL_SCHEMA_MEMBER = "MarketHub/migrations/stock_catalog_authority_v2/rehea
 DATED_REHEARSAL_SCHEMA_MEMBER = "MarketHub/migrations/stock_catalog_authority_v2/dated_rehearsal.sql"
 CATALOG_PUBLISHER_MEMBER = "MarketHub/services/markethub_api/src/services/stock_catalog_publication.py"
 ORDINARY_PREFLIGHT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/preflight.py"
+ORDINARY_RECOVERY_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/recover.py"
+ORDINARY_EXPORT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/publish.py"
 ORDINARY_REVIEW_FORMAT = "markethub-dated-ordinary-ashare-facts-review-v1"
 REHEARSAL_DSN_ENV = "MARKETHUB_CATALOG_V2_REHEARSAL_DSN"
 PROVIDER_ROOT = "QuoteMux_Packages/packages/exchange_official/"
@@ -607,6 +609,8 @@ def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) ->
         required_members.add(ORDINARY_PREFLIGHT_MEMBER)
     if args.stage_dated_rehearsal:
         required_members.update({DATED_REHEARSAL_SCHEMA_MEMBER, CATALOG_PUBLISHER_MEMBER})
+        if ordinary_review:
+            required_members.update({ORDINARY_RECOVERY_MEMBER, ORDINARY_EXPORT_MEMBER})
     member_pins = _members(approval["member_sha256"], required_members, "release members")
     for value in member_pins.values():
         _digest(value, "approved release member")
@@ -624,6 +628,9 @@ def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) ->
     if args.stage_dated_rehearsal:
         result["dated_rehearsal_schema_sha256"] = member_pins[DATED_REHEARSAL_SCHEMA_MEMBER]
         result["catalog_publisher_sha256"] = member_pins[CATALOG_PUBLISHER_MEMBER]
+        if ordinary_review:
+            result["ordinary_recovery_sha256"] = member_pins[ORDINARY_RECOVERY_MEMBER]
+            result["ordinary_export_sha256"] = member_pins[ORDINARY_EXPORT_MEMBER]
     return result
 
 

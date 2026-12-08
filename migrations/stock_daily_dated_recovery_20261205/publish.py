@@ -18,6 +18,8 @@ from psycopg.rows import dict_row, tuple_row
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import preflight as recovery_preflight
+import recover as recovery_writer
 from preflight import SHA256, add_evidence_arguments, prepare_recovery, require, review_ordinary_facts
 from quotemux.infra.db import config
 from recover import BAND_COLUMNS, DAILY_COLUMNS, check_reference, checked_payload, read_target, stored_coverage_scope
@@ -81,14 +83,22 @@ def inspect_dated_catalog(connection, day: date, pin: str, facts_review: dict) -
             """, (catalog_version,),
         ).fetchall()
         require(rows == expected_rows, "the staged catalog rows differ from the pinned dated receipt")
-    reviewed = validate_ordinary_facts(facts_review, day, membership)
-    require(receipt.get("ordinary_facts_review") == reviewed,
-            "the staged catalog is bound to a different ordinary facts review")
     release = receipt["release"]
     require(release.get("archive_stock_backfill_dependencies_verified") is True and all(
         isinstance(release.get(key), str) and SHA256.fullmatch(release[key])
         for key in ("archive_sha256", "ordinary_facts_review_sha256", "dated_rehearsal_schema_sha256")
     ), "the staged catalog lacks an approved release and ordinary facts review")
+    runtime_files = {
+        "ordinary_preflight_sha256": recovery_preflight.__file__,
+        "ordinary_recovery_sha256": recovery_writer.__file__,
+        "ordinary_export_sha256": __file__,
+    }
+    for field, filename in runtime_files.items():
+        require(digest(Path(filename)) == release.get(field),
+                f"running ordinary export member differs from the approved release: {Path(filename).name}")
+    reviewed = validate_ordinary_facts(facts_review, day, membership)
+    require(receipt.get("ordinary_facts_review") == reviewed,
+            "the staged catalog is bound to a different ordinary facts review")
     return {
         "catalog_version": catalog_version, "receipt_sha256": pin, "membership_sha256": membership_pin,
         "archive_sha256": release["archive_sha256"],
