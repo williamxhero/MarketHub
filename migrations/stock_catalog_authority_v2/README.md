@@ -39,7 +39,7 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 --release-approval-sha256 APPROVED_RELEASE_DIGEST
 ```
 
-发布审批使用 `format=markethub-catalog-release-approval-v2`，填写 `target_trade_date` 和 `independent_release_review=true`，并固定 `archive_sha256`、`release_receipt_sha256`、`runtime_replay_sha256` 和 `catalog_approval_sha256`。`release_inputs` 填写 MarketHub、QuoteMux 与 QuoteMux Packages 的完整提交，键与项目打包回执相同。`member_sha256` 以归档内路径为键，固定 `MarketHub/install_markethub.py`、`MarketHub/scripts/local/deploy_yosef_server.ps1`、`MarketHub/scripts/local/verify_release_archive.py`、本目录的 `lifecycle_review.py` 和 `rehearsal.sql`，以及 `QuoteMux_Packages/packages/exchange_official/` 下的 `quotemux_package.json`、`__init__.py`、`source.py`、`contracts.py`、`http.py` 和 `replay.py`。
+发布审批使用 `format=markethub-catalog-release-approval-v2`，填写 `target_trade_date` 和 `independent_release_review=true`，并固定 `archive_sha256`、`release_receipt_sha256`、`runtime_replay_sha256` 和 `catalog_approval_sha256`。`release_inputs` 填写 MarketHub、QuoteMux 与 QuoteMux Packages 的完整提交，键与项目打包回执相同。`member_sha256` 以归档内路径为键，固定 `MarketHub/install_markethub.py`、`MarketHub/scripts/local/deploy_yosef_server.ps1`、`MarketHub/scripts/local/verify_release_archive.py`、`MarketHub/migrations/stock_daily_dated_recovery_20261205/publish.py`、本目录的 `lifecycle_review.py` 和 `rehearsal.sql`，以及 `QuoteMux_Packages/packages/exchange_official/` 下的 `quotemux_package.json`、`__init__.py`、`source.py`、`contracts.py`、`http.py` 和 `replay.py`。
 
 安装回放回执记录同一归档、三仓提交、五个已安装采集模块的 `provider_module_sha256` 和 `capture_replayed_with_new_wheels=true`。目录复核复用原生发布的归档与回补依赖检查，并核对归档成员和运行脚本。归档须包含 QuoteMux 采集维护锁与 `a_stock_data` 涨跌停快照处理器的可编译声明。所有发布材料及目录证据通过后，输出的 `release` 记录归档、审批和安装回放摘要，并以 `archive_stock_backfill_dependencies_verified=true` 记录归档依赖检查。安装回放日期和目录的证据截止时间各按其用途核验。校验全过程离线，`production_admission` 仍为 `false`。
 
@@ -53,8 +53,10 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 ### 定日目录读模型复演
 
+离线核对包含定日复演模块的发布审批时，在发布复核命令中加 `--review-dated-rehearsal`。该选项验证全部定日复演成员摘要，不连接数据库，也不写入回执，不能与 `--record-rehearsal` 或 `--stage-dated-rehearsal` 同用。
+
 在已有 MarketHub 目录表的本机隔离库中，可同时传 `--record-rehearsal --stage-dated-rehearsal`。独立发布审批的 `member_sha256` 另外固定同一候选归档内的 `MarketHub/migrations/stock_catalog_authority_v2/dated_rehearsal.sql` 和 `MarketHub/services/markethub_api/src/services/stock_catalog_publication.py`。按原路径提取 `dated_rehearsal.sql`。候选和市场覆盖校验通过后，事务同时保存复演回执和既有目录版本表、明细表中的定日 `mhc-v2-…` 版本。`readmodel.stock_catalog_dated_rehearsal` 关联回执摘要和版本。来源记录为 `exchange_catalog_v2`，同步时间取三市最后一份覆盖证据中最晚的观察时间，`fresh_through` 记录目标日。板块、行业及地区在来源没有供应时留空，现发行人日期等证据继续保存在回执名册。
 
 返回 `rehearsal.dated_catalog` 的日期、版本、行数和写入状态。内部目录读函数可用该版本读回 `L/P/D`，默认视图按该版本状态过滤已退出上市的证券。事务核验版本来源、实时映射约束及定日数据的不可变触发器。相同审批与数据重试逐项核对已保存内容。实时版本解析和当前发布入口均校验 Tushare V1 来源。复演不会产生公共 API 的当前版本或可用数据版本映射，`production_admission` 为 `false`。
 
-使用定日目录复演并联合校验普通 A 股事实时，发布审批还须在 `member_sha256` 固定 `MarketHub/migrations/stock_daily_dated_recovery_20261205/` 下的 `recover.py` 和 `publish.py`。导出会核对正在执行的导出脚本及预检、恢复模块的摘要。旧回执需使用新归档重新复演，以记录这些摘要。
+使用定日目录复演并联合校验普通 A 股事实时，发布审批还须在 `member_sha256` 固定 `MarketHub/migrations/stock_daily_dated_recovery_20261205/` 下的 `preflight.py`、`recover.py`、`publish.py` 和 `publish_impl.py`。正常入口 `publish.py` 先核对有效数据库目标并读取固定回执，随后验证普通事实预检、恢复、导出实现和生命周期复核器的摘要，再从已核实字节执行这些模块。该入口在复演和导出期间复用同一数据库连接，并保留服务端库名与地址回读。普通 V1 导出继续使用既有配置连接。旧回执需使用新归档重新复演，以记录这些摘要。

@@ -379,7 +379,10 @@ def read_stock_catalog_page(
         clauses.append("list_status=%s")
         params.append(list_status.upper())
     elif not include_delisted:
-        clauses.append("(delist_date is null or delist_date >= current_date)")
+        if version.catalog_version.startswith("mhc-v2-"):
+            clauses.append("list_status in ('L','P')")
+        else:
+            clauses.append("(delist_date is null or delist_date >= current_date)")
     params.extend((limit, offset))
     query = (
         "select code,name,exchange,market,list_status,coalesce(list_date::text,'') as list_date,"

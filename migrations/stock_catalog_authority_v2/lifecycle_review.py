@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
 from ipaddress import ip_address
+import io
 import json
 import os
 from pathlib import Path
@@ -59,7 +60,8 @@ DATED_REHEARSAL_SCHEMA_MEMBER = "MarketHub/migrations/stock_catalog_authority_v2
 CATALOG_PUBLISHER_MEMBER = "MarketHub/services/markethub_api/src/services/stock_catalog_publication.py"
 ORDINARY_PREFLIGHT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/preflight.py"
 ORDINARY_RECOVERY_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/recover.py"
-ORDINARY_EXPORT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/publish.py"
+ORDINARY_EXPORT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/publish_impl.py"
+ORDINARY_EXPORT_BOOTSTRAP_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/publish.py"
 ORDINARY_REVIEW_FORMAT = "markethub-dated-ordinary-ashare-facts-review-v1"
 REHEARSAL_DSN_ENV = "MARKETHUB_CATALOG_V2_REHEARSAL_DSN"
 PROVIDER_ROOT = "QuoteMux_Packages/packages/exchange_official/"
@@ -69,6 +71,7 @@ RELEASE_MEMBERS = {
     REHEARSAL_SCHEMA_MEMBER,
     "MarketHub/install_markethub.py",
     "MarketHub/scripts/local/deploy_yosef_server.ps1",
+    ORDINARY_EXPORT_BOOTSTRAP_MEMBER,
     PROVIDER_ROOT + "quotemux_package.json",
 }
 
@@ -527,23 +530,22 @@ def _review_archive(path: Path, archive_pin: str, member_pins: dict[str, str]) -
     try:
         if not path.is_file():
             raise EvidenceError("release archive must be a regular file")
-        with path.open("rb") as stream:
-            if _stream_sha256(stream) != archive_pin:
-                raise EvidenceError("candidate release archive digest differs")
-            stream.seek(0)
-            # Load the independently pinned local verifier used by the native deploy controller.
-            verifier = _pinned_bytes(verifier_path, member_pins[ARCHIVE_VERIFIER_MEMBER])
-            native = {"__name__": "_catalog_release_archive_verifier"}
-            exec(compile(verifier, str(verifier_path), "exec", dont_inherit=True), native)
-            with tarfile.open(fileobj=stream, mode="r:gz") as archive:
-                entries = native["inventory_members"](archive)
-                if not member_pins.keys() <= entries.keys():
-                    raise EvidenceError("candidate release members are missing")
-                for name, pin in member_pins.items():
-                    kind, _, digest = entries[name]
-                    if kind != tarfile.REGTYPE or digest != pin:
-                        raise EvidenceError(f"candidate release member digest or type differs: {name}")
-                native["check_stock_backfill_dependencies"](archive)
+        archive_bytes = path.read_bytes()
+        if sha256(archive_bytes).hexdigest() != archive_pin:
+            raise EvidenceError("candidate release archive digest differs")
+        # Inventory the exact immutable byte string that passed the archive digest check.
+        verifier = _pinned_bytes(verifier_path, member_pins[ARCHIVE_VERIFIER_MEMBER])
+        native = {"__name__": "_catalog_release_archive_verifier"}
+        exec(compile(verifier, str(verifier_path), "exec", dont_inherit=True), native)
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
+            entries = native["inventory_members"](archive)
+            if not member_pins.keys() <= entries.keys():
+                raise EvidenceError("candidate release members are missing")
+            for name, pin in member_pins.items():
+                kind, _, digest = entries[name]
+                if kind != tarfile.REGTYPE or digest != pin:
+                    raise EvidenceError(f"candidate release member digest or type differs: {name}")
+            native["check_stock_backfill_dependencies"](archive)
         with reviewer_path.open("rb") as reviewer:
             if _stream_sha256(reviewer) != member_pins[REVIEWER_MEMBER]:
                 raise EvidenceError("running lifecycle reviewer differs from the candidate archive")
@@ -559,6 +561,8 @@ def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) ->
     supplied = (args.release_archive, args.release_receipt, args.runtime_replay, args.release_approval,
                 args.release_approval_sha256)
     if not any(value is not None for value in supplied):
+        if args.review_dated_rehearsal or args.stage_dated_rehearsal:
+            raise EvidenceError("dated rehearsal review requires a verified release approval")
         if args.ordinary_facts_review is not None:
             raise EvidenceError("ordinary facts review requires a verified release approval")
         return None
@@ -607,10 +611,12 @@ def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) ->
     required_members = RELEASE_MEMBERS | provider_members.keys()
     if ordinary_review:
         required_members.add(ORDINARY_PREFLIGHT_MEMBER)
-    if args.stage_dated_rehearsal:
+    dated_review = args.review_dated_rehearsal or args.stage_dated_rehearsal
+    if dated_review:
         required_members.update({DATED_REHEARSAL_SCHEMA_MEMBER, CATALOG_PUBLISHER_MEMBER})
         if ordinary_review:
-            required_members.update({ORDINARY_RECOVERY_MEMBER, ORDINARY_EXPORT_MEMBER})
+            required_members.update({ORDINARY_RECOVERY_MEMBER, ORDINARY_EXPORT_MEMBER,
+                                     ORDINARY_EXPORT_BOOTSTRAP_MEMBER})
     member_pins = _members(approval["member_sha256"], required_members, "release members")
     for value in member_pins.values():
         _digest(value, "approved release member")
@@ -625,6 +631,8 @@ def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) ->
         result["ordinary_facts_review_sha256"] = _digest(approval["ordinary_facts_review_sha256"],
                                                         "approved ordinary facts review")
         result["ordinary_preflight_sha256"] = member_pins[ORDINARY_PREFLIGHT_MEMBER]
+    if dated_review:
+        result["lifecycle_reviewer_sha256"] = member_pins[REVIEWER_MEMBER]
     if args.stage_dated_rehearsal:
         result["dated_rehearsal_schema_sha256"] = member_pins[DATED_REHEARSAL_SCHEMA_MEMBER]
         result["catalog_publisher_sha256"] = member_pins[CATALOG_PUBLISHER_MEMBER]
@@ -822,6 +830,7 @@ def _record_catalog_rehearsal(result: dict, *, dated_observed_at: datetime | Non
     dsn = os.getenv(REHEARSAL_DSN_ENV, "").strip()
     if not dsn:
         raise EvidenceError(f"rehearsal requires an explicit {REHEARSAL_DSN_ENV}")
+    _require_local_rehearsal_dsn(dsn)
     schema = Path(__file__).with_name("rehearsal.sql")
     ddl = _pinned_bytes(schema, result["release"]["rehearsal_schema_sha256"]).decode("utf-8")
     if dated_observed_at is not None:
@@ -910,6 +919,53 @@ def _record_catalog_rehearsal(result: dict, *, dated_observed_at: datetime | Non
     return rehearsal
 
 
+def _require_local_rehearsal_dsn(dsn: str) -> None:
+    try:
+        import psycopg
+        from psycopg.conninfo import conninfo_to_dict
+    except ImportError as exc:
+        raise EvidenceError("rehearsal DSN is invalid or cannot be checked locally") from exc
+    try:
+        parameters = conninfo_to_dict(dsn)
+    except (psycopg.Error, ValueError) as exc:
+        raise EvidenceError("rehearsal DSN is invalid or cannot be checked locally") from exc
+
+    if (parameters.get("service") or os.getenv("PGSERVICE")
+            or parameters.get("servicefile") or os.getenv("PGSERVICEFILE")):
+        raise EvidenceError("rehearsal cannot use libpq service configuration")
+
+    host = parameters.get("host")
+    if host is None:
+        host = os.getenv("PGHOST", "")
+    hostaddr = parameters.get("hostaddr")
+    if hostaddr is None:
+        hostaddr = os.getenv("PGHOSTADDR", "")
+    database = parameters.get("dbname")
+    if database is None:
+        database = os.getenv("PGDATABASE", "")
+    if not database.endswith("_rehearsal"):
+        raise EvidenceError("catalog rehearsal requires a local database named *_rehearsal")
+
+    def local_host(value: str, *, address: bool = False) -> bool:
+        if not value or "," in value or "[" in value or "]" in value:
+            return False
+        if not address and value.startswith("/"):
+            return os.path.isabs(value)
+        try:
+            return ip_address(value).is_loopback
+        except ValueError:
+            return False
+
+    if not host and not hostaddr:
+        raise EvidenceError("rehearsal requires an explicit loopback host or local socket")
+    if host and not local_host(host):
+        raise EvidenceError("catalog rehearsal requires an explicit loopback host or local socket")
+    if hostaddr and not local_host(hostaddr, address=True):
+        raise EvidenceError("catalog rehearsal hostaddr must be a loopback IP address")
+    if host.startswith("/") and hostaddr:
+        raise EvidenceError("catalog rehearsal cannot combine a local socket with hostaddr")
+
+
 def _source_observed_at(result: dict, directory: Path) -> datetime:
     observations = []
     for market in result["markets"].values():
@@ -932,6 +988,8 @@ def main() -> int:
     release.add_argument("--release-approval", type=Path)
     release.add_argument("--release-approval-sha256")
     release.add_argument("--ordinary-facts-review", type=Path, help="ordinary facts review pinned by the release approval")
+    release.add_argument("--review-dated-rehearsal", action="store_true",
+                         help="verify dated rehearsal members offline without connecting to a database")
     parser.add_argument("--record-rehearsal", action="store_true", help="record verified evidence in the local rehearsal database")
     parser.add_argument("--stage-dated-rehearsal", action="store_true", help="stage a dated catalog alongside its rehearsal receipt")
     args = parser.parse_args()
@@ -939,6 +997,8 @@ def main() -> int:
         target = _day(args.target_trade_date, "target trade date")
         if args.stage_dated_rehearsal and not args.record_rehearsal:
             raise EvidenceError("dated staging requires --record-rehearsal")
+        if args.review_dated_rehearsal and (args.record_rehearsal or args.stage_dated_rehearsal):
+            raise EvidenceError("offline dated review cannot be combined with rehearsal recording")
         pin = _digest(args.approval_sha256, "independently retained approval")
         release_review = _review_release(args, target, pin)
         if args.record_rehearsal and release_review is None:
