@@ -13,6 +13,7 @@ from backfill_contracts import (
     active_stock_universe,
     backfill_file_rows,
     eligible_active_trade_dates,
+    load_backfill_source_handlers,
     read_backfill_checkpoint,
     read_backfill_worker_input,
     read_exact_stock_money_flow_facts,
@@ -129,15 +130,8 @@ def _ensure_table() -> None:
 
 
 def _resolve_source_handlers(source_package_id: str) -> tuple[object, Callable[..., object]]:
-    from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux.source_packages.registry import get_default_source_package_registry
-
     source_instance = require_enabled_backfill_source(source_package_id)
-    with use_source_instance(source_instance):
-        handler = get_default_source_package_registry().get_handler(
-            source_package_id,
-            "get_stock_money_flow_snapshot",
-        )
+    handler, = load_backfill_source_handlers(source_instance, ("get_stock_money_flow_snapshot",))
     return source_instance, handler
 
 

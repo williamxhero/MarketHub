@@ -15,6 +15,7 @@ from backfill_contracts import (
     active_stock_universe,
     backfill_file_rows,
     eligible_active_trade_dates,
+    load_backfill_source_handlers,
     read_backfill_checkpoint,
     read_backfill_worker_input,
     require_dated_financial_fact_scope,
@@ -82,20 +83,11 @@ def _fetch_indicators(
 def _resolve_source_handlers(
     source_package_id: str,
 ) -> tuple[object, tuple[Callable[..., object], ...]]:
-    from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux.source_packages.registry import get_default_source_package_registry
-
     source_instance = require_enabled_backfill_source(source_package_id)
-    with use_source_instance(source_instance):
-        registry = get_default_source_package_registry()
-        handlers = tuple(
-            registry.get_handler(source_package_id, handler_name)
-            for handler_name in (
-                "get_stock_daily_basic",
-                "get_stock_daily_valuation",
-                "get_stock_daily_market_value",
-            )
-        )
+    handlers = load_backfill_source_handlers(
+        source_instance,
+        ("get_stock_daily_basic", "get_stock_daily_valuation", "get_stock_daily_market_value"),
+    )
     return source_instance, handlers
 
 

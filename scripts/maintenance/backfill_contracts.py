@@ -481,6 +481,24 @@ def require_enabled_backfill_source(package_id: str):
     raise RuntimeError(f"补数来源 {package_id} 未启用")
 
 
+def load_backfill_source_handlers(instance, names: tuple[str, ...]) -> tuple[Callable, ...]:
+    from quotemux.config_runtime.store import read_import_roots
+    from quotemux.config_runtime.validation import validate_manifests
+    from quotemux.source_packages.instance_context import use_source_instance
+    from quotemux.source_packages.loader import load_builtin_manifests, load_external_manifests
+    from quotemux.source_packages.registry import _activate_import_roots, _load_handler
+
+    roots = read_import_roots()
+    _activate_import_roots(roots)
+    manifests = {manifest.package_id: manifest for manifest in load_builtin_manifests() + load_external_manifests(roots)}
+    manifest = manifests.get(instance.package_id)
+    if manifest is None:
+        raise ValueError(f"补数来源包未安装: {instance.package_id}")
+    with use_source_instance(instance):
+        validate_manifests((manifest,))
+        return tuple(_load_handler(manifest, name, roots) for name in names)
+
+
 def validate_source_handlers(instance, handlers: Iterable[Callable], argument_count: int) -> None:
     from quotemux.source_packages.instance_context import use_source_instance
 
