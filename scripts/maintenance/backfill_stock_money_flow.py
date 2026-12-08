@@ -17,6 +17,7 @@ from backfill_contracts import (
     read_backfill_checkpoint,
     read_backfill_worker_input,
     read_exact_stock_money_flow_facts,
+    ORDINARY_A_SHARE_FILTER,
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
     require_non_tushare_source_package,
@@ -196,9 +197,9 @@ def require_recorded_file_money_flow(
 
 def _check_reviewed_turnover(cursor, trade_date: str, markets: dict[str, str], by_code: dict[str, dict]) -> None:
     cursor.execute(
-        """
+        f"""
         select market, code, amount from fact.stock_daily_1d
-        where trade_date = %s::date and coalesce(amount, 0) > 0
+        where trade_date = %s::date and coalesce(amount, 0) > 0 and {ORDINARY_A_SHARE_FILTER}
         """,
         (trade_date,),
     )

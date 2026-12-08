@@ -350,10 +350,14 @@ def stock_money_flow_fact_digest(trade_date: str, markets: Mapping[str, str], *,
     return sha256(data).hexdigest()
 
 
+# Shanghai depositary receipts are retained in reviewed quote coverage.
+ORDINARY_A_SHARE_FILTER = "not (market = 'SHSE' and left(code, 3) = '689')"
+
+
 def active_stock_universe(
     trade_date: str, *, read_rows: Callable[[str, tuple[str]], list[dict]] | None = None, cursor=None,
 ) -> dict[str, str]:
-    statement = """
+    statement = f"""
         with target as (
             select %s::date as trade_date
         ), active as materialized (
@@ -374,6 +378,7 @@ def active_stock_universe(
                         as key(market text, code text))
                ) as matches_reviewed_scope
         from active
+        where not exists (select 1 from reviewed) or {ORDINARY_A_SHARE_FILTER}
     """
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
@@ -408,6 +413,7 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
                 from reviewed
                 cross join lateral jsonb_to_recordset(reviewed.expected_priced)
                     as key(market text, code text)
+                where {}
             )
             select (
                 select array[stored.market, stored.code]
@@ -420,7 +426,7 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
                 limit 1
             ) as unexpected
             """
-        ).format(sql.Identifier("fact", table)).as_string()
+        ).format(sql.SQL(ORDINARY_A_SHARE_FILTER), sql.Identifier("fact", table)).as_string()
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
         row = cursor.fetchone()
