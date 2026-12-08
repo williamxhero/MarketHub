@@ -147,11 +147,19 @@ def _fetch_snapshot(
     from quotemux.source_packages.instance_context import use_source_instance
 
     source_instance, handler = resolved_source or _resolve_source_handlers(source_package_id)
+    view = "main"
     with use_source_instance(source_instance):
-        items = handler(trade_date, "main")
+        items = handler(trade_date, view)
     if not isinstance(items, list):
         raise RuntimeError(f"资金流返回结构无效: trade_date={trade_date}")
-    return [item.model_dump() for item in items]
+    rows = [item.model_dump() for item in items]
+    for row in rows:
+        if row.get("view") != view:
+            raise RuntimeError(
+                f"资金流返回口径不符: trade_date={trade_date} code={row.get('code')} "
+                f"expected={view} actual={row.get('view')!r}"
+            )
+    return rows
 
 
 def require_recorded_file_money_flow(
