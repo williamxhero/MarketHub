@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import date
 from hashlib import file_digest, sha256
+from ipaddress import ip_address
 import json
 import os
 import sys
@@ -12,17 +14,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import psycopg
-from psycopg.rows import dict_row
+from psycopg.rows import dict_row, tuple_row
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from preflight import add_evidence_arguments, prepare_recovery, require
+from preflight import SHA256, add_evidence_arguments, prepare_recovery, require, review_ordinary_facts
 from quotemux.infra.db import config
 from recover import BAND_COLUMNS, DAILY_COLUMNS, check_reference, checked_payload, read_target, stored_coverage_scope
 from services.daily_coverage_read_model import _dataset_state, inspect_stock_daily_day
 
 
 FORMAT = "markethub-reviewed-stock-day-v1"
+ORDINARY_FORMAT = "markethub-reviewed-ordinary-stock-day-v2"
 FOLDER = "stock_daily_recovery"
 KEY_FIELDS = (("market", pa.string()), ("code", pa.string()), ("trade_date", pa.date32()))
 DAILY_FIELDS = {
@@ -41,14 +44,73 @@ def encode(document: dict) -> bytes:
                        allow_nan=False) + "\n").encode("utf-8")
 
 
-def inspect_snapshot(connection, report: dict, snapshot: dict, facts: dict, database: str) -> dict:
+def inspect_dated_catalog(connection, day: date, pin: str, facts_review: dict) -> dict:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "stock_catalog_authority_v2"))
+    from lifecycle_review import CUTOFF_ID, _canonical_sha256, dated_catalog_identity, validate_ordinary_facts
+
+    with connection.cursor(row_factory=tuple_row) as cursor:
+        stored = cursor.execute(
+            """
+            select audit.target_trade_date, audit.membership_sha256, audit.item_count, audit.membership, audit.receipt,
+                   version.catalog_version, version.content_sha256, version.authority_input_id,
+                   version.authority_content_sha256, version.authority_provider, version.fresh_through,
+                   version.provisional_count, version.conflict_count, version.row_count, version.status
+            from audit.stock_catalog_v2_rehearsal audit
+            join readmodel.stock_catalog_dated_rehearsal dated using (receipt_sha256)
+            join readmodel.stock_catalog_version version using (catalog_version)
+            where dated.receipt_sha256 = %s
+            """, (pin,),
+        ).fetchone()
+        require(stored is not None, "the pinned dated catalog is not staged")
+        target, membership_pin, count, membership, receipt, *metadata = stored
+        require(target == day and _canonical_sha256(receipt) == pin and
+                _canonical_sha256(membership) == membership_pin and count == len(membership)
+                and receipt["membership_sha256"] == membership_pin and receipt["target_trade_date"] == day.isoformat()
+                and receipt["decision"] == "evidence-verified" and receipt["cutoff"] == CUTOFF_ID
+                and receipt["blockers"] == [] and receipt["production_admission"] is False,
+                "the staged catalog evidence differs from the pinned dated receipt")
+        content, expected_rows = dated_catalog_identity(pin, day, membership)
+        catalog_version = f"mhc-v2-{content}"
+        require(tuple(metadata) == (catalog_version, content, pin, membership_pin, "exchange_catalog_v2", day,
+                                    0, 0, count, "healthy"),
+                "the staged catalog metadata differs from the pinned dated receipt")
+        rows = cursor.execute(
+            """
+            select code, name, exchange, list_status, list_date, delist_date, market, industry, listing_board, area
+            from readmodel.stock_catalog_item where catalog_version = %s order by code
+            """, (catalog_version,),
+        ).fetchall()
+        require(rows == expected_rows, "the staged catalog rows differ from the pinned dated receipt")
+    reviewed = validate_ordinary_facts(facts_review, day, membership)
+    require(receipt.get("ordinary_facts_review") == reviewed,
+            "the staged catalog is bound to a different ordinary facts review")
+    release = receipt["release"]
+    require(release.get("archive_stock_backfill_dependencies_verified") is True and all(
+        isinstance(release.get(key), str) and SHA256.fullmatch(release[key])
+        for key in ("archive_sha256", "ordinary_facts_review_sha256", "dated_rehearsal_schema_sha256")
+    ), "the staged catalog lacks an approved release and ordinary facts review")
+    return {
+        "catalog_version": catalog_version, "receipt_sha256": pin, "membership_sha256": membership_pin,
+        "archive_sha256": release["archive_sha256"],
+        "ordinary_facts_review_sha256": release["ordinary_facts_review_sha256"],
+        "roster_sha256": reviewed["roster_sha256"], "ordinary_facts_sha256": reviewed["ordinary_facts_sha256"],
+        "excluded_security": reviewed["excluded_security"],
+    }
+
+
+def inspect_snapshot(connection, report: dict, snapshot: dict, facts: dict, database: str,
+                     *, dated_review: tuple[str, dict] | None = None) -> dict:
     day = date.fromisoformat(report["target_trade_date"])
     daily, bands = checked_payload(facts)
     with connection.transaction(), connection.cursor() as cursor:
         cursor.execute("set transaction isolation level repeatable read read only")
         cursor.execute("set local statement_timeout = '60s'")
-        current = cursor.execute("select current_database() as name").fetchone()["name"]
-        require(current == database, f"connected to a different database: {current}")
+        current = cursor.execute("select current_database() as name, host(inet_server_addr()) as address").fetchone()
+        require(current["name"] == database, f"connected to a different database: {current['name']}")
+        if dated_review is not None:
+            require(database.endswith("_rehearsal") and
+                    (current["address"] is None or ip_address(current["address"]).is_loopback),
+                    "ordinary publication requires a local database named *_rehearsal")
         exists, _, ready = stored_coverage_scope(cursor, report, snapshot, apply=False)
         require(ready and exists, "the dated coverage receipt has not been committed")
         require(not check_reference(cursor, snapshot, report), "a reviewed identity is still missing")
@@ -61,15 +123,25 @@ def inspect_snapshot(connection, report: dict, snapshot: dict, facts: dict, data
                     for market, counts in report["scope_counts"].items() if counts["priced"]}
         require(coverage == expected, "reviewed day coverage is not complete")
         _, _, source_version = _dataset_state(connection)
-    return {"trade_date": day.isoformat(), "source_daily_dataset_version": source_version,
-            "coverage": coverage, "daily": daily, "bands": bands}
+        observed = {"trade_date": day.isoformat(), "source_daily_dataset_version": source_version,
+                    "coverage": coverage, "daily": daily, "bands": bands}
+        if dated_review is not None:
+            dated = inspect_dated_catalog(connection, day, *dated_review)
+            excluded = dated["excluded_security"]
+            key = (excluded["market"], excluded["code"])
+            del daily[key]
+            del bands[key]
+            priced = Counter(market for market, _ in daily)
+            observed["coverage"] = {market: {"expected": count, "complete": count} for market, count in priced.items()}
+            observed["dated_catalog"] = dated
+    return observed
 
 
-def build_table(record: dict, day: date, columns: tuple[str, ...], fields: dict) -> pa.Table:
+def build_table(record: dict, day: date, columns: tuple[str, ...], fields: dict, schema_version: str) -> pa.Table:
     rows = [{"market": market, "code": code, "trade_date": day, **dict(zip(columns, values, strict=True))}
             for (market, code), values in sorted(record.items())]
     schema = pa.schema([*KEY_FIELDS, *((column, fields[column]) for column in columns)],
-                       metadata={b"schema_version": FORMAT.encode()})
+                       metadata={b"schema_version": schema_version.encode()})
     return pa.Table.from_pylist(rows, schema=schema)
 
 
@@ -115,9 +187,11 @@ def publish(output_root: Path, report: dict, observed: dict) -> dict:
     parent.mkdir(parents=True, exist_ok=True)
     require(parent.resolve().parent == root and not parent.is_symlink(), "publication folder is linked elsewhere")
     day = date.fromisoformat(observed["trade_date"])
+    dated_catalog = observed.get("dated_catalog")
+    artifact_format = ORDINARY_FORMAT if dated_catalog is not None else FORMAT
     tables = {
-        "stock_daily_1d.parquet": build_table(observed["daily"], day, DAILY_COLUMNS, DAILY_FIELDS),
-        "stock_price_band_daily.parquet": build_table(observed["bands"], day, BAND_COLUMNS, BAND_FIELDS),
+        "stock_daily_1d.parquet": build_table(observed["daily"], day, DAILY_COLUMNS, DAILY_FIELDS, artifact_format),
+        "stock_price_band_daily.parquet": build_table(observed["bands"], day, BAND_COLUMNS, BAND_FIELDS, artifact_format),
     }
     with TemporaryDirectory(prefix=".building-", dir=parent) as temporary:
         staging = Path(temporary)
@@ -128,7 +202,7 @@ def publish(output_root: Path, report: dict, observed: dict) -> dict:
             require(pq.ParquetFile(path).read().equals(table, check_metadata=True), f"Parquet readback failed: {name}")
             files.append({"path": name, "rows": table.num_rows, "bytes": path.stat().st_size, "sha256": digest(path)})
         identity = {
-            "format": FORMAT, "trade_date": day.isoformat(),
+            "format": artifact_format, "trade_date": day.isoformat(),
             "source_daily_dataset_version": observed["source_daily_dataset_version"],
             "source_fact_replay_archive_sha256": report["native_release_archive_sha256"],
             "evidence": {key: report[key] for key in ("reference_sha256", "notice_receipt_sha256",
@@ -136,7 +210,11 @@ def publish(output_root: Path, report: dict, observed: dict) -> dict:
             "coverage": observed["coverage"], "files": files,
             "global_publication": False, "catalog_authority_granted": False,
         }
-        publication_id = "mhsd-v1-" + sha256(encode(identity)).hexdigest()
+        prefix = "mhsd-v1-"
+        if dated_catalog is not None:
+            identity["dated_catalog"] = dated_catalog
+            prefix = "mhsd-v2-"
+        publication_id = prefix + sha256(encode(identity)).hexdigest()
         manifest = identity | {"publication_id": publication_id}
         manifest_bytes = encode(manifest)
         (staging / "manifest.json").write_bytes(manifest_bytes)
@@ -155,13 +233,24 @@ def main() -> int:
     add_evidence_arguments(parser)
     parser.add_argument("--expect-database", required=True)
     parser.add_argument("--output-root", required=True, type=Path)
+    parser.add_argument("--dated-catalog-receipt-sha256",
+                        help="independently retained staged catalog receipt for a local ordinary A-share export")
+    parser.add_argument("--ordinary-facts", type=Path, help="reviewed ordinary A-share draft manifest")
+    parser.add_argument("--ordinary-facts-sha256", help="expected digest of the ordinary A-share draft manifest")
     args = parser.parse_args()
     try:
+        dated = args.dated_catalog_receipt_sha256
+        supplied = (dated, args.ordinary_facts, args.ordinary_facts_sha256)
+        require(all(value is not None for value in supplied) or all(value is None for value in supplied),
+                "ordinary publication requires the dated receipt, ordinary facts path and ordinary facts SHA-256 together")
+        require(dated is None or SHA256.fullmatch(dated) is not None, "invalid dated catalog receipt SHA-256")
         report, snapshot, facts = prepare_recovery(args)
+        dated_review = (dated, review_ordinary_facts(args, broad=facts)) if dated is not None else None
         with psycopg.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
                              user=config.DB_USER, password=config.DB_PASSWORD,
                              connect_timeout=config.DB_CONNECT_TIMEOUT, row_factory=dict_row) as connection:
-            observed = inspect_snapshot(connection, report, snapshot, facts, args.expect_database)
+            observed = inspect_snapshot(connection, report, snapshot, facts, args.expect_database,
+                                        dated_review=dated_review)
         print(json.dumps(publish(args.output_root, report, observed), ensure_ascii=False, sort_keys=True))
     except (RuntimeError, OSError, TypeError, KeyError, ValueError, psycopg.Error) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")

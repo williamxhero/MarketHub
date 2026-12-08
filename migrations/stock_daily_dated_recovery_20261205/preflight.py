@@ -7,6 +7,7 @@ recovery. It has no database connection or catalogue/publication write path.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from datetime import date
 from hashlib import sha256
 import json
@@ -26,6 +27,7 @@ AUTHORITY_HOSTS = {
 }
 SHA256 = re.compile(r"[a-f0-9]{64}")
 ARTIFACTS = ("daily", "price_bands", "adjustment_factors")
+ORDINARY_DRAFT_FORMAT = "markethub-dated-ordinary-ashare-facts-draft-v1"
 MAX_BYTES = 40 * 1024 * 1024
 
 
@@ -244,6 +246,87 @@ def preflight(args: argparse.Namespace) -> dict:
     return report
 
 
+def review_ordinary_facts(args: argparse.Namespace, *, broad: dict | None = None) -> dict:
+    """Verify the ordinary A-share projection of a checked broader recovery."""
+    if broad is None:
+        _, _, broad = prepare_recovery(args)
+    original = read_json(args.facts, args.facts_sha256)
+    draft = read_json(args.ordinary_facts, args.ordinary_facts_sha256)
+    require(draft.get("format") == ORDINARY_DRAFT_FORMAT and draft["target_trade_date"] == args.trade_date
+            and draft.get("production_admission") is False and draft.get("catalog_population_approved") is False,
+            "expected an ordinary A-share draft for this trade date")
+    require(draft["original_rehearsal_sha256"] == args.facts_sha256
+            and draft["fact_sources"] == original["source_inputs"], "ordinary facts refer to different source evidence")
+
+    directory = args.ordinary_facts.parent
+    evidence = directory / "evidence"
+    reviewed = read_json(evidence / "ordinary-a-share-verification.json", draft["scope_verification_sha256"])
+    require(reviewed["target_trade_date"] == args.trade_date and reviewed.get("production_admission") is False,
+            "ordinary scope evidence describes a different date or admission state")
+    scope = reviewed["ordinary_a_share_scope"]
+    exclusion = draft["excluded_security"]
+    require(isinstance(exclusion, dict) and scope["excluded_depositary_receipts"] == [exclusion],
+            "ordinary draft exclusion differs from the reviewed scope")
+    market, code = exclusion["market"], exclusion["code"]
+    require(market == "SHSE" and isinstance(code, str) and re.fullmatch(r"689[0-9]{3}", code) is not None,
+            "ordinary scope exclusion is not a Shanghai depositary receipt")
+    source = urlsplit(exclusion["source"])
+    require(source.scheme == "https" and source.netloc == "www.sse.com.cn"
+            and source.path.startswith("/disclosure/announcement/listing/") and not source.query and not source.fragment,
+            "unexpected depositary receipt notice origin")
+    read_verified(evidence / f"{code}-sse-listing.html", exclusion["sha256"])
+    excluded = market, code
+    require(all(excluded in rows for rows in broad.values()),
+            "depositary receipt is missing from the broader priced facts")
+
+    manifests = draft["artifacts"]
+    require(isinstance(manifests, dict) and set(manifests) == set(ARTIFACTS),
+            "ordinary draft must contain all three fact files")
+    for kind in ARTIFACTS:
+        projected, old = manifests[kind], original["facts"]["input_artifacts"][kind]
+        require(isinstance(projected, dict)
+                and (projected["input_file"], projected["input_sha256"], projected["input_rows"])
+                == (old["file"], old["sha256"], old["row_count"]),
+                f"ordinary {kind} does not identify its checked broader file")
+    ordinary = checked_facts(exact_day(args.trade_date), {
+        "facts": {"input_artifacts": manifests}, "source_inputs": draft["fact_sources"],
+    }, directory)
+    for kind, rows in ordinary.items():
+        expected = broad[kind]
+        compare_keys(set(rows), expected.keys() - {excluded}, f"ordinary {kind}")
+        for key, row in rows.items():
+            require(json.dumps(row, sort_keys=True) == json.dumps(expected[key], sort_keys=True),
+                    f"ordinary {kind} changes a broader fact: {key}")
+
+    listed = set(ordinary["price_bands"])
+    halted = sorted(listed - ordinary["daily"].keys())
+    roster_pin = sha256(json.dumps(sorted(listed), separators=(",", ":")).encode("ascii")).hexdigest()
+    require(roster_pin == draft["roster_sha256"] == scope["reconstructed_market_code_sha256"]
+            and len(listed) == scope["reconstructed_total"]
+            and Counter(item[0] for item in listed) == scope["reconstructed_market_counts"],
+            "ordinary fact identities differ from the reviewed listing scope")
+    totals = {kind: len(rows) for kind, rows in ordinary.items()}
+    require(totals == draft["totals"] and [list(item) for item in halted] == draft["unpriced_listed_securities"],
+            "ordinary draft summary differs from the verified facts")
+    return {
+        "format": "markethub-dated-ordinary-ashare-facts-review-v1",
+        "target_trade_date": args.trade_date,
+        "decision": "ordinary_facts_verified_for_review",
+        "reference_sha256": args.reference_sha256,
+        "notice_receipt_sha256": args.notices_sha256,
+        "fact_rehearsal_sha256": args.facts_sha256,
+        "ordinary_facts_sha256": args.ordinary_facts_sha256,
+        "ordinary_scope_sha256": draft["scope_verification_sha256"],
+        "roster_sha256": roster_pin,
+        "excluded_security": exclusion,
+        "scope_counts": totals,
+        "unpriced_listed_securities": [list(key) for key in halted],
+        "catalog_authority_granted": False,
+        "production_admission": False,
+        "production_writes": 0,
+    }
+
+
 def add_evidence_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--trade-date", required=True)
     for argument in ("reference", "notices", "facts"):
@@ -254,8 +337,14 @@ def add_evidence_arguments(parser: argparse.ArgumentParser) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     add_evidence_arguments(parser)
+    parser.add_argument("--ordinary-facts", type=Path, help="review an ordinary A-share draft alongside the broader files")
+    parser.add_argument("--ordinary-facts-sha256", help="expected digest of the ordinary A-share draft manifest")
+    args = parser.parse_args()
     try:
-        print(json.dumps(preflight(parser.parse_args()), sort_keys=True))
+        require((args.ordinary_facts is None) == (args.ordinary_facts_sha256 is None),
+                "ordinary facts path and SHA-256 must be supplied together")
+        result = preflight(args) if args.ordinary_facts is None else review_ordinary_facts(args)
+        print(json.dumps(result, sort_keys=True))
     except (OSError, TypeError, KeyError, ValueError, OverflowError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     return 0
