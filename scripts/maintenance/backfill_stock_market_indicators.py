@@ -5,7 +5,6 @@ from hashlib import sha256
 import json
 from math import isclose, isfinite
 import os
-import sys
 from pathlib import Path
 from typing import Callable
 
@@ -21,69 +20,21 @@ from backfill_contracts import (
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
     require_non_tushare_source_package,
+    stock_money_flow_fact_digest,
     stock_universe_digest,
     unique_json_keys,
+    validate_money_flow_fact_digests,
     validate_stock_universes,
+    validate_source_handlers,
     write_backfill_checkpoint,
 )
-from backfill_stock_money_flow import require_recorded_file_money_flow
+from backfill_stock_money_flow import _bootstrap_env, require_recorded_file_money_flow
 
 DEFAULT_START_DATE = "20200101"
 DEFAULT_BATCH_DAYS = 5
 REQUIRED_BASIC_FIELDS = ("turnover_rate", "total_share", "float_share", "free_share")
 REQUIRED_VALUATION_FIELDS = ("dv_ratio", "dv_ttm")
 REQUIRED_MARKET_VALUE_FIELDS = ("total_mv", "float_mv")
-
-
-def _load_env_file(path: Path) -> bool:
-    if not path.is_file():
-        return False
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if line == "" or line.startswith("#") or "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        os.environ.setdefault(name, value)
-    return True
-
-
-def _bootstrap_env() -> None:
-    code_root = os.getenv("MARKETHUB_CODE_ROOT", "")
-    workspace_root = (
-        Path(code_root).expanduser().resolve()
-        if code_root
-        else next(
-            (parent for parent in Path(__file__).resolve().parents if (parent / "QuoteMux" / "src").is_dir()),
-            Path(__file__).resolve().parents[2],
-        )
-    )
-    quotemux_source_root = str(workspace_root / "QuoteMux" / "src")
-    if quotemux_source_root not in sys.path:
-        sys.path.insert(0, quotemux_source_root)
-    candidates: list[Path] = []
-    env_path = os.getenv("MARKETHUB_ENV_PATH", "").strip()
-    if env_path:
-        candidates.append(Path(env_path).expanduser())
-    configured_runtime_root = os.getenv("MARKETHUB_RUNTIME_ROOT", "").strip()
-    if configured_runtime_root:
-        candidates.append(Path(configured_runtime_root).expanduser() / "env" / "markethub.env")
-    candidates.append(workspace_root / "runtime" / "env" / "markethub.env")
-    for path in candidates:
-        if str(path) != "." and _load_env_file(path):
-            if os.getenv("MARKETHUB_RUNTIME_ROOT", "").strip():
-                break
-
-    runtime_root = os.getenv("MARKETHUB_RUNTIME_ROOT", "").strip()
-    if runtime_root == "":
-        raise RuntimeError("MARKETHUB_RUNTIME_ROOT is required and must be provided directly or by a loaded env file")
-    runtime_path = Path(runtime_root).expanduser()
-    if not runtime_path.is_absolute():
-        raise RuntimeError("MARKETHUB_RUNTIME_ROOT must be an absolute directory")
-    os.environ["MARKETHUB_RUNTIME_ROOT"] = str(runtime_path)
-    runtime_path = Path(runtime_root).expanduser()
-    os.environ.setdefault("QUOTEMUX_RUNTIME_ROOT", str(runtime_path / "runtime"))
-    os.environ.setdefault("QUOTEMUX_CACHE_PAYLOAD_ROOT", str(runtime_path / "cache_payloads"))
-    os.environ.setdefault("MARKETHUB_DATA_ROOT", str(runtime_path))
 
 
 def _parse_args() -> argparse.Namespace:
@@ -97,6 +48,7 @@ def _parse_args() -> argparse.Namespace:
         default=os.getenv("MARKETHUB_MARKET_INDICATORS_SOURCE_PACKAGE", ""),
         help="提供全部市场指标字段的启用来源包，不允许 Tushare",
     )
+    parser.add_argument("--check-source", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -130,20 +82,25 @@ def _fetch_indicators(
 def _resolve_source_handlers(
     source_package_id: str,
 ) -> tuple[object, tuple[Callable[..., object], ...]]:
+    from quotemux.source_packages.instance_context import use_source_instance
     from quotemux.source_packages.registry import get_default_source_package_registry
 
     source_instance = require_enabled_backfill_source(source_package_id)
-    registry = get_default_source_package_registry()
-    handlers = tuple(
-        registry.get_handler(source_package_id, handler_name)
-        for handler_name in (
-            "get_stock_daily_basic",
-            "get_stock_daily_valuation",
-            "get_stock_daily_market_value",
+    with use_source_instance(source_instance):
+        registry = get_default_source_package_registry()
+        handlers = tuple(
+            registry.get_handler(source_package_id, handler_name)
+            for handler_name in (
+                "get_stock_daily_basic",
+                "get_stock_daily_valuation",
+                "get_stock_daily_market_value",
+            )
         )
-    )
     return source_instance, handlers
 
+
+def _validate_resolved_source(resolved_source) -> None:
+    validate_source_handlers(resolved_source[0], resolved_source[1], 5)
 
 def _ensure_table() -> None:
     from quotemux.infra.db.client import execute_sql
@@ -189,6 +146,7 @@ def _write_rows(
     *,
     source: str,
     funded_file: tuple[list[dict[str, object]], str] | None = None,
+    funded_money_flow_digest: str | None = None,
 ) -> int:
     from backfill_contracts import require_complete_rows
 
@@ -248,13 +206,14 @@ def _write_rows(
             source = excluded.source,
             loaded_at = now()
         """
-    _write_fact_rows(trade_date, markets, statement, rows, funded_file)
+    _write_fact_rows(trade_date, markets, statement, rows, funded_file, funded_money_flow_digest)
     return len(rows)
 
 
 def _write_fact_rows(
     trade_date: str, markets: dict[str, str], statement: str, rows: list[tuple],
     funded_file: tuple[list[dict[str, object]], str] | None,
+    funded_money_flow_digest: str | None,
 ) -> None:
     from quotemux.infra.db.client import _acquire_connection, _release_connection
     from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
@@ -262,6 +221,8 @@ def _write_fact_rows(
     connection = _acquire_connection()
     try:
         with connection.transaction(), connection.cursor() as cursor:
+            # Reads after lock acquisition must see commits made while waiting.
+            cursor.execute("set transaction isolation level read committed")
             acquire_stock_fact_publication_lock(cursor)
             if active_stock_universe(trade_date, cursor=cursor) != markets:
                 raise RuntimeError(f"市场指标写入时日线股票池已变化: trade_date={trade_date}")
@@ -274,6 +235,10 @@ def _write_fact_rows(
                 _check_reviewed_quote_values(cursor, trade_date, rows)
             if funded_file is not None:
                 require_recorded_file_money_flow(trade_date, markets, *funded_file, cursor=cursor)
+            if funded_money_flow_digest is not None:
+                actual_digest = stock_money_flow_fact_digest(trade_date, markets, cursor=cursor)
+                if actual_digest != funded_money_flow_digest:
+                    raise RuntimeError(f"配对资金流事实在指标写入前发生变化: trade_date={trade_date}")
             cursor.executemany(statement, rows)
     finally:
         _release_connection(connection)
@@ -318,6 +283,7 @@ def _backfill_trade_date(
     source_package_id: str,
     *,
     resolved_source: tuple[object, tuple[Callable[..., object], ...]] | None = None,
+    funded_money_flow_digest: str | None = None,
 ) -> None:
     expected = len(markets)
     basic_items, valuation_items, market_value_items = _fetch_indicators(
@@ -332,12 +298,15 @@ def _backfill_trade_date(
         valuation_items,
         market_value_items,
         source=source_package_id,
+        funded_money_flow_digest=funded_money_flow_digest,
     )
     if written != expected:
         raise RuntimeError(f"stock_market_indicators 覆盖不足: trade_date={trade_date} expected={expected} actual={written}")
 
 
-def _funded_stock_universes(eligible: tuple[str, ...]) -> dict[str, str]:
+def _funded_money_flow_facts(
+    eligible: tuple[str, ...],
+) -> tuple[dict[str, str], dict[str, str]]:
     receipt_path = os.getenv(FUNDED_SCOPE_RECEIPT_ENV)
     expected = os.getenv(FUNDED_SCOPE_RECEIPT_SHA256_ENV)
     if not receipt_path or not expected:
@@ -354,12 +323,21 @@ def _funded_stock_universes(eligible: tuple[str, ...]) -> dict[str, str]:
     missing = sorted(set(scope) - set(eligible))
     if missing:
         raise RuntimeError(f"资金流已补日期缺少可用的日线股票池: {','.join(missing[:20])}")
-    return scope
+    fact_digests = receipt.get("money_flow_fact_digests", {})
+    if fact_digests:
+        fact_digests = validate_money_flow_fact_digests(fact_digests, scope)
+    elif fact_digests != {}:
+        raise RuntimeError("配对指标补数的资金流事实摘要无效")
+    return scope, fact_digests
 
 
 def main() -> int:
     _bootstrap_env()
     args = _parse_args()
+    if getattr(args, "check_source", False):
+        source_package_id = require_non_tushare_source_package(args.source_package)
+        _validate_resolved_source(_resolve_source_handlers(source_package_id))
+        return 0
     if args.batch_days < 1:
         raise ValueError("batch_days 必须大于 0")
     state_path = _state_path(args.state_path)
@@ -367,6 +345,7 @@ def main() -> int:
     if inputs is None:
         source_package_id = require_non_tushare_source_package(args.source_package)
         resolved_source = _resolve_source_handlers(source_package_id)
+        _validate_resolved_source(resolved_source)
     else:
         source_package_id = None
         resolved_source = None
@@ -380,7 +359,12 @@ def main() -> int:
     completed = set(days)
     eligible = eligible_active_trade_dates(args.start_date, args.end_date)
     paired = bool(os.getenv(WORKER_RUN_ID_ENV))
-    funded = _funded_stock_universes(eligible) if paired else {}
+    if paired:
+        funded, funded_fact_digests = _funded_money_flow_facts(eligible)
+        if inputs is None and set(funded_fact_digests) != set(funded):
+            raise RuntimeError("在线配对指标补数缺少资金流事实摘要")
+    else:
+        funded, funded_fact_digests = {}, {}
     if inputs is not None and set(inputs) != set(funded):
         raise RuntimeError("市场指标文件的交易日与已验证的资金流交易日不一致")
     if paired and any(funded.get(day) != digest for day, digest in stock_universes.items()):
@@ -417,6 +401,7 @@ def main() -> int:
                 markets,
                 source_package_id,
                 resolved_source=resolved_source,
+                funded_money_flow_digest=funded_fact_digests.get(trade_date),
             )
         else:
             items, source = backfill_file_rows(inputs, trade_date, "market_indicators", markets)
