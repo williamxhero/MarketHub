@@ -64,7 +64,9 @@ function Clear-RemoteUpload {
 function ConvertTo-ShellArgument {
     param([AllowEmptyString()][string]$Value)
 
-    return "'" + $Value.Replace("'", "'\''") + "'"
+    # Keep literal double quotes out of the command passed to Windows OpenSSH.
+    $escaped = $Value.Replace('\', '\\').Replace("'", "\'").Replace('"', '\042')
+    return '$' + "'" + $escaped + "'"
 }
 
 $marketHubRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -1090,7 +1092,7 @@ try {
         $remoteStockCatalogBundle, $StockCatalogRunKey, $stockCatalogDirtyBase64, $PreparedReleaseArchiveSha256
     ) | ForEach-Object { ConvertTo-ShellArgument $_ }
     $remotePipeline = 'base64 --decode --ignore-garbage | bash -s -- ' + ($remoteArguments -join ' ')
-    $remoteLauncher = 'bash -o pipefail -c ' + (ConvertTo-ShellArgument $remotePipeline)
+    $remoteLauncher = "bash -o pipefail -c '" + $remotePipeline.Replace("'", "'\''") + "'"
     $encodedRemoteScript | ssh $HostName $remoteLauncher
     if ($LASTEXITCODE -ne 0) {
         throw "远端发布失败"
