@@ -61,6 +61,12 @@ function Clear-RemoteUpload {
     }
 }
 
+function ConvertTo-ShellArgument {
+    param([AllowEmptyString()][string]$Value)
+
+    return "'" + $Value.Replace("'", "'\''") + "'"
+}
+
 $marketHubRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $workspaceRoot = Split-Path $marketHubRoot -Parent
 $quoteMuxRoot = if ([string]::IsNullOrWhiteSpace($QuoteMuxSourceRoot)) { Join-Path $workspaceRoot "QuoteMux" } else { $QuoteMuxSourceRoot }
@@ -1076,8 +1082,16 @@ exit 1
 $encodedRemoteScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteScript.Replace("`r", "")))
 $captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }
 try {
-    $remoteLauncher = 'bash -o pipefail -c ''base64 --decode --ignore-garbage | bash -s -- "$@"'' --'
-    $encodedRemoteScript | ssh $HostName "$remoteLauncher '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64' '$PreparedReleaseArchiveSha256'"
+    $remoteArguments = @(
+        $RemoteRoot, $releaseName, $remoteArchive, $RemoteRuntimeRoot, $RemoteEnvPath, $ServiceName,
+        $ServiceUser, $HealthUrl, $marketHubCommit, $quoteMuxCommit, $quoteMuxPackagesCommit,
+        $PrivilegedMigrationMode, $PrivilegedMigrationEnvPath, $CaptureDrainTimeoutSeconds,
+        $CaptureDrainRetrySeconds, $captureDrainServiceStopFlag, $ReusePackageVenvRoot,
+        $remoteStockCatalogBundle, $StockCatalogRunKey, $stockCatalogDirtyBase64, $PreparedReleaseArchiveSha256
+    ) | ForEach-Object { ConvertTo-ShellArgument $_ }
+    $remotePipeline = 'base64 --decode --ignore-garbage | bash -s -- ' + ($remoteArguments -join ' ')
+    $remoteLauncher = 'bash -o pipefail -c ' + (ConvertTo-ShellArgument $remotePipeline)
+    $encodedRemoteScript | ssh $HostName $remoteLauncher
     if ($LASTEXITCODE -ne 0) {
         throw "远端发布失败"
     }
