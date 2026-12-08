@@ -1,0 +1,959 @@
+"""Reconcile a dated A-share universe from independently approved exchange evidence."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime, time, timedelta, timezone
+from hashlib import sha256
+from ipaddress import ip_address
+import json
+import os
+from pathlib import Path
+import re
+import tarfile
+
+
+MARKETS = ("SHSE", "SZSE", "BJSE")
+STATUSES = ("L", "P", "D")
+SCOPE = "cn-a-share-listing-status"
+APPROVAL_FORMAT = "markethub-catalog-authority-approval-v2"
+RELEASE_APPROVAL_FORMAT = "markethub-catalog-release-approval-v2"
+SNAPSHOT_FORMAT = "markethub-catalog-authority-snapshot-v2"
+EVENT_FORMAT = "markethub-catalog-authority-events-v2"
+TRANSFER_FORMAT = "markethub-catalog-authority-transfer-v2"
+CUTOFF_ID = "asia-shanghai-1530"
+EQUITY_CODE_RANGES = {
+    "SHSE": (
+        ("600000", "600999"), ("601000", "601999"), ("603000", "603999"),
+        ("605000", "605999"), ("688000", "688999"),
+    ),
+    "SZSE": (("000001", "000999"), ("001200", "004999"), ("300000", "309799")),
+    # Include the ordinary equity ranges in use before the 92-series migration.
+    "BJSE": (("430000", "439999"), ("830000", "839999"), ("870000", "888999"), ("920000", "929999")),
+}
+SHANGHAI = timezone(timedelta(hours=8))
+SELECTED_TIER_OPENING = date(2020, 7, 27)
+BEIJING_OPENING = date(2021, 11, 15)
+REVIEW_FIELDS = {"source_and_normalization", "a_share_eligibility", "formal_listing_suspension", "cutoff_coverage"}
+NO_GO = 20
+
+# Transition rules keep legal suspension of listing separate from a trading halt.
+TRANSITIONS = {
+    "list": (None, "L"),
+    "bse_selected_tier_migration": (None, "L"),
+    "relist": ("D", "L"),
+    "replace_issuer": ("D", "L"),
+    "suspend_listing": ("L", "P"),
+    "resume_listing": ("P", "L"),
+}
+_CODE = re.compile(r"[0-9]{6}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_GIT_COMMIT = re.compile(r"[0-9a-f]{40}")
+RELEASE_INPUTS = {"market_hub_commit", "quote_mux_commit", "quote_mux_packages_commit"}
+REVIEWER_MEMBER = "MarketHub/migrations/stock_catalog_authority_v2/lifecycle_review.py"
+ARCHIVE_VERIFIER_MEMBER = "MarketHub/scripts/local/verify_release_archive.py"
+REHEARSAL_SCHEMA_MEMBER = "MarketHub/migrations/stock_catalog_authority_v2/rehearsal.sql"
+DATED_REHEARSAL_SCHEMA_MEMBER = "MarketHub/migrations/stock_catalog_authority_v2/dated_rehearsal.sql"
+CATALOG_PUBLISHER_MEMBER = "MarketHub/services/markethub_api/src/services/stock_catalog_publication.py"
+ORDINARY_PREFLIGHT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/preflight.py"
+ORDINARY_REVIEW_FORMAT = "markethub-dated-ordinary-ashare-facts-review-v1"
+REHEARSAL_DSN_ENV = "MARKETHUB_CATALOG_V2_REHEARSAL_DSN"
+PROVIDER_ROOT = "QuoteMux_Packages/packages/exchange_official/"
+RELEASE_MEMBERS = {
+    REVIEWER_MEMBER,
+    ARCHIVE_VERIFIER_MEMBER,
+    REHEARSAL_SCHEMA_MEMBER,
+    "MarketHub/install_markethub.py",
+    "MarketHub/scripts/local/deploy_yosef_server.ps1",
+    PROVIDER_ROOT + "quotemux_package.json",
+}
+
+
+class EvidenceError(ValueError):
+    """An approved source receipt is absent, inconsistent or out of scope."""
+
+
+@dataclass(frozen=True)
+class Security:
+    code: str
+    name: str
+    status: str
+    listed_date: str
+    delisted_date: str | None = None
+    venue_entry_date: str | None = None
+    current_issuer_listed_date: str | None = None
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise EvidenceError(f"duplicate JSON member {key}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> None:
+    raise EvidenceError(f"invalid JSON constant {value}")
+
+
+def _members(value: object, keys: set[str], context: str) -> dict:
+    if not isinstance(value, dict) or set(value) != keys:
+        raise EvidenceError(f"{context} requires exactly these fields: {', '.join(sorted(keys))}")
+    return value
+
+
+def _list(value: object, context: str) -> list:
+    if not isinstance(value, list):
+        raise EvidenceError(f"{context} must be an array")
+    return value
+
+
+def _text(value: object, context: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise EvidenceError(f"{context} must be nonempty text")
+    return value.strip()
+
+
+def _day(value: object, context: str) -> date:
+    text = _text(value, context)
+    try:
+        day = date.fromisoformat(text)
+    except ValueError as exc:
+        raise EvidenceError(f"{context} must be an ISO calendar date") from exc
+    if day.isoformat() != value:
+        raise EvidenceError(f"{context} must be an ISO calendar date")
+    return day
+
+
+def _utc(value: object, context: str) -> datetime:
+    text = _text(value, context)
+    try:
+        instant = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise EvidenceError(f"{context} must be an ISO UTC timestamp") from exc
+    if instant.utcoffset() != timedelta(0) or "T" not in text:
+        raise EvidenceError(f"{context} must be an ISO UTC timestamp")
+    return instant
+
+
+def _cutoff(day: date) -> datetime:
+    return datetime.combine(day, time(15, 30), tzinfo=SHANGHAI)
+
+
+def _digest(value: object, context: str) -> str:
+    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+        raise EvidenceError(f"{context} must be a lowercase SHA-256 digest")
+    return value
+
+
+def _code(value: object, market: str) -> str:
+    if not isinstance(value, str) or _CODE.fullmatch(value) is None or value == "000000":
+        raise EvidenceError(f"invalid A-share code {value!r}")
+    if not any(first <= value <= last for first, last in EQUITY_CODE_RANGES[market]):
+        raise EvidenceError(f"{market} code {value} is outside the market's A-share equity ranges")
+    return value
+
+
+def _check_instrument(value: object) -> None:
+    if value != "a_share_equity":
+        raise EvidenceError("instrument type must be a_share_equity")
+
+
+def _pinned_bytes(path: Path, pin: str) -> bytes:
+    max_bytes = 32 * 1024 * 1024
+    if not path.is_file():
+        raise EvidenceError(f"missing or non-regular pinned evidence: {path.name}")
+    try:
+        with path.open("rb") as handle:
+            payload = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise EvidenceError(f"cannot read pinned evidence: {path.name}") from exc
+    if len(payload) > max_bytes or sha256(payload).hexdigest() != pin:
+        raise EvidenceError(f"evidence digest or size differs: {path.name}")
+    return payload
+
+
+def _read_pinned(path: Path, pin: str) -> object:
+    try:
+        return json.loads(_pinned_bytes(path, pin), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except EvidenceError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise EvidenceError(f"invalid JSON in {path.name}") from exc
+
+
+def _check_receipt(doc: dict, market: str, format_id: str, directory: Path) -> None:
+    if doc["format"] != format_id or doc["scope"] != SCOPE or doc["market"] != market:
+        raise EvidenceError(f"{market} evidence format or scope differs")
+    if doc["complete"] is not True:
+        raise EvidenceError(f"{market} source has no explicit completeness declaration")
+    _text(doc["source"], "evidence source")
+    pin = _digest(doc["source_evidence_sha256"], "underlying source evidence")
+    _pinned_bytes(directory / f"{pin}.evidence", pin)
+
+
+def _check_cutoff(doc: dict, day: date) -> None:
+    cutoff = _utc(doc["complete_through_utc"], "approved receipt cutoff")
+    observation = _utc(doc["observed_at_utc"], "receipt observation time")
+    if cutoff != _cutoff(day) or observation < cutoff:
+        raise EvidenceError("receipt coverage must reach the approved exchange-local cutoff before observation")
+
+
+def _first_venue_date(market: str, recorded: date) -> date:
+    return max(recorded, BEIJING_OPENING) if market == "BJSE" else recorded
+
+
+def _check_beijing_opening_migration(market: str, listed: date, entry: date) -> None:
+    if market != "BJSE" or entry != BEIJING_OPENING or not SELECTED_TIER_OPENING <= listed < entry:
+        raise EvidenceError("invalid Beijing opening migration dates or market")
+
+
+def _snapshot(path: Path, pin: str, market: str, target: date) -> tuple[date, dict[str, Security]]:
+    doc = _members(_read_pinned(path, pin), {
+        "format", "scope", "market", "source", "source_evidence_sha256", "as_of",
+        "complete", "partitions", "complete_through_utc", "observed_at_utc",
+    }, f"{market} snapshot")
+    _check_receipt(doc, market, SNAPSHOT_FORMAT, path.parent)
+    as_of = _day(doc["as_of"], "snapshot as_of")
+    _check_cutoff(doc, as_of)
+    if as_of > target:
+        raise EvidenceError(f"snapshot {as_of} was effective after target {target}")
+
+    partitions = _members(doc["partitions"], set(STATUSES), "snapshot L/P/D partitions")
+    securities = {}
+    for status in STATUSES:
+        partition = _members(partitions[status], {"count", "rows"}, f"{status} partition")
+        rows = _list(partition["rows"], f"{status} rows")
+        if type(partition["count"]) is not int or partition["count"] != len(rows):
+            raise EvidenceError(f"{status} partition count differs from its rows")
+        for row in rows:
+            fields = {"code", "name", "listed_date", "delisted_date", "instrument_type"}
+            if isinstance(row, dict):
+                fields.update(row.keys() & {"venue_entry_date", "current_issuer_listed_date"})
+            item = _members(row, fields, f"{status} stock")
+            _check_instrument(item["instrument_type"])
+            code = _code(item["code"], market)
+            if code in securities:
+                raise EvidenceError(f"duplicate or conflicting snapshot status for {code}")
+            listed = _day(item["listed_date"], "listed_date")
+            entry = None
+            if "venue_entry_date" in item:
+                entry = _day(item["venue_entry_date"], "venue_entry_date")
+            if entry is not None or (market == "BJSE" and listed < BEIJING_OPENING):
+                _check_beijing_opening_migration(market, listed, entry or BEIJING_OPENING)
+            if market == "BJSE" and as_of < BEIJING_OPENING:
+                raise EvidenceError(f"{code} occurs before the Beijing exchange opened")
+            venue_start = _first_venue_date(market, entry or listed)
+            if venue_start > as_of:
+                raise EvidenceError(f"{code} listed after the snapshot date")
+            issuer_listed = None
+            if "current_issuer_listed_date" in item:
+                issuer_listed = _day(item["current_issuer_listed_date"], "current issuer listed date")
+                if not venue_start < issuer_listed <= as_of:
+                    raise EvidenceError(f"{code} current issuer listed date contradicts the snapshot")
+            delisted = None
+            if status == "D":
+                delisted = _day(item["delisted_date"], "delisted_date")
+                if not (issuer_listed or venue_start) <= delisted <= as_of:
+                    raise EvidenceError(f"{code} delisting date contradicts the snapshot")
+            elif item["delisted_date"] is not None:
+                raise EvidenceError(f"{code} has a delisting date in the {status} partition")
+            securities[code] = Security(
+                code, _text(item["name"], "security name"), status, listed.isoformat(),
+                delisted.isoformat() if delisted is not None else None,
+                entry.isoformat() if entry is not None else None,
+                issuer_listed.isoformat() if issuer_listed is not None else None,
+            )
+    return as_of, securities
+
+
+def _apply_event(securities: dict[str, Security], item: dict, effective_on: date, market: str) -> None:
+    code = _code(item["code"], market)
+    stock = securities.get(code)
+    status = stock.status if stock is not None else None
+    action = item["action"]
+    if action in TRANSITIONS:
+        required, next_status = TRANSITIONS[action]
+        if status != required:
+            raise EvidenceError(f"{action} is incompatible with status {status} for {code}")
+        if action in ("list", "relist", "bse_selected_tier_migration"):
+            _check_instrument(item["instrument_type"])
+            name = _text(item["name"], "listing name")
+            if action == "bse_selected_tier_migration":
+                listed = _day(item["selected_tier_listed_date"], "selected_tier_listed_date")
+                _check_beijing_opening_migration(market, listed, effective_on)
+                securities[code] = Security(code, name, next_status, listed.isoformat(),
+                                            venue_entry_date=effective_on.isoformat())
+            else:
+                if market == "BJSE" and effective_on < BEIJING_OPENING:
+                    raise EvidenceError(f"{code} occurs before the Beijing exchange opened")
+                securities[code] = Security(code, name, next_status, effective_on.isoformat())
+        elif action == "replace_issuer" and stock is not None:
+            _check_instrument(item["instrument_type"])
+            name = _text(item["name"], "successor issuer name")
+            previous_exit = _day(item["previous_issuer_delisted_date"], "predecessor delisting date")
+            if stock.delisted_date != previous_exit.isoformat():
+                raise EvidenceError(f"predecessor delisting date does not match the history for {code}")
+            venue_start = _first_venue_date(market, date.fromisoformat(stock.venue_entry_date or stock.listed_date))
+            if effective_on <= venue_start or effective_on < previous_exit:
+                raise EvidenceError(f"successor issuer listing precedes the confirmed code history for {code}")
+            securities[code] = replace(stock, name=name, status=next_status, delisted_date=None,
+                                        current_issuer_listed_date=effective_on.isoformat())
+        elif stock is not None:
+            securities[code] = replace(stock, status=next_status)
+    elif stock is not None and status in ("L", "P"):
+        if action == "terminate":
+            securities[code] = replace(stock, status="D", delisted_date=effective_on.isoformat())
+        elif action == "rename":
+            new_name = _text(item["name"], "new name")
+            if stock.name == new_name:
+                raise EvidenceError(f"rename does not change the name for {code}")
+            securities[code] = replace(stock, name=new_name)
+        elif action == "change_code":
+            new_code = _code(item["new_code"], market)
+            if new_code in securities:
+                raise EvidenceError(f"code change for {code} conflicts with {new_code}")
+            securities[new_code] = replace(stock, code=new_code)
+            del securities[code]
+    else:
+        raise EvidenceError(f"{action} is incompatible with status {status} for {code}")
+
+
+def _replay_segment(
+    path: Path, pin: str, market: str, start: date, target: date,
+    securities: dict[str, Security], event_ids: set[str],
+) -> date:
+    doc = _members(_read_pinned(path, pin), {
+        "format", "scope", "market", "source", "source_evidence_sha256", "from_exclusive",
+        "through", "complete", "count", "events", "complete_through_utc", "observed_at_utc",
+    }, f"{market} lifecycle segment")
+    _check_receipt(doc, market, EVENT_FORMAT, path.parent)
+    begins = _day(doc["from_exclusive"], "event coverage start")
+    through = _day(doc["through"], "event coverage end")
+    _check_cutoff(doc, through)
+    if begins != start or not start < through <= target:
+        raise EvidenceError(f"event coverage gap, overlap or target overrun: ({begins}, {through}]")
+    events = _list(doc["events"], "lifecycle events")
+    if type(doc["count"]) is not int or doc["count"] != len(events):
+        raise EvidenceError("event segment count differs from its rows")
+    order = (_cutoff(start), 0)
+    fields = {
+        "list": {"name", "instrument_type"}, "relist": {"name", "instrument_type"},
+        "replace_issuer": {"name", "instrument_type", "previous_issuer_delisted_date"},
+        "bse_selected_tier_migration": {"name", "instrument_type", "selected_tier_listed_date"},
+        "suspend_listing": set(), "resume_listing": set(),
+        "terminate": set(), "rename": {"name"}, "change_code": {"new_code"},
+    }
+    for event in events:
+        action = event.get("action") if isinstance(event, dict) else None
+        if not isinstance(action, str) or action not in fields:
+            raise EvidenceError(f"unsupported listing lifecycle event {action!r}")
+        required = {"code", "effective_at_utc", "sequence", "source_event_id", "action"}
+        item = _members(event, required | fields[action], "lifecycle event")
+        instant = _utc(item["effective_at_utc"], "event effective time")
+        sequence = item["sequence"]
+        if type(sequence) is not int or sequence < 1 or not _cutoff(start) < instant <= _cutoff(through):
+            raise EvidenceError("event time or sequence is outside its coverage contract")
+        if (instant, sequence) <= order:
+            raise EvidenceError("event time and sequence must be strictly increasing")
+        event_id = _text(item["source_event_id"], "source event ID")
+        if event_id in event_ids:
+            raise EvidenceError(f"duplicate source event {event_id}")
+        event_ids.add(event_id)
+        order = instant, sequence
+        if action == "bse_selected_tier_migration" and instant > _cutoff(BEIJING_OPENING):
+            raise EvidenceError("Beijing opening migration occurs after the opening-day cutoff")
+        _apply_event(securities, item, instant.astimezone(SHANGHAI).date(), market)
+    return through
+
+
+def _reconcile_market(approval: object, directory: Path, market: str, target: date) -> tuple[dict, list[dict]]:
+    selected = _members(approval, {"snapshot_sha256", "event_sha256"}, f"{market} approval")
+    snapshot = _digest(selected["snapshot_sha256"], "approved snapshot")
+    events = [_digest(pin, "approved event segment") for pin in _list(selected["event_sha256"], "event segments")]
+    if len(set(events)) != len(events):
+        raise EvidenceError("approval repeats an event segment")
+    baseline, securities = _snapshot(directory / f"{snapshot}.json", snapshot, market, target)
+    covered = baseline
+    event_ids = set()
+    for pin in events:
+        covered = _replay_segment(directory / f"{pin}.json", pin, market, covered, target, securities, event_ids)
+    if covered != target:
+        raise EvidenceError(f"receipt coverage stops at {covered} before target {target}")
+    counts = Counter(stock.status for stock in securities.values())
+    if not counts["L"]:
+        raise EvidenceError(f"{market} has an empty listed population")
+    rows = []
+    for _, stock in sorted(securities.items()):
+        row = {"market": market, **asdict(stock)}
+        if stock.venue_entry_date is None:
+            del row["venue_entry_date"]
+        if stock.current_issuer_listed_date is None:
+            del row["current_issuer_listed_date"]
+        rows.append(row)
+    receipt = {
+        "baseline_date": baseline.isoformat(),
+        "covered_through": covered.isoformat(),
+        "snapshot_sha256": snapshot,
+        "event_sha256": events,
+        "counts": {status: counts[status] for status in STATUSES},
+    }
+    return receipt, rows
+
+
+def _verify_transfers(rows: list[dict], pins: list[str], directory: Path) -> list[dict]:
+    by_identity = {(row["market"], row["code"]): row for row in rows}
+    departures = {}
+    arrivals = set()
+    audit = []
+    for pin in pins:
+        doc = _members(_read_pinned(directory / f"{pin}.json", pin), {
+            "format", "scope", "source", "source_evidence_sha256", "from_market", "from_code",
+            "to_market", "to_code", "termination_date", "listing_date", "issuer_continuity",
+        }, "transfer evidence")
+        origin, destination = doc["from_market"], doc["to_market"]
+        if (doc["format"] != TRANSFER_FORMAT or doc["scope"] != SCOPE or doc["issuer_continuity"] is not True
+                or origin not in MARKETS or destination not in MARKETS or origin == destination):
+            raise EvidenceError("invalid transfer scope or issuer continuity")
+        _text(doc["source"], "transfer source")
+        source_pin = _digest(doc["source_evidence_sha256"], "transfer source evidence")
+        _pinned_bytes(directory / f"{source_pin}.evidence", source_pin)
+        old_key = (origin, _code(doc["from_code"], origin))
+        new_key = (destination, _code(doc["to_code"], destination))
+        old, new = by_identity.get(old_key), by_identity.get(new_key)
+        termination = _day(doc["termination_date"], "transfer termination date")
+        listing = _day(doc["listing_date"], "transfer listing date")
+        if (old is None or new is None or old["status"] != "D" or termination > listing
+                or old["delisted_date"] != termination.isoformat()
+                or _first_venue_date(destination, _day(
+                    new.get("current_issuer_listed_date", new.get("venue_entry_date", new["listed_date"])),
+                    "transfer destination entry date",
+                )) != listing):
+            raise EvidenceError(f"transfer {old_key} to {new_key} does not match approved endpoint rows")
+        if old_key in departures or new_key in arrivals:
+            raise EvidenceError(f"transfer {old_key} to {new_key} repeats an origin or destination")
+        departures[old_key] = new_key
+        arrivals.add(new_key)
+        audit.append({"transfer_sha256": pin, "termination": old, "destination": new})
+    for origin in departures:
+        seen = {origin}
+        current = departures[origin]
+        while current in departures:
+            if current in seen:
+                raise EvidenceError(f"transfer chain for {origin} is cyclic")
+            seen.add(current)
+            current = departures[current]
+    return audit
+
+
+def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
+    approval = _members(approved, {
+        "format", "scope", "target_trade_date", "cutoff", "review", "markets", "transfers_sha256",
+    }, "approval")
+    if approval["format"] != APPROVAL_FORMAT or approval["scope"] != SCOPE or approval["cutoff"] != CUTOFF_ID:
+        raise EvidenceError("approval format, scope or cutoff differs")
+    review = _members(approval["review"], REVIEW_FIELDS, "independent review attestations")
+    if not all(value is True for value in review.values()):
+        raise EvidenceError("independent review attestations must all be affirmative")
+    transfer_pins = [_digest(value, "approved transfer") for value in _list(
+        approval["transfers_sha256"], "approved transfers",
+    )]
+    if _day(approval["target_trade_date"], "approval target") != target:
+        raise EvidenceError("approval applies to a different target date")
+    markets = approval["markets"]
+    if not isinstance(markets, dict) or markets.keys() - set(MARKETS):
+        raise EvidenceError("approval contains an unsupported market")
+    market_reports = {}
+    blockers = []
+    output = []
+    for market in MARKETS:
+        if market not in markets:
+            blockers.append({"market": market, "reason": "independently approved evidence is missing"})
+            continue
+        try:
+            receipt, rows = _reconcile_market(markets[market], directory, market, target)
+        except EvidenceError as exc:
+            blockers.append({"market": market, "reason": str(exc)})
+        else:
+            market_reports[market] = receipt
+            output.extend(rows)
+    transfers = []
+    if not blockers:
+        try:
+            transfers = _verify_transfers(output, transfer_pins, directory)
+        except EvidenceError as exc:
+            blockers.append({"reason": str(exc)})
+        else:
+            code_counts = Counter(row["code"] for row in output)
+            duplicate_codes = sorted(code for code, count in code_counts.items() if count > 1)
+            if duplicate_codes:
+                blockers.append({"reason": "catalog codes conflict between markets", "codes": duplicate_codes})
+    result = {
+        "decision": "no-go" if blockers else "evidence-verified",
+        "target_trade_date": target.isoformat(),
+        "approval_sha256": pin,
+        "cutoff": CUTOFF_ID,
+        "markets": market_reports,
+        "blockers": blockers,
+        "production_admission": False,
+    }
+    if not blockers:
+        result["membership"] = output
+        result["verified_market_transfers"] = transfers
+        result["membership_sha256"] = _canonical_sha256(output)
+    return result
+
+
+def _canonical_sha256(value: object) -> str:
+    canonical = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _stream_sha256(stream) -> str:
+    digest = sha256()
+    for data in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def _review_archive(path: Path, archive_pin: str, member_pins: dict[str, str]) -> None:
+    reviewer_path = Path(__file__).resolve()
+    verifier_path = reviewer_path.parents[2] / ARCHIVE_VERIFIER_MEMBER.removeprefix("MarketHub/")
+    try:
+        if not path.is_file():
+            raise EvidenceError("release archive must be a regular file")
+        with path.open("rb") as stream:
+            if _stream_sha256(stream) != archive_pin:
+                raise EvidenceError("candidate release archive digest differs")
+            stream.seek(0)
+            # Load the independently pinned local verifier used by the native deploy controller.
+            verifier = _pinned_bytes(verifier_path, member_pins[ARCHIVE_VERIFIER_MEMBER])
+            native = {"__name__": "_catalog_release_archive_verifier"}
+            exec(compile(verifier, str(verifier_path), "exec", dont_inherit=True), native)
+            with tarfile.open(fileobj=stream, mode="r:gz") as archive:
+                entries = native["inventory_members"](archive)
+                if not member_pins.keys() <= entries.keys():
+                    raise EvidenceError("candidate release members are missing")
+                for name, pin in member_pins.items():
+                    kind, _, digest = entries[name]
+                    if kind != tarfile.REGTYPE or digest != pin:
+                        raise EvidenceError(f"candidate release member digest or type differs: {name}")
+                native["check_stock_backfill_dependencies"](archive)
+        with reviewer_path.open("rb") as reviewer:
+            if _stream_sha256(reviewer) != member_pins[REVIEWER_MEMBER]:
+                raise EvidenceError("running lifecycle reviewer differs from the candidate archive")
+    except EvidenceError:
+        raise
+    except (ValueError, SyntaxError, KeyError) as exc:
+        raise EvidenceError(f"candidate archive structure rejected: {exc}") from exc
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise EvidenceError("cannot read candidate release archive or reviewer") from exc
+
+
+def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) -> dict | None:
+    supplied = (args.release_archive, args.release_receipt, args.runtime_replay, args.release_approval,
+                args.release_approval_sha256)
+    if not any(value is not None for value in supplied):
+        if args.ordinary_facts_review is not None:
+            raise EvidenceError("ordinary facts review requires a verified release approval")
+        return None
+    if any(value is None for value in supplied):
+        raise EvidenceError("release review requires the archive, release receipt, runtime replay and pinned release approval")
+
+    pin = _digest(args.release_approval_sha256, "independently retained release approval")
+    approval_doc = _read_pinned(args.release_approval, pin)
+    fields = {
+        "format", "target_trade_date", "archive_sha256", "release_inputs", "release_receipt_sha256",
+        "runtime_replay_sha256", "catalog_approval_sha256", "member_sha256", "independent_release_review",
+    }
+    ordinary_review = args.ordinary_facts_review is not None
+    if isinstance(approval_doc, dict) and ordinary_review != ("ordinary_facts_review_sha256" in approval_doc):
+        raise EvidenceError("ordinary facts review and its release approval digest must be supplied together")
+    if ordinary_review:
+        fields.add("ordinary_facts_review_sha256")
+    approval = _members(approval_doc, fields, "release approval")
+    if approval["format"] != RELEASE_APPROVAL_FORMAT or approval["independent_release_review"] is not True:
+        raise EvidenceError("candidate release has no affirmative independent review")
+    if _day(approval["target_trade_date"], "release approval target") != target:
+        raise EvidenceError("candidate release approval applies to a different target date")
+    if _digest(approval["catalog_approval_sha256"], "release catalog approval") != catalog_pin:
+        raise EvidenceError("candidate release approval is bound to a different catalog approval")
+
+    archive_pin = _digest(approval["archive_sha256"], "approved archive")
+    release_inputs = _members(approval["release_inputs"], RELEASE_INPUTS, "candidate release inputs")
+    if not all(isinstance(value, str) and _GIT_COMMIT.fullmatch(value) for value in release_inputs.values()):
+        raise EvidenceError("candidate release inputs must be three full Git commit IDs")
+    receipt_pin = _digest(approval["release_receipt_sha256"], "archive preparation receipt")
+    receipt = _members(_read_pinned(args.release_receipt, receipt_pin), {
+        "archive_path", "archive_sha256", "release_inputs",
+    }, "archive preparation receipt")
+    if receipt["archive_sha256"] != archive_pin or receipt["release_inputs"] != release_inputs:
+        raise EvidenceError("archive preparation receipt belongs to a different release")
+
+    runtime_pin = _digest(approval["runtime_replay_sha256"], "installed capture replay receipt")
+    runtime = _read_pinned(args.runtime_replay, runtime_pin)
+    if (not isinstance(runtime, dict) or runtime.get("archive_sha256") != archive_pin
+            or runtime.get("release_inputs") != release_inputs or runtime.get("capture_replayed_with_new_wheels") is not True):
+        raise EvidenceError("installed capture replay is missing or belongs to a different release")
+    modules = {"__init__", "source", "contracts", "http", "replay"}
+    installed = _members(runtime.get("provider_module_sha256"), modules, "installed capture modules")
+    provider_members = {f"{PROVIDER_ROOT}{name}.py": _digest(value, "installed capture module")
+                        for name, value in installed.items()}
+    required_members = RELEASE_MEMBERS | provider_members.keys()
+    if ordinary_review:
+        required_members.add(ORDINARY_PREFLIGHT_MEMBER)
+    if args.stage_dated_rehearsal:
+        required_members.update({DATED_REHEARSAL_SCHEMA_MEMBER, CATALOG_PUBLISHER_MEMBER})
+    member_pins = _members(approval["member_sha256"], required_members, "release members")
+    for value in member_pins.values():
+        _digest(value, "approved release member")
+    if any(member_pins[name] != value for name, value in provider_members.items()):
+        raise EvidenceError("installed capture modules differ from the approved release")
+    _review_archive(args.release_archive, archive_pin, member_pins)
+    result = {"release_approval_sha256": pin, "archive_sha256": archive_pin, "release_inputs": release_inputs,
+              "release_receipt_sha256": receipt_pin, "runtime_replay_sha256": runtime_pin,
+              "rehearsal_schema_sha256": member_pins[REHEARSAL_SCHEMA_MEMBER],
+              "archive_stock_backfill_dependencies_verified": True}
+    if ordinary_review:
+        result["ordinary_facts_review_sha256"] = _digest(approval["ordinary_facts_review_sha256"],
+                                                        "approved ordinary facts review")
+        result["ordinary_preflight_sha256"] = member_pins[ORDINARY_PREFLIGHT_MEMBER]
+    if args.stage_dated_rehearsal:
+        result["dated_rehearsal_schema_sha256"] = member_pins[DATED_REHEARSAL_SCHEMA_MEMBER]
+        result["catalog_publisher_sha256"] = member_pins[CATALOG_PUBLISHER_MEMBER]
+    return result
+
+
+def _review_ordinary_facts(path: Path, pin: str, target: date, membership: list[dict]) -> dict:
+    return validate_ordinary_facts(_read_pinned(path, pin), target, membership)
+
+
+def validate_ordinary_facts(review: object, target: date, membership: list[dict]) -> dict:
+    """Return the verified fact fields retained in a catalog rehearsal receipt."""
+    input_digests = {
+        "reference_sha256", "notice_receipt_sha256", "fact_rehearsal_sha256", "ordinary_facts_sha256",
+        "ordinary_scope_sha256", "roster_sha256",
+    }
+    document = _members(review, input_digests | {
+        "format", "target_trade_date", "decision", "excluded_security", "scope_counts", "unpriced_listed_securities",
+        "catalog_authority_granted", "production_admission", "production_writes",
+    }, "ordinary facts review")
+    if (document["format"] != ORDINARY_REVIEW_FORMAT or document["decision"] != "ordinary_facts_verified_for_review"
+            or document["catalog_authority_granted"] is not False or document["production_admission"] is not False
+            or type(document["production_writes"]) is not int or document["production_writes"] != 0):
+        raise EvidenceError("ordinary facts receipt must be a successful read-only review")
+    if _day(document["target_trade_date"], "ordinary facts review date") != target:
+        raise EvidenceError("ordinary facts review applies to a different target date")
+    pins = {key: _digest(document[key], key) for key in sorted(input_digests)}
+    exclusion = _members(document["excluded_security"], {"market", "code", "sha256", "source"},
+                         "ordinary depositary receipt exclusion")
+    code = exclusion["code"]
+    if exclusion["market"] != "SHSE" or not isinstance(code, str) or re.fullmatch(r"689[0-9]{3}", code) is None:
+        raise EvidenceError("ordinary facts receipt has an invalid depositary receipt exclusion")
+    _digest(exclusion["sha256"], "depositary receipt notice")
+    _text(exclusion["source"], "depositary receipt notice source")
+    listed = {(item["market"], item["code"]) for item in membership if item["status"] == "L"}
+    if pins["roster_sha256"] != _canonical_sha256(sorted(listed)):
+        raise EvidenceError("ordinary facts roster differs from the reviewed catalog L partition")
+
+    halted = set()
+    for row in _list(document["unpriced_listed_securities"], "ordinary unpriced listings"):
+        if not isinstance(row, list) or len(row) != 2 or row[0] not in MARKETS:
+            raise EvidenceError("ordinary facts receipt contains an invalid unpriced listing")
+        market, code = row[0], _code(row[1], row[0])
+        key = market, code
+        if key in halted or key not in listed:
+            raise EvidenceError("ordinary unpriced listings must be distinct catalog L members")
+        halted.add(key)
+    priced = len(listed) - len(halted)
+    expected = {"daily": priced, "adjustment_factors": priced, "price_bands": len(listed)}
+    counts = _members(document["scope_counts"], set(expected), "ordinary facts counts")
+    if any(type(count) is not int for count in counts.values()) or counts != expected:
+        raise EvidenceError("ordinary facts counts do not reconcile with the reviewed catalog")
+    return {**pins, "excluded_security": exclusion, "scope_counts": counts,
+            "unpriced_listed_securities": [list(key) for key in sorted(halted)]}
+
+
+def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
+    cursor.execute(
+        """
+        lock table readmodel.stock_catalog_version, readmodel.stock_catalog_item, readmodel.stock_catalog_current,
+                   readmodel.stock_catalog_data_version, readmodel.stock_catalog_dated_rehearsal
+        in share update exclusive mode
+        """
+    )
+    constraints = {
+        ("stock_catalog_version", "stock_catalog_version_provenance_check"):
+            "CHECK ((((authority_provider = 'tushare'::text) AND (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)) OR "
+            "((authority_provider = 'exchange_catalog_v2'::text) AND (catalog_version ~ '^mhc-v2-[0-9a-f]{64}$'::text))))",
+        ("stock_catalog_current", "stock_catalog_current_live_version_check"):
+            "CHECK ((catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text))",
+        ("stock_catalog_data_version", "stock_catalog_data_version_live_catalog_check"):
+            "CHECK (((catalog_version IS NULL) OR (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)))",
+    }
+    actual = cursor.execute(
+        """
+        select relation.relname, rule.conname, pg_catalog.pg_get_constraintdef(rule.oid)
+        from pg_catalog.pg_constraint rule
+        join pg_catalog.pg_class relation on relation.oid = rule.conrelid
+        join pg_catalog.pg_namespace namespace on namespace.oid = relation.relnamespace
+        where namespace.nspname = 'readmodel' and relation.relkind = 'r' and relation.relpersistence = 'p'
+          and rule.contype = 'c' and rule.convalidated and not rule.connoinherit
+          and rule.conname = any(%s)
+        """, ([name for _, name in constraints],),
+    ).fetchall()
+    if {(table, name): definition for table, name, definition in actual} != constraints:
+        raise EvidenceError("dated catalog schema does not enforce the approved live catalog constraints")
+
+    # The mask encodes BEFORE and the exact event set, including ROW where specified.
+    guards = {
+        ("stock_catalog_version", "stock_catalog_version_dated_immutable", 27, "guard_dated_stock_catalog"),
+        ("stock_catalog_item", "stock_catalog_item_dated_immutable", 31, "guard_dated_stock_catalog"),
+        ("stock_catalog_item", "stock_catalog_item_dated_truncate_guard", 34, "guard_dated_stock_catalog"),
+        ("stock_catalog_dated_rehearsal", "stock_catalog_dated_link_immutable", 58, "reject_stock_catalog_v2_rehearsal_mutation"),
+    }
+    _, guard_body, _ = ddl.split("$$", 2)
+    actual = cursor.execute(
+        """
+        select relation.relname, guard.tgname, guard.tgtype, routine.proname
+        from pg_catalog.pg_trigger guard
+        join pg_catalog.pg_class relation on relation.oid = guard.tgrelid
+        join pg_catalog.pg_namespace namespace on namespace.oid = relation.relnamespace
+        join pg_catalog.pg_proc routine on routine.oid = guard.tgfoid
+        join pg_catalog.pg_language language on language.oid = routine.prolang
+        where namespace.nspname = 'readmodel' and relation.relkind = 'r' and relation.relpersistence = 'p'
+          and guard.tgname = any(%s) and not guard.tgisinternal and guard.tgconstraint = 0
+          and guard.tgqual is null and guard.tgnargs = 0 and guard.tgattr = ''::pg_catalog.int2vector
+          and (guard.tgenabled = 'A' or (
+              guard.tgenabled = 'O' and pg_catalog.current_setting('session_replication_role') <> 'replica'
+          ))
+          and language.lanname = 'plpgsql' and not routine.prosecdef
+          and (routine.oid = pg_catalog.to_regprocedure('audit.reject_stock_catalog_v2_rehearsal_mutation()') or (
+              routine.oid = pg_catalog.to_regprocedure('readmodel.guard_dated_stock_catalog()')
+              and pg_catalog.convert_to(routine.prosrc, 'UTF8') = %s
+          ))
+        """, ([name for _, name, _, _ in sorted(guards)], guard_body.encode("utf-8")),
+    ).fetchall()
+    if set(actual) != guards:
+        raise EvidenceError("dated catalog schema does not enforce the approved immutability guards")
+
+
+def dated_catalog_identity(receipt_pin: str, target: date, membership: list[dict]) -> tuple[str, list[tuple]]:
+    records = sorted((item["code"], item["name"], item["market"], item["status"], item["listed_date"],
+                      item["delisted_date"]) for item in membership)
+    content = _canonical_sha256({"receipt_sha256": receipt_pin, "trade_date": target.isoformat(), "rows": records})
+    rows = [(code, name, market, status, date.fromisoformat(listed),
+             date.fromisoformat(delisted) if delisted is not None else None, "", "", "", "")
+            for code, name, market, status, listed, delisted in records]
+    return content, rows
+
+
+def _stage_dated_catalog(cursor, ddl: str, result: dict, receipt_pin: str, observed_at: datetime) -> dict:
+    cursor.execute("select pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('markethub:stock-catalog-publication'))")
+    if cursor.execute("select pg_catalog.to_regclass('readmodel.stock_catalog_dated_rehearsal')").fetchone()[0] is None:
+        if cursor.execute("select pg_catalog.to_regclass('readmodel.stock_catalog_version')").fetchone()[0] is None:
+            raise EvidenceError("dated staging requires the installed stock catalog schema in the rehearsal database")
+        cursor.execute(ddl)
+    _verify_dated_catalog_schema(cursor, ddl)
+
+    target = date.fromisoformat(result["target_trade_date"])
+    content, rows = dated_catalog_identity(receipt_pin, target, result["membership"])
+    version = f"mhc-v2-{content}"
+    expected = (content, receipt_pin, result["membership_sha256"], "exchange_catalog_v2", observed_at,
+                target, 0, 0, len(rows), "healthy")
+    created = cursor.execute(
+        """
+        insert into readmodel.stock_catalog_version
+            (catalog_version, content_sha256, authority_input_id, authority_content_sha256, authority_provider,
+             source_refreshed_at_utc, fresh_through, provisional_count, conflict_count, row_count, status)
+        values (%s, %s, %s, %s, %s, %s, %s::date, %s, %s, %s, %s)
+        on conflict (catalog_version) do nothing
+        """, (version, *expected),
+    ).rowcount == 1
+    if created:
+        cursor.execute(
+            """
+            insert into readmodel.stock_catalog_item
+                (catalog_version, code, name, exchange, market, list_status, list_date, delist_date)
+            select %s, incoming.code, incoming.name, incoming.exchange, '', incoming.status,
+                   incoming.listed_date, incoming.delisted_date
+            from unnest(%s::text[], %s::text[], %s::text[], %s::text[], %s::date[], %s::date[])
+                as incoming(code, name, exchange, status, listed_date, delisted_date)
+            """, (version, *(list(column) for column in zip(*(row[:6] for row in rows), strict=True))),
+        )
+        cursor.execute(
+            "insert into readmodel.stock_catalog_dated_rehearsal (receipt_sha256, catalog_version) values (%s, %s)",
+            (receipt_pin, version),
+        )
+    metadata = cursor.execute(
+        """
+        select version.content_sha256, version.authority_input_id, version.authority_content_sha256,
+               version.authority_provider, version.source_refreshed_at_utc, version.fresh_through,
+               version.provisional_count, version.conflict_count, version.row_count, version.status
+        from readmodel.stock_catalog_version version
+        join readmodel.stock_catalog_dated_rehearsal dated using (catalog_version)
+        where version.catalog_version = %s and dated.receipt_sha256 = %s
+        """, (version, receipt_pin),
+    ).fetchone()
+    stored = cursor.execute(
+        """
+        select code, name, exchange, list_status, list_date, delist_date,
+               market, industry, listing_board, area
+        from readmodel.stock_catalog_item where catalog_version = %s order by code
+        """, (version,),
+    ).fetchall()
+    if metadata != expected or stored != rows:
+        raise EvidenceError("stored dated catalog differs from the verified candidate")
+    return {"catalog_version": version, "target_trade_date": target.isoformat(), "item_count": len(rows),
+            "created": created}
+
+
+def _record_catalog_rehearsal(result: dict, *, dated_observed_at: datetime | None = None) -> dict:
+    dsn = os.getenv(REHEARSAL_DSN_ENV, "").strip()
+    if not dsn:
+        raise EvidenceError(f"rehearsal requires an explicit {REHEARSAL_DSN_ENV}")
+    schema = Path(__file__).with_name("rehearsal.sql")
+    ddl = _pinned_bytes(schema, result["release"]["rehearsal_schema_sha256"]).decode("utf-8")
+    if dated_observed_at is not None:
+        dated_schema = schema.with_name("dated_rehearsal.sql")
+        dated_ddl = _pinned_bytes(dated_schema, result["release"]["dated_rehearsal_schema_sha256"]).decode("utf-8")
+    # The pinned schema defines the guard in its dollar-quoted function body.
+    _, _, guard_definition = ddl.partition("$$")
+    guard_body, _, _ = guard_definition.partition("$$")
+    try:
+        import psycopg
+        from psycopg.types.json import Jsonb
+    except ImportError as exc:
+        raise EvidenceError("catalog rehearsal requires psycopg") from exc
+
+    membership = result["membership"]
+    receipt = {key: value for key, value in result.items() if key != "membership"}
+    receipt_pin = _canonical_sha256(receipt)
+    expected = (_day(result["target_trade_date"], "rehearsal target"), result["membership_sha256"],
+                len(membership), membership, receipt)
+    try:
+        with psycopg.connect(dsn, connect_timeout=10) as connection, connection.cursor() as cursor:
+            database, address = cursor.execute(
+                "select pg_catalog.current_database(), pg_catalog.host(pg_catalog.inet_server_addr())"
+            ).fetchone()
+            if not database.endswith("_rehearsal") or (address and not ip_address(address).is_loopback):
+                raise EvidenceError("catalog rehearsal requires a local database named *_rehearsal")
+            cursor.execute("select pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('markethub:stock-catalog-v2-rehearsal'))")
+            if cursor.execute("select pg_catalog.to_regclass('audit.stock_catalog_v2_rehearsal')").fetchone()[0] is None:
+                cursor.execute(ddl)
+            # A parent-targeted statement skips statement-level triggers on inherited tables.
+            # 58 is the PostgreSQL mask for BEFORE DELETE OR UPDATE OR TRUNCATE, FOR EACH STATEMENT.
+            guarded = cursor.execute(
+                """
+                select exists (
+                    select 1
+                    from pg_catalog.pg_class relation
+                    join pg_catalog.pg_trigger guard on guard.tgrelid = relation.oid
+                    join pg_catalog.pg_proc routine on routine.oid = guard.tgfoid
+                    join pg_catalog.pg_language language on language.oid = routine.prolang
+                    where relation.oid = pg_catalog.to_regclass('audit.stock_catalog_v2_rehearsal')
+                      and relation.relkind = 'r' and relation.relpersistence = 'p'
+                      and not exists (
+                          select 1 from pg_catalog.pg_inherits inheritance
+                          where relation.oid in (inheritance.inhrelid, inheritance.inhparent)
+                      )
+                      and guard.tgname = 'stock_catalog_v2_rehearsal_immutable'
+                      and guard.tgtype = 58 and not guard.tgisinternal
+                      and guard.tgqual is null and guard.tgattr = ''::pg_catalog.int2vector
+                      and guard.tgnargs = 0 and guard.tgconstraint = 0
+                      and (guard.tgenabled = 'A' or (
+                          guard.tgenabled = 'O' and pg_catalog.current_setting('session_replication_role') <> 'replica'
+                      ))
+                      and routine.oid = pg_catalog.to_regprocedure('audit.reject_stock_catalog_v2_rehearsal_mutation()')
+                      and language.lanname = 'plpgsql' and not routine.prosecdef
+                      and pg_catalog.convert_to(routine.prosrc, 'UTF8') = %s
+                )
+                """, (guard_body.encode("utf-8"),),
+            ).fetchone()[0]
+            if not guarded:
+                raise EvidenceError("catalog rehearsal table is missing its approved immutability guard")
+            created = cursor.execute(
+                """
+                insert into audit.stock_catalog_v2_rehearsal
+                    (receipt_sha256, target_trade_date, membership_sha256, item_count, membership, receipt)
+                values (%s, %s, %s, %s, %s, %s)
+                on conflict (receipt_sha256) do nothing
+                """,
+                (receipt_pin, *expected[:3], Jsonb(membership), Jsonb(receipt)),
+            ).rowcount == 1
+            saved = cursor.execute(
+                """
+                select target_trade_date, membership_sha256, item_count, membership, receipt
+                from audit.stock_catalog_v2_rehearsal where receipt_sha256 = %s
+                """, (receipt_pin,),
+            ).fetchone()
+            if saved != expected:
+                raise EvidenceError("stored catalog rehearsal differs from the verified candidate")
+            staged = (_stage_dated_catalog(cursor, dated_ddl, result, receipt_pin, dated_observed_at)
+                      if dated_observed_at is not None else None)
+    except psycopg.Error as exc:
+        state = f" ({exc.sqlstate})" if exc.sqlstate else ""
+        raise EvidenceError(f"could not record catalog rehearsal{state}") from exc
+    rehearsal = {"receipt_sha256": receipt_pin, "item_count": len(membership), "created": created}
+    if staged is not None:
+        rehearsal["dated_catalog"] = staged
+    return rehearsal
+
+
+def _source_observed_at(result: dict, directory: Path) -> datetime:
+    observations = []
+    for market in result["markets"].values():
+        latest = market["event_sha256"][-1] if market["event_sha256"] else market["snapshot_sha256"]
+        doc = _read_pinned(directory / f"{latest}.json", latest)
+        observations.append(_utc(doc["observed_at_utc"], "catalog source observation"))
+    return max(observations)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target-trade-date", required=True)
+    parser.add_argument("--approval", required=True, type=Path)
+    parser.add_argument("--approval-sha256", required=True)
+    parser.add_argument("--evidence-root", required=True, type=Path)
+    release = parser.add_argument_group("optional release review", "Supply all five arguments to bind the catalog to a release.")
+    release.add_argument("--release-archive", type=Path)
+    release.add_argument("--release-receipt", type=Path)
+    release.add_argument("--runtime-replay", type=Path)
+    release.add_argument("--release-approval", type=Path)
+    release.add_argument("--release-approval-sha256")
+    release.add_argument("--ordinary-facts-review", type=Path, help="ordinary facts review pinned by the release approval")
+    parser.add_argument("--record-rehearsal", action="store_true", help="record verified evidence in the local rehearsal database")
+    parser.add_argument("--stage-dated-rehearsal", action="store_true", help="stage a dated catalog alongside its rehearsal receipt")
+    args = parser.parse_args()
+    try:
+        target = _day(args.target_trade_date, "target trade date")
+        if args.stage_dated_rehearsal and not args.record_rehearsal:
+            raise EvidenceError("dated staging requires --record-rehearsal")
+        pin = _digest(args.approval_sha256, "independently retained approval")
+        release_review = _review_release(args, target, pin)
+        if args.record_rehearsal and release_review is None:
+            raise EvidenceError("catalog rehearsal requires a verified release")
+        result = _report(target, pin, _read_pinned(args.approval, pin), args.evidence_root)
+        if release_review is not None and result["decision"] == "evidence-verified":
+            result["release"] = release_review
+            if args.ordinary_facts_review is not None:
+                result["ordinary_facts_review"] = _review_ordinary_facts(
+                    args.ordinary_facts_review, release_review["ordinary_facts_review_sha256"], target, result["membership"],
+                )
+            if args.record_rehearsal:
+                observed_at = _source_observed_at(result, args.evidence_root) if args.stage_dated_rehearsal else None
+                result["rehearsal"] = _record_catalog_rehearsal(result, dated_observed_at=observed_at)
+    except EvidenceError as exc:
+        result = {
+            "decision": "no-go", "target_trade_date": args.target_trade_date,
+            "blockers": [{"reason": str(exc)}], "production_admission": False,
+        }
+    print(json.dumps(result, ensure_ascii=True, sort_keys=True))
+    return 0 if result["decision"] == "evidence-verified" else NO_GO
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
