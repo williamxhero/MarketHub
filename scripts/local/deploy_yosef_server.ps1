@@ -208,12 +208,17 @@ catch {
     throw
 }
 finally {
-    if ($null -ne $archiveSnapshotStream) {
-        $archiveSnapshotStream.Dispose()
-        $archiveSnapshotStream = $null
+    try {
+        if ($null -ne $archiveSnapshotStream) {
+            $archiveSnapshotStream.Dispose()
+        }
+        if (Test-Path -LiteralPath $stagingRoot -PathType Container) {
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+        }
     }
-    if (Test-Path -LiteralPath $stagingRoot -PathType Container) {
-        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+    catch {
+        Clear-RemoteUpload @($remoteArchive, $remoteStockCatalogBundle)
+        throw
     }
 }
 $stockCatalogDirtyJson = ConvertTo-Json -Compress -InputObject @($StockCatalogKnownDirtyDataVersion)
