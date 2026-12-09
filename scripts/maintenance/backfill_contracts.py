@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import date
 from decimal import Decimal
 from hashlib import sha256
+from inspect import signature
 import json
 import math
 from numbers import Real
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import select
 import stat
+import subprocess
 import tempfile
 
 
@@ -58,6 +60,17 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"invalid JSON constant: {value}")
 
 
+def require_non_tushare_source_package(package_id: str) -> str:
+    if (
+        not isinstance(package_id, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", package_id) is None
+        or package_id.casefold() == "tushare"
+        or package_id.casefold().startswith("file.")
+    ):
+        raise ValueError("股票财务补数必须指定有效的非 Tushare source package")
+    return package_id
+
+
 def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_date: str) -> dict:
     if not path.is_absolute() or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
         raise ValueError("stock backfill requires an absolute input path and a SHA-256")
@@ -87,12 +100,12 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
             provider, raw_hash, rows = entry["provider"], entry["raw_sha256"], entry["rows"]
             if (
                 not isinstance(provider, str)
-                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", provider) is None
                 or not isinstance(raw_hash, str)
                 or re.fullmatch(r"[0-9a-f]{64}", raw_hash) is None
                 or not isinstance(rows, list)
             ):
                 raise ValueError(f"invalid input provenance or rows: {day} {stage}")
+            require_non_tushare_source_package(provider)
             for row in rows:
                 if (
                     not isinstance(row, dict)
@@ -186,13 +199,22 @@ def read_paired_worker_checkpoint(
     state = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
     if not isinstance(state, dict) or state.get("worker_run_id") != worker_run_id:
         raise ValueError(f"worker state belongs to a different execution: {path}")
-    if set(state) != {"worker_run_id", "completed_trade_dates", "completed_stock_universes"}:
+    allowed_fields = {"worker_run_id", "completed_trade_dates", "completed_stock_universes"}
+    allowed_variants = (
+        allowed_fields,
+        allowed_fields | {"source_package_id"},
+        allowed_fields | {"source_package_id", "completed_money_flow_fact_digests"},
+    )
+    if set(state) not in allowed_variants:
         raise ValueError(f"invalid paired worker state fields: {path}")
+    if "source_package_id" in state:
+        require_non_tushare_source_package(state["source_package_id"])
     return state
 
 
 def read_backfill_checkpoint(
-    path: Path, start_date: str, end_date: str
+    path: Path, start_date: str, end_date: str, *, source_package_id: str | None = None,
+    money_flow_fact_digests: dict[str, str] | None = None,
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     worker_run_id = os.getenv(WORKER_RUN_ID_ENV)
     if worker_run_id:
@@ -207,7 +229,13 @@ def read_backfill_checkpoint(
             payload = read_paired_worker_checkpoint(path, worker_run_id, expected)
         except FileNotFoundError:
             raise ValueError(f"配对补数进度文件丢失: {path}") from None
+        if payload.get("source_package_id") != source_package_id:
+            raise ValueError(f"断点来源与当前 source package 不一致，请使用新 state 文件: {path}")
         dates = validate_completed_trade_dates(payload.get("completed_trade_dates"), start_date, end_date, path)
+        if money_flow_fact_digests is not None:
+            money_flow_fact_digests.update(
+                validate_money_flow_fact_digests(payload.get("completed_money_flow_fact_digests"), dates)
+            )
         return dates, validate_stock_universes(payload.get("completed_stock_universes"), dates)
     if not path.is_file():
         return (), {}
@@ -215,15 +243,32 @@ def read_backfill_checkpoint(
     completed = payload.get("completed_trade_dates", []) if isinstance(payload, dict) else None
     if not isinstance(completed, list) or any(not isinstance(day, str) for day in completed):
         raise ValueError(f"断点状态格式无效: {path}")
+    if source_package_id is not None:
+        expected_source = require_non_tushare_source_package(source_package_id)
+        if payload.get("source_package_id") != expected_source:
+            if completed:
+                raise ValueError(f"断点来源与当前 source package 不一致，请使用新 state 文件: {path}")
+            return (), {}
     return tuple(sorted(set(completed))), {}
 
 
-def write_backfill_checkpoint(path: Path, dates: Iterable[str], stock_universes: Mapping[str, str]) -> str:
+def write_backfill_checkpoint(
+    path: Path,
+    dates: Iterable[str],
+    stock_universes: Mapping[str, str],
+    *,
+    source_package_id: str | None = None,
+    money_flow_fact_digests: Mapping[str, str] | None = None,
+) -> str:
     payload: dict[str, object] = {"completed_trade_dates": sorted(dates)}
     worker_run_id = os.getenv(WORKER_RUN_ID_ENV)
     if worker_run_id:
         payload["worker_run_id"] = worker_run_id
         payload["completed_stock_universes"] = dict(stock_universes)
+        if money_flow_fact_digests is not None:
+            payload["completed_money_flow_fact_digests"] = dict(money_flow_fact_digests)
+    if source_package_id is not None:
+        payload["source_package_id"] = require_non_tushare_source_package(source_package_id)
     data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     pending: Path | None = None
@@ -261,10 +306,58 @@ def stock_universe_digest(markets: Mapping[str, str]) -> str:
     return sha256(json.dumps(entries, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
+def validate_money_flow_fact_digests(value: object, dates: Iterable[str]) -> dict[str, str]:
+    expected_dates = set(dates)
+    if (
+        not isinstance(value, dict)
+        or set(value) != expected_dates
+        or any(not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+               for digest in value.values())
+    ):
+        raise ValueError("资金流事实摘要与已补日期不符")
+    return value
+
+
+def read_exact_stock_money_flow_facts(trade_date: str, markets: Mapping[str, str], *, cursor) -> list[dict]:
+    # Row locks cannot prevent a concurrent insertion of a new key.
+    cursor.execute("lock table fact.stock_money_flow_daily in share mode")
+    cursor.execute(
+        """
+        select market, code, main_inflow, main_outflow, net_inflow, active_buy_amount, source
+        from fact.stock_money_flow_daily
+        where trade_date = %s::date
+        order by market, code
+        """,
+        (trade_date,),
+    )
+    rows = cursor.fetchall()
+    expected_keys = {(market, code) for code, market in markets.items()}
+    actual_keys = [(row["market"], row["code"]) for row in rows]
+    if len(rows) != len(expected_keys) or set(actual_keys) != expected_keys:
+        raise RuntimeError(f"资金流事实范围与配对股票池不一致: trade_date={trade_date}")
+    return rows
+
+
+def stock_money_flow_fact_digest(trade_date: str, markets: Mapping[str, str], *, cursor) -> str:
+    rows = read_exact_stock_money_flow_facts(trade_date, markets, cursor=cursor)
+    payload = []
+    for row in rows:
+        values = [row[field] for field in ("main_inflow", "main_outflow", "net_inflow", "active_buy_amount")]
+        if any(not _valid_metric(value) for value in values) or not isinstance(row["source"], str):
+            raise RuntimeError(f"资金流事实字段无效: trade_date={trade_date} market={row['market']} code={row['code']}")
+        payload.append([row["market"], row["code"], *[float(value) for value in values], row["source"]])
+    data = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+    return sha256(data).hexdigest()
+
+
+# Shanghai depositary receipts are retained in reviewed quote coverage.
+ORDINARY_A_SHARE_FILTER = "not (market = 'SHSE' and left(code, 3) = '689')"
+
+
 def active_stock_universe(
     trade_date: str, *, read_rows: Callable[[str, tuple[str]], list[dict]] | None = None, cursor=None,
 ) -> dict[str, str]:
-    statement = """
+    statement = f"""
         with target as (
             select %s::date as trade_date
         ), active as materialized (
@@ -285,6 +378,7 @@ def active_stock_universe(
                         as key(market text, code text))
                ) as matches_reviewed_scope
         from active
+        where not exists (select 1 from reviewed) or {ORDINARY_A_SHARE_FILTER}
     """
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
@@ -319,6 +413,7 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
                 from reviewed
                 cross join lateral jsonb_to_recordset(reviewed.expected_priced)
                     as key(market text, code text)
+                where {}
             )
             select (
                 select array[stored.market, stored.code]
@@ -331,7 +426,7 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
                 limit 1
             ) as unexpected
             """
-        ).format(sql.Identifier("fact", table)).as_string()
+        ).format(sql.SQL(ORDINARY_A_SHARE_FILTER), sql.Identifier("fact", table)).as_string()
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
         row = cursor.fetchone()
@@ -377,12 +472,91 @@ def eligible_active_trade_dates(start_date: str, end_date: str) -> tuple[str, ..
 
 
 def require_enabled_backfill_source(package_id: str):
-    from quotemux.runtime_core.registry import _default_source_instance
+    from quotemux.config_runtime.models import build_runtime_snapshot
+    from quotemux.config_runtime.store import RuntimeConfigStore, _runtime_root
 
-    instance = _default_source_instance(package_id)
-    if instance is None:
-        raise RuntimeError(f"补数来源 {package_id} 未启用")
-    return instance
+    store = RuntimeConfigStore(_runtime_root())
+    active_profile_id = store.read_state().active_profile_id
+    profile = next((profile for profile in store.read_profiles() if profile.profile_id == active_profile_id), None)
+    if profile is None or not active_profile_id:
+        raise RuntimeError("补数需要预先发布的 QuoteMux 活动配置")
+    snapshot = build_runtime_snapshot(profile)
+    for instance in snapshot.list_enabled_source_instances():
+        if instance.package_id == package_id:
+            return instance
+    raise RuntimeError(f"补数来源 {package_id} 未启用")
+
+
+def load_backfill_source_handlers(instance, names: tuple[str, ...]) -> tuple[Callable, ...]:
+    from quotemux.config_runtime.store import read_import_roots
+    from quotemux.config_runtime.validation import validate_manifests
+    from quotemux.source_packages.instance_context import use_source_instance
+    from quotemux.source_packages.loader import load_builtin_manifests, load_external_manifests
+    from quotemux.source_packages.registry import _activate_import_roots, _load_handler
+
+    roots = read_import_roots()
+    _activate_import_roots(roots)
+    manifests = {manifest.package_id: manifest for manifest in load_builtin_manifests() + load_external_manifests(roots)}
+    manifest = manifests.get(instance.package_id)
+    if manifest is None:
+        raise ValueError(f"补数来源包未安装: {instance.package_id}")
+    with use_source_instance(instance):
+        validate_manifests((manifest,))
+        return tuple(_load_handler(manifest, name, roots) for name in names)
+
+
+def validate_source_handlers(instance, handlers: Iterable[Callable], argument_count: int) -> None:
+    from quotemux.source_packages.instance_context import use_source_instance
+
+    with use_source_instance(instance):
+        for handler in handlers:
+            try:
+                _validate_source_handler(handler, argument_count)
+            except TypeError as exc:
+                raise ValueError(f"source handler has an incompatible signature: {instance.package_id}") from exc
+
+
+def _validate_source_handler(handler, argument_count: int) -> None:
+    from quotemux.source_packages.isolated import IsolatedPackageHandler, ensure_package_environment
+    from quotemux.source_packages.isolated import _portable_sys_paths, _source_instance_timeout_seconds, _worker_env
+
+    if not callable(handler):
+        raise ValueError(f"source handler is not callable: {handler!r}")
+    if not isinstance(handler, IsolatedPackageHandler):
+        signature(handler).bind(*([None] * argument_count))
+        return
+
+    # Import with the same interpreter, environment, and path setup as QuoteMux's worker.
+    probe = """
+from importlib import import_module
+from inspect import signature
+import json
+import sys
+from quotemux.source_packages.worker import _activate_import_paths, _load_source_instance
+from quotemux.source_packages.instance_context import use_source_instance
+
+paths, roots, package, target, argument_count = json.loads(sys.argv[1])
+_activate_import_paths(tuple(paths), tuple(roots), package)
+module, separator, name = target.partition(":")
+if not module or not separator or not name:
+    raise TypeError(f"invalid handler target: {target}")
+with use_source_instance(_load_source_instance({})):
+    signature(getattr(import_module(module), name)).bind(*([None] * argument_count))
+"""
+    environment = ensure_package_environment(handler.manifest)
+    payload = json.dumps([_portable_sys_paths(), handler.import_roots, handler.manifest.package_root, handler.target, argument_count])
+    try:
+        completed = subprocess.run(
+            [environment.python_executable, "-c", probe, payload],
+            env=_worker_env(handler.import_roots, handler.manifest.package_root),
+            capture_output=True,
+            timeout=_source_instance_timeout_seconds(),
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"isolated handler import timed out: {handler.target}") from exc
+    if completed.returncode:
+        raise ValueError(f"cannot import isolated handler: {handler.target}")
 
 
 def _valid_metric(value: object) -> bool:

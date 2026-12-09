@@ -1,0 +1,62 @@
+# 替代目录证据离线复核
+
+使用由独立验收人从其他渠道交付的审批文件 SHA-256。验收人需先确认原始来源、证券所属市场和 A 股普通股票口径、正式暂停上市的覆盖范围，以及归一化结果对应的截止时点。须从权威来源核实正式暂停上市的空分片。行情停牌和交易笔数用于行情覆盖校验。验收人在审批文件中固定审核过的文件摘要，并逐项确认这些检查。入口无需数据库权限或源站凭据。
+
+```text
+python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-date YYYY-MM-DD --approval APPROVAL.json --approval-sha256 APPROVED_DIGEST --evidence-root EVIDENCE_DIRECTORY
+```
+
+所有归一化证据使用 `<SHA-256>.json` 命名。原始资料或原始资料的来源清单使用 `<SHA-256>.evidence` 命名，由各归一化回执的 `source_evidence_sha256` 固定。摘要均对文件原始字节计算。下表各对象使用 `scope=cn-a-share-listing-status`。
+
+| 对象 | 字段与范围 |
+| --- | --- |
+| 审批 | `format=markethub-catalog-authority-approval-v2`、`scope`、`target_trade_date`、`cutoff=asia-shanghai-1530`、`review`、`markets`、`transfers_sha256`。其中 `review` 的 `source_and_normalization`、`a_share_eligibility`、`formal_listing_suspension`、`cutoff_coverage` 四项必须明确为 `true`。三市各自固定 `snapshot_sha256`，按顺序列出 `event_sha256` 数组。 |
+| 快照 | `format=markethub-catalog-authority-snapshot-v2`、`scope`、`market`、`source`、`source_evidence_sha256`、`as_of`、`complete=true`、`complete_through_utc`、`observed_at_utc`、`partitions`。三个分片键为上市 `L`、正式暂停上市 `P` 和终止上市 `D`，每个分片必须有 `count` 和 `rows`。证券行包含 `code`、`name`、`instrument_type=a_share_equity`、`listed_date` 和 `delisted_date`。后者只在 D 分片填写，其余为 `null`。 |
+| 事件段 | `format=markethub-catalog-authority-events-v2`、`scope`、`market`、`source`、`source_evidence_sha256`、`from_exclusive`、`through`、`complete=true`、`complete_through_utc`、`observed_at_utc`、`count`、`events`。每段从上个截止点接续，首段连接快照截止点。没有事件的已确认时段也要提供零行段。 |
+| 跨市场转板 | `format=markethub-catalog-authority-transfer-v2`、`scope`、`source`、`source_evidence_sha256`、`from_market`、`from_code`、`to_market`、`to_code`、`termination_date`、`listing_date`、`issuer_continuity=true`。将确认同一发行人连续性的文件摘要列入 `transfers_sha256`。旧市场的终止生效日和新市场的上市生效日都要与各市场输入逐项相符。 |
+
+所有回执以对应日期的北京时间 15:30 为截止点，`complete_through_utc` 写成该日 07:30 UTC。观测不能早于所声明的截止点。事件用 `effective_at_utc` 记录生效时刻，只给生效日的正式公告按当日北京时间 00:00 归一。事件时间须落在前一截止点之后且不晚于当前截止点。同一生效时刻按来源确认的正整数 `sequence` 排序。稳定的 `source_event_id` 在同一市场内不得重复。归一化时以原始事件的发行方与稳定编号确定该标识，独立于回执的来源标签。
+
+同一市场的后继发行人沿用证券代码时，已核实的快照可用 `listed_date` 保留代码的历史上市日，并用 `current_issuer_listed_date` 记录现发行人证券的上市日。两个日期均须由固定的原始证据支持。现发行人上市日须晚于该代码进入市场的日期，且不得晚于快照截止日或该发行人证券的终止上市日。复核输出保留这两个日期，快照仍以同一市场和代码只计一个身份。带此字段的证券作为转板目的地时，用现发行人上市日对账。沪市 600018 的代码沿革见[原发行人终止上市公告](https://finance.sina.cn/sa/2006-10-19/detail-ikknscsi3838647.d.html)和[上交所年鉴](https://www.sse.com.cn/aboutus/publication/yearly/documents/c/10061087/files/5d57e51da9af4c2b946cc14811c6c4c3.pdf#page=278)。
+
+复核分别检查沪、深、北的普通股票代码段和来源声明。快照、事件及转板两端都应用同一代码段校验。沪深存托凭证、权证、投票代码和北交所单独编制的历史申购代码不进入普通 A 股名册。北交所历史回放仍可使用开市时沿用的 43、83、87 和 88 普通股票代码。来源仍须证明代码在相关市场和日期对应所申报的证券。 [上交所代码段指南](https://www.sse.com.cn/lawandrules/guide/stock/jyglywznylc/zn/c/c_20260831_10830435.shtml) · [深交所代码区间表](https://www.szse.cn/marketServices/technicalservice/doc/P020260306733846760075.pdf) · [北交所开市代码指引](https://www.bse.cn/jygl_list/200011019.html) · [北交所现行代码指引](https://www.bse.cn/jygl_list/200021626.html)
+
+事件还包含 `action` 和 `code`。支持 `list`、`relist`、`replace_issuer`、`suspend_listing`、`resume_listing`、`terminate`、`rename` 与 `change_code`。`list` 和 `relist` 需要 `name` 及 `instrument_type`。`rename` 需要变更后的 `name`。`change_code` 需要 `new_code`。跨市场转板分别保留两地生效记录。转板两端的代码分别符合各自市场的 A 股编码范围。旧代码的终止上市记录和新代码的上市记录均保留在名册，`verified_market_transfers` 记录两者经过核验的关联。
+
+用 `replace_issuer` 回放已终止上市的证券代码被同一市场的不同发行人承接。事件记录后继发行人的 `name`、`instrument_type` 和原发行人的 `previous_issuer_delisted_date`。审批绑定的原始材料须分别支持原发行人终止上市和后继发行人承接代码。回放要求代码已为 `D`，且原发行人终止日与已重放记录一致。后继发行人生效时，名册恢复为 `L`，保留代码原上市日和已有的入场日，并以事件生效日记录 `current_issuer_listed_date`。其后可继续应用对新发行人的上市状态事件。同一发行人重新上市继续使用 `relist`。
+
+北交所开市平移事件使用 `bse_selected_tier_migration`，仅适用于 2021 年 11 月 15 日截止前从原精选层入场的证券。事件另外携带 `selected_tier_listed_date`，其日期须在 2020 年 7 月 27 日至开市前。复核输出使用 `listed_date` 保留法定连续上市起算日，使用 `venue_entry_date` 记录北交所入场日。后续快照可同时提交这两个字段，换码保留两个日期。旧版快照的北交所上市日早于开市日时，同样须落在上述精选层日期范围内。北交所退市和转板日期均须在开市日或之后。依据为[北证公告〔2021〕13 号](https://www.bse.cn/cxjg_list/200010908.html)与[证监会精选层开设记录](https://www.csrc.gov.cn/csrc/c100028/c1000734/content.shtml)。
+
+三市完整覆盖目标日且核对通过时返回 0，输出规范化名册和摘要。缺 P 分片、缺批准、截止点不符、事件时间覆盖中断、跨市场身份冲突或文件摘要不符时返回 20。离线结果的 `production_admission` 为 `false`，正式发布另行执行准入审批。
+
+### 绑定候选发布归档
+
+从候选归档按原路径提取目录复核入口和 `MarketHub/scripts/local/verify_release_archive.py`。运行目录复核，在原有命令中同时添加以下五个参数。分别从独立验收人处取得目录审批和发布审批的 SHA-256。
+
+```text
+--release-archive MARKET_HUB.tgz --release-receipt native-release.json \
+--runtime-replay SOURCE_RUNTIME_REPLAY.json --release-approval RELEASE_APPROVAL.json \
+--release-approval-sha256 APPROVED_RELEASE_DIGEST
+```
+
+发布审批使用 `format=markethub-catalog-release-approval-v2`，填写 `target_trade_date` 和 `independent_release_review=true`，并固定 `archive_sha256`、`release_receipt_sha256`、`runtime_replay_sha256` 和 `catalog_approval_sha256`。`release_inputs` 填写 MarketHub、QuoteMux 与 QuoteMux Packages 的完整提交，键与项目打包回执相同。`member_sha256` 以归档内路径为键，固定 `MarketHub/install_markethub.py`、`MarketHub/scripts/local/deploy_yosef_server.ps1`、`MarketHub/scripts/local/verify_release_archive.py`、`MarketHub/migrations/stock_daily_dated_recovery_20261205/publish.py`、本目录的 `lifecycle_review.py` 和 `rehearsal.sql`，以及 `QuoteMux_Packages/packages/exchange_official/` 下的 `quotemux_package.json`、`__init__.py`、`source.py`、`contracts.py`、`http.py` 和 `replay.py`。
+
+安装回放回执记录同一归档、三仓提交、五个已安装采集模块的 `provider_module_sha256` 和 `capture_replayed_with_new_wheels=true`。目录复核复用原生发布的归档与回补依赖检查，并核对归档成员和运行脚本。归档须包含 QuoteMux 采集维护锁与 `a_stock_data` 涨跌停快照处理器的可编译声明。所有发布材料及目录证据通过后，输出的 `release` 记录归档、审批和安装回放摘要，并以 `archive_stock_backfill_dependencies_verified=true` 记录归档依赖检查。安装回放日期和目录的证据截止时间各按其用途核验。校验全过程离线，`production_admission` 仍为 `false`。
+
+联合复核普通 A 股定日事实时，另传 `--ordinary-facts-review FACT_REVIEW.json`。发布审批同时固定该回执的 `ordinary_facts_review_sha256`，并在 `member_sha256` 中加入归档的 `MarketHub/migrations/stock_daily_dated_recovery_20261205/preflight.py`。验收人复核从同一归档运行定日只读预检得到的回执。两项证据日期必须相同，定日事实的上市证券键摘要必须等于三市目录的 `L` 摘要。日线与复权因子各覆盖有价证券，涨跌停价覆盖全部上市证券，停牌证据按明确的无价证券键计入。普通 A 股事实回执本身没有证券目录权威，目录仍需提供完整的 `L/P/D` 证据和独立验收。
+
+### 隔离库接收复演
+
+按原路径额外提取 `rehearsal.sql`。在同一条发布复核命令中加 `--record-rehearsal`，并通过 `MARKETHUB_CATALOG_V2_REHEARSAL_DSN` 提供本机 PostgreSQL 隔离库的连接配置。库名以 `_rehearsal` 结尾，数据库角色须有创建 `audit` 表并写入回执的权限。两个审批和三市目录证据全部通过后才连接该库。
+
+完整名册和发布证据在同一事务写入 `audit.stock_catalog_v2_rehearsal`。返回的 `rehearsal.receipt_sha256` 可用于回查，`rehearsal.created` 表示是否首次写入。重试会核对已存名册和回执。`production_admission` 仍为 `false`，复演记录保存在独立审计表。
+
+### 定日目录读模型复演
+
+离线核对包含定日复演模块的发布审批时，在发布复核命令中加 `--review-dated-rehearsal`。该选项验证全部定日复演成员摘要，不连接数据库，也不写入回执，不能与 `--record-rehearsal` 或 `--stage-dated-rehearsal` 同用。
+
+在已有 MarketHub 目录表的本机隔离库中，可同时传 `--record-rehearsal --stage-dated-rehearsal`。独立发布审批的 `member_sha256` 另外固定同一候选归档内的 `MarketHub/migrations/stock_catalog_authority_v2/dated_rehearsal.sql` 和 `MarketHub/services/markethub_api/src/services/stock_catalog_publication.py`。按原路径提取 `dated_rehearsal.sql`。候选和市场覆盖校验通过后，事务同时保存复演回执和既有目录版本表、明细表中的定日 `mhc-v2-…` 版本。`readmodel.stock_catalog_dated_rehearsal` 关联回执摘要和版本。来源记录为 `exchange_catalog_v2`，同步时间取三市最后一份覆盖证据中最晚的观察时间，`fresh_through` 记录目标日。板块、行业及地区在来源没有供应时留空，现发行人日期等证据继续保存在回执名册。
+
+返回 `rehearsal.dated_catalog` 的日期、版本、行数和写入状态。内部目录读函数可用该版本读回 `L/P/D`，默认视图按该版本状态过滤已退出上市的证券。事务核验版本来源、实时映射约束及定日数据的不可变触发器。相同审批与数据重试逐项核对已保存内容。实时版本解析和当前发布入口均校验 Tushare V1 来源。复演不会产生公共 API 的当前版本或可用数据版本映射，`production_admission` 为 `false`。
+
+使用定日目录复演并联合校验普通 A 股事实时，发布审批还须在 `member_sha256` 固定 `MarketHub/migrations/stock_daily_dated_recovery_20261205/` 下的 `preflight.py`、`recover.py`、`publish.py` 和 `publish_impl.py`。正常入口 `publish.py` 先核对有效数据库目标并读取固定回执，随后验证普通事实预检、恢复、导出实现和生命周期复核器的摘要，再从已核实字节执行这些模块。该入口在复演和导出期间复用同一数据库连接，并保留服务端库名与地址回读。普通 V1 导出继续使用既有配置连接。旧回执需使用新归档重新复演，以记录这些摘要。

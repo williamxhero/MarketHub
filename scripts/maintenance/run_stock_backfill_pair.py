@@ -36,14 +36,17 @@ from backfill_contracts import (
     read_backfill_file,
     read_paired_worker_checkpoint,
     require_complete_rows,
+    require_non_tushare_source_package,
     stock_universe_digest,
     unique_json_keys,
     validate_completed_trade_dates,
+    validate_money_flow_fact_digests,
     validate_stock_universes,
 )
 
 
-RECEIPT_VERSION = 5
+FILE_RECEIPT_VERSION = 5
+RECEIPT_VERSION = 7
 BATCH_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 LOCK_BUSY_RESPONSE = b"shared-lock-busy\n"
 CHECKPOINT_RESPONSE = re.compile(rb"checkpoint-sha256 ([0-9a-f]{64})\n")
@@ -81,6 +84,7 @@ FUNDED_PHASES = frozenset((STAGES[0].success, STAGES[1].intent, STAGES[1].failur
 class BatchProgress(NamedTuple):
     phase: str
     funded_scope: dict[str, str]
+    funded_money_flow_fact_digests: dict[str, str]
 
 
 def _date(value: str) -> str:
@@ -101,6 +105,8 @@ def _arguments() -> argparse.Namespace:
             "confirmed money-flow success. A failed or unconfirmed worker needs reconciliation "
             "before any new dispatch. Each newly dispatched stage requires a new worker state file. "
             "The indicator stage uses the money-flow dates and stock universes recorded in the batch receipt. "
+            "Without an input bundle, set MARKETHUB_MONEY_FLOW_SOURCE_PACKAGE and "
+            "MARKETHUB_MARKET_INDICATORS_SOURCE_PACKAGE to the enabled online sources. "
             "With --inspect and the original input SHA-256, the launcher prints the receipt phase and "
             "per-date fact comparison as JSON. This reports the current database snapshot. "
             "With no arguments, a service may set all five "
@@ -188,7 +194,7 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
     try:
         descriptor = os.open(path.name, FILE_READ_FLAGS, dir_fd=directory_fd)
     except FileNotFoundError:
-        return BatchProgress(PENDING, {})
+        return BatchProgress(PENDING, {}, {})
     with os.fdopen(descriptor, encoding="utf-8") as stream:
         status = os.fstat(stream.fileno())
         if (
@@ -205,23 +211,34 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
     if (
         not isinstance(value, dict)
         or type(value.get("version")) is not int
-        or value["version"] not in (1, 2, 3, 4, RECEIPT_VERSION)
+        or value["version"] not in (1, 2, 3, 4, 5, 6, RECEIPT_VERSION)
     ):
         raise ValueError(f"unsupported batch receipt: {path}")
     version = value["version"]
     fields = {"version", "identity", "phase", "exit_code"}
     if version == 4:
         fields.add("money_flow_completed_dates")
-    elif version == RECEIPT_VERSION:
+    elif version == FILE_RECEIPT_VERSION:
         fields.add("money_flow_scope")
         if "input_sha256" in identity and value.get("phase") in tuple(stage.intent for stage in STAGES):
             worker_run_id = value.get("file_input_worker_run_id")
             dispatch = value.get("file_input_dispatch")
             if (not isinstance(worker_run_id, str) or re.fullmatch(r"[0-9a-f]{32}", worker_run_id) is None
                     or not isinstance(dispatch, list) or len(dispatch) != 2
-                    or any(type(value) is not int or value <= 0 for value in dispatch)):
+                    or any(type(item) is not int or item <= 0 for item in dispatch)):
                 raise ValueError(f"file-backed batch intent is missing its dispatch identity: {path}")
             fields.update(("file_input_worker_run_id", "file_input_dispatch"))
+    elif version in (6, RECEIPT_VERSION):
+        fields.update(("money_flow_scope", "source_packages"))
+        if version == RECEIPT_VERSION:
+            fields.add("money_flow_fact_digests")
+        packages = value.get("source_packages")
+        expected_packages = {
+            stage.name: require_non_tushare_source_package(identity.get(f"{stage.name}_source_package", ""))
+            for stage in STAGES
+        }
+        if packages != expected_packages:
+            raise ValueError(f"batch source packages differ from its identity: {path}")
     if set(value) != fields:
         raise ValueError(f"unsupported batch receipt: {path}")
     phase, exit_code = value["phase"], value["exit_code"]
@@ -240,32 +257,46 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
         raise ValueError(f"different batch identity in receipt: {path}")
     if version == 1 and phase != PENDING:
         raise ValueError(f"receipt predates fresh worker-state validation; reconcile it: {path}")
-    if version < RECEIPT_VERSION:
+    if version == 6 and phase in FUNDED_PHASES:
+        raise ValueError(f"online receipt lacks a verified money-flow fact digest; reconcile it: {path}")
+    if version <= 4:
         if phase in FUNDED_PHASES:
             raise ValueError(f"legacy receipt has unverified stock universes; reconcile it: {path}")
-        return BatchProgress(phase, {})
+        return BatchProgress(phase, {}, {})
     scope = value["money_flow_scope"]
-    if phase in FUNDED_PHASES:
-        if not isinstance(scope, dict):
-            raise ValueError(f"invalid money-flow scope in batch receipt: {path}")
-        dates = validate_completed_trade_dates(list(scope), identity["start_date"], identity["end_date"], path)
-        return BatchProgress(phase, validate_stock_universes(scope, dates))
-    if scope != {}:
-        raise ValueError(f"unexpected money-flow scope in batch receipt: {path}")
-    return BatchProgress(phase, {})
+    fact_digests = value.get("money_flow_fact_digests", {})
+    if phase not in FUNDED_PHASES:
+        if scope != {} or fact_digests != {}:
+            raise ValueError(f"unexpected money-flow evidence in batch receipt: {path}")
+        return BatchProgress(phase, {}, {})
+    if not isinstance(scope, dict):
+        raise ValueError(f"invalid money-flow scope in batch receipt: {path}")
+    dates = validate_completed_trade_dates(list(scope), identity["start_date"], identity["end_date"], path)
+    scope = validate_stock_universes(scope, dates)
+    if version == RECEIPT_VERSION:
+        fact_digests = validate_money_flow_fact_digests(fact_digests, dates)
+    return BatchProgress(phase, scope, fact_digests)
 
 
 def _save_receipt(
     directory_fd: int, path: Path, identity: dict[str, str], phase: str, exit_code: int | None,
-    funded_scope: dict[str, str], *, file_dispatch: tuple[str, int] | None = None,
+    funded_scope: dict[str, str], funded_money_flow_fact_digests: dict[str, str] | None = None,
+    *, file_dispatch: tuple[str, int] | None = None,
 ) -> str:
     value = {
-        "version": RECEIPT_VERSION,
+        "version": FILE_RECEIPT_VERSION,
         "identity": identity,
         "phase": phase,
         "exit_code": exit_code,
         "money_flow_scope": funded_scope,
     }
+    if f"{STAGES[0].name}_source_package" in identity:
+        value["version"] = RECEIPT_VERSION
+        value["money_flow_fact_digests"] = funded_money_flow_fact_digests or {}
+        value["source_packages"] = {
+            stage.name: identity[f"{stage.name}_source_package"]
+            for stage in STAGES
+        }
     if file_dispatch is not None:
         worker_run_id, fd = file_dispatch
         status = os.fstat(fd)
@@ -336,18 +367,41 @@ def _run_worker(wrapper: Path, environment: dict[str, str]) -> tuple[int, bool, 
 
 def _verify_worker_state(
     state_path: Path, start_date: str, end_date: str, worker_run_id: str, expected_sha256: str | None,
-) -> dict[str, str]:
+    source_package_id: str | None, *, require_money_flow_fact_digests: bool,
+) -> tuple[dict[str, str], dict[str, str]]:
     if expected_sha256 is None:
         raise ValueError(f"worker did not confirm its final checkpoint: {state_path}")
     state = read_paired_worker_checkpoint(state_path, worker_run_id, expected_sha256)
+    if state.get("source_package_id") != source_package_id:
+        raise ValueError(f"worker state source package differs from the batch identity: {state_path}")
     dates = validate_completed_trade_dates(state.get("completed_trade_dates"), start_date, end_date, state_path)
-    return validate_stock_universes(state.get("completed_stock_universes"), dates)
+    scope = validate_stock_universes(state.get("completed_stock_universes"), dates)
+    fact_digests = state.get("completed_money_flow_fact_digests")
+    if require_money_flow_fact_digests:
+        fact_digests = validate_money_flow_fact_digests(fact_digests, dates)
+    elif fact_digests is not None:
+        raise ValueError(f"unexpected money-flow fact digests in worker state: {state_path}")
+    return scope, fact_digests or {}
+
+
+def _preflight_online_sources(environment: dict[str, str]) -> None:
+    runtime_root = Path(environment["MARKETHUB_RUNTIME_ROOT"])
+    python = environment.get("MARKETHUB_PYTHON") or str(runtime_root / ".venv/bin/python")
+    script_root = Path(__file__).resolve().parent
+    for stage in STAGES:
+        worker = script_root / f"backfill_stock_{stage.name}.py"
+        result = subprocess.run([python, str(worker), "--check-source"], env=environment, check=False)
+        if result.returncode:
+            raise ValueError(f"online source handler unavailable: {stage.name}")
 
 
 def _run_batch(
     directory_fd: int, path: Path, identity: dict[str, str], environment: dict[str, str]
 ) -> int:
-    phase, funded_scope = _read_receipt(directory_fd, path, identity)
+    progress = _read_receipt(directory_fd, path, identity)
+    phase = progress.phase
+    funded_scope = progress.funded_scope
+    funded_money_flow_fact_digests = progress.funded_money_flow_fact_digests
     if phase == STAGES[-1].success:
         print(f"Batch already complete: {path}", flush=True)
         return 0
@@ -362,6 +416,8 @@ def _run_batch(
         if state_path.exists() or state_path.is_symlink():
             print(f"Paired backfill requires a new {stage.name} state file: {state_path}", file=sys.stderr)
             return 64
+    if "input_sha256" not in identity:
+        _preflight_online_sources(environment)
     for stage in stages:
         wrapper = Path(__file__).resolve().with_name(f"run_stock_{stage.name}_backfill.sh")
         prefix = "MARKETHUB_" + stage.name.upper()
@@ -377,7 +433,13 @@ def _run_batch(
         # Persist intent before dispatch. An interruption requires reconciliation.
         with _open_file_dispatch("input_sha256" in identity) as fd:
             intent_sha256 = _save_receipt(
-                directory_fd, path, identity, stage.intent, None, funded_scope,
+                directory_fd,
+                path,
+                identity,
+                stage.intent,
+                None,
+                funded_scope,
+                funded_money_flow_fact_digests,
                 file_dispatch=(worker_run_id, fd) if fd is not None else None,
             )
             if fd is not None:
@@ -390,16 +452,27 @@ def _run_batch(
             code, lock_busy, checkpoint_sha256 = _run_worker(wrapper, worker_environment)
         if lock_busy:
             # The wrapper reported contention before dispatching its worker.
-            _save_receipt(directory_fd, path, identity, phase, None if phase == PENDING else 0, funded_scope)
+            _save_receipt(
+                directory_fd,
+                path,
+                identity,
+                phase,
+                None if phase == PENDING else 0,
+                funded_scope,
+                funded_money_flow_fact_digests,
+            )
             return code
         if code == 0:
             try:
-                scope = _verify_worker_state(
+                scope, fact_digests = _verify_worker_state(
                     Path(identity[f"{stage.name}_state"]), identity["start_date"], identity["end_date"],
-                    worker_run_id, checkpoint_sha256,
+                    worker_run_id,
+                    checkpoint_sha256,
+                    None if "input_sha256" in identity else identity[f"{stage.name}_source_package"],
+                    require_money_flow_fact_digests=stage == STAGES[0] and "input_sha256" not in identity,
                 )
                 if stage == STAGES[0]:
-                    funded_scope = scope
+                    funded_scope, funded_money_flow_fact_digests = scope, fact_digests
                 elif scope != funded_scope:
                     raise ValueError("market-indicator completion scope differs from the verified money-flow scope")
             except (OSError, ValueError) as exc:
@@ -407,11 +480,27 @@ def _run_batch(
                 code = 65
         if code:
             exit_code = 128 - code if code < 0 else code
-            _save_receipt(directory_fd, path, identity, stage.failure, exit_code, funded_scope)
+            _save_receipt(
+                directory_fd,
+                path,
+                identity,
+                stage.failure,
+                exit_code,
+                funded_scope,
+                funded_money_flow_fact_digests,
+            )
             print(f"Batch worker failed ({stage.name}, exit {exit_code}): {path}", file=sys.stderr)
             return exit_code
         phase = stage.success
-        _save_receipt(directory_fd, path, identity, phase, 0, funded_scope)
+        _save_receipt(
+            directory_fd,
+            path,
+            identity,
+            phase,
+            0,
+            funded_scope,
+            funded_money_flow_fact_digests,
+        )
 
     print(f"Batch complete: {path}", flush=True)
     return 0
@@ -456,7 +545,8 @@ def _inspect_facts(
 
 
 def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days: dict) -> int:
-    phase, funded_scope = _read_receipt(directory_fd, path, identity)
+    progress = _read_receipt(directory_fd, path, identity)
+    phase, funded_scope = progress.phase, progress.funded_scope
     if phase == PENDING:
         raise ValueError(f"no dispatched batch to inspect: {path}")
 
@@ -544,6 +634,9 @@ def _with_batch_lock(
 def main() -> int:
     args = _arguments()
     try:
+        from backfill_stock_money_flow import _bootstrap_env
+
+        _bootstrap_env()
         if BATCH_ID.fullmatch(args.batch_id) is None:
             raise ValueError("batch ID must contain 1–64 ASCII letters, digits, underscores or hyphens")
         if args.start_date > args.end_date:
@@ -595,6 +688,17 @@ def main() -> int:
             identity["input_sha256"] = args.input_sha256
             environment[FILE_INPUT_ENV] = str(input_path)
             environment[FILE_INPUT_SHA256_ENV] = args.input_sha256
+        else:
+            for stage in STAGES:
+                env_key = f"MARKETHUB_{stage.name.upper()}_SOURCE_PACKAGE"
+                identity[f"{stage.name}_source_package"] = require_non_tushare_source_package(
+                    environment.get(env_key, ""),
+                )
+            environment.update({
+                f"MARKETHUB_{stage.name.upper()}_SOURCE_PACKAGE":
+                    identity[f"{stage.name}_source_package"]
+                for stage in STAGES
+            })
         with _receipt_directory(root, create=not args.inspect) as directory_fd:
             path = directory / f"{args.batch_id}.json"
             return _with_batch_lock(directory_fd, path, identity, environment, inspect_days=days if args.inspect else None)

@@ -16,7 +16,9 @@ param(
     [switch]$AllowCaptureDrainServiceStop,
     [string]$StockCatalogAuthorityBundle = "",
     [string]$StockCatalogRunKey = "",
-    [string[]]$StockCatalogKnownDirtyDataVersion = @()
+    [string[]]$StockCatalogKnownDirtyDataVersion = @(),
+    [string]$PreparedReleaseArchive = "",
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$PreparedReleaseArchiveSha256 = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,6 +44,29 @@ function Get-PinnedCommit {
         throw "无法固定部署输入 commit: $RepositoryPath"
     }
     return $commit
+}
+
+function Clear-RemoteUpload {
+    param([string[]]$Paths)
+
+    $uploadPaths = @($Paths | Where-Object { $_ } | ForEach-Object { "'$_'" })
+    if ($uploadPaths.Count -eq 0) { return }
+    try {
+        Invoke-NativeCommand -FilePath "ssh" -Arguments @(
+            $HostName, ("rm -f -- " + ($uploadPaths -join " "))
+        )
+    }
+    catch {
+        Write-Warning "Could not remove deployment uploads on ${HostName}: $($uploadPaths -join ', ')"
+    }
+}
+
+function ConvertTo-ShellArgument {
+    param([AllowEmptyString()][string]$Value)
+
+    # Keep literal double quotes out of the command passed to Windows OpenSSH.
+    $escaped = $Value.Replace('\', '\\').Replace("'", "\'").Replace('"', '\042')
+    return '$' + "'" + $escaped + "'"
 }
 
 $marketHubRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -73,19 +98,37 @@ if (-not [string]::IsNullOrWhiteSpace($StockCatalogAuthorityBundle)) {
         }
     }
 }
-if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
-    $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
-    $ServiceUser = $ServiceUser.Trim()
+$preparedArchivePath = ""
+if ($PreparedReleaseArchive -or $PreparedReleaseArchiveSha256) {
+    if (-not $PreparedReleaseArchive -or -not $PreparedReleaseArchiveSha256) {
+        throw "PreparedReleaseArchive and PreparedReleaseArchiveSha256 are required together"
+    }
+    $preparedArchivePath = (Resolve-Path -LiteralPath $PreparedReleaseArchive).Path
+    if (-not (Test-Path -LiteralPath $preparedArchivePath -PathType Leaf)) {
+        throw "Prepared release archive must be a file"
+    }
+    $PreparedReleaseArchiveSha256 = $PreparedReleaseArchiveSha256.ToLowerInvariant()
 }
-if ([string]::IsNullOrWhiteSpace($ServiceUser)) { throw "无法确定远端 MarketHub 服务用户" }
 
-$releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
-$archivePath = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName.tgz"
+$releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')_$([guid]::NewGuid().ToString('N'))"
+$temporaryRoot = [System.IO.Path]::GetTempPath()
+if ($preparedArchivePath) {
+    $temporaryRoot = Split-Path -LiteralPath $preparedArchivePath
+}
 $marketHubCommit = Get-PinnedCommit $marketHubRoot
 $quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot
 $quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot
-$stagingRoot = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName-source"
-New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop | Out-Null
+$stagingRoot = Join-Path $temporaryRoot "$releaseName-source-$([guid]::NewGuid().ToString('N'))"
+$stagingRoot = (New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop).FullName
+$archiveSnapshotPath = ""
+$archiveSnapshotStream = $null
+$snapshotReady = $false
+$archivePath = Join-Path $temporaryRoot "$releaseName.tgz"
+$referenceArchive = $archivePath
+if ($preparedArchivePath) {
+    $archivePath = $preparedArchivePath
+    $referenceArchive = Join-Path $stagingRoot "pinned-release.tgz"
+}
 try {
     foreach ($source in @(
         @{ Path = $marketHubRoot; Commit = $marketHubCommit; Name = "MarketHub" },
@@ -93,28 +136,98 @@ try {
         @{ Path = $quoteMuxPackagesRoot; Commit = $quoteMuxPackagesCommit; Name = "QuoteMux_Packages" }
     )) {
         $sourceArchive = Join-Path $stagingRoot ("$($source.Name).tar")
-        Invoke-NativeCommand -FilePath "git" -Arguments @("-C", $source.Path, "archive", "--format=tar", "--prefix=$($source.Name)/", "--output=$sourceArchive", $source.Commit)
+        Invoke-NativeCommand -FilePath "git" -Arguments @("-C", $source.Path, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", "--prefix=$($source.Name)/", "--output=$sourceArchive", $source.Commit)
         Invoke-NativeCommand -FilePath "tar.exe" -Arguments @("-xf", $sourceArchive, "-C", $stagingRoot)
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $sourceArchive -Force
     }
     Invoke-NativeCommand -FilePath "tar.exe" -Arguments @(
-        "-czf", $archivePath,
+        "-czf", $referenceArchive,
         "--exclude=.git", "--exclude=.pytest_cache", "--exclude=__pycache__",
         "--exclude=.venv", "--exclude=build", "--exclude=*.egg-info", "--exclude=quotemux_packages.egg-info",
         "--exclude=runtime", "--exclude=.runtime", "--exclude=.tmp", "--exclude=scratch", "--exclude=tests",
         "-C", $stagingRoot, "MarketHub", "QuoteMux", "QuoteMux_Packages"
     )
+    if ($preparedArchivePath) {
+        $archiveSnapshotPath = Join-Path $stagingRoot "prepared-release-snapshot.tgz"
+        $archiveSnapshotStream = [System.IO.File]::Open(
+            $archiveSnapshotPath,
+            [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None
+        )
+        $sourceStream = [System.IO.File]::Open(
+            $preparedArchivePath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read
+        )
+        try {
+            $sourceStream.CopyTo($archiveSnapshotStream)
+            $archiveSnapshotStream.Flush($true)
+        }
+        finally {
+            $sourceStream.Dispose()
+        }
+        $archiveSnapshotStream.Dispose()
+        $archiveSnapshotStream = [System.IO.File]::Open(
+            $archiveSnapshotPath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read
+        )
+        if ((Get-FileHash -LiteralPath $archiveSnapshotPath -Algorithm SHA256).Hash -ne $PreparedReleaseArchiveSha256) {
+            throw "Prepared release archive SHA-256 differs from the approved digest"
+        }
+        Invoke-NativeCommand -FilePath "python" -Arguments @(
+            (Join-Path $PSScriptRoot "verify_release_archive.py"), $referenceArchive, $archiveSnapshotPath
+        )
+        $archivePath = $archiveSnapshotPath
+        $snapshotReady = $true
+    }
 }
 finally {
-    if (Test-Path -LiteralPath $stagingRoot) { Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force }
+    if (-not $snapshotReady) {
+        if ($null -ne $archiveSnapshotStream) {
+            $archiveSnapshotStream.Dispose()
+            $archiveSnapshotStream = $null
+        }
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+    }
 }
 
-$remoteArchive = "/tmp/$releaseName.tgz"
-Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
+$remoteArchive = ""
 $remoteStockCatalogBundle = ""
-if (-not [string]::IsNullOrWhiteSpace($stockCatalogBundlePath)) {
-    $remoteStockCatalogBundle = "/tmp/$releaseName-stock-catalog-authority.json"
-    Invoke-NativeCommand -FilePath "scp" -Arguments @($stockCatalogBundlePath, ($HostName + ':' + $remoteStockCatalogBundle))
+try {
+    if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
+        $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
+        $ServiceUser = $ServiceUser.Trim()
+    }
+    if ([string]::IsNullOrWhiteSpace($ServiceUser)) { throw "无法确定远端 MarketHub 服务用户" }
+
+    $remoteArchive = "/tmp/$releaseName.tgz"
+    Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
+    if (-not [string]::IsNullOrWhiteSpace($stockCatalogBundlePath)) {
+        $remoteStockCatalogBundle = "/tmp/$releaseName-stock-catalog-authority.json"
+        Invoke-NativeCommand -FilePath "scp" -Arguments @($stockCatalogBundlePath, ($HostName + ':' + $remoteStockCatalogBundle))
+    }
+}
+catch {
+    Clear-RemoteUpload @($remoteArchive, $remoteStockCatalogBundle)
+    throw
+}
+finally {
+    try {
+        if ($null -ne $archiveSnapshotStream) {
+            $archiveSnapshotStream.Dispose()
+        }
+        if (Test-Path -LiteralPath $stagingRoot -PathType Container) {
+            Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+        }
+    }
+    catch {
+        Clear-RemoteUpload @($remoteArchive, $remoteStockCatalogBundle)
+        throw
+    }
 }
 $stockCatalogDirtyJson = ConvertTo-Json -Compress -InputObject @($StockCatalogKnownDirtyDataVersion)
 $stockCatalogDirtyBase64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($stockCatalogDirtyJson))
@@ -124,6 +237,8 @@ set -euo pipefail
 remote_root="$1"
 release_name="$2"
 remote_archive="$3"
+archive_for_extraction="$remote_archive"
+prepared_archive_snapshot=""
 runtime_root="$4"
 env_path="$5"
 service_name="$6"
@@ -141,6 +256,26 @@ reuse_package_venv_root="${17}"
 stock_catalog_bundle="${18}"
 stock_catalog_run_key="${19}"
 stock_catalog_dirty_base64="${20}"
+prepared_archive_sha256="${21:-}"
+cleanup_upload_files() {
+  local status=0
+  rm -f -- "$remote_archive" || status=1
+  if [ -n "$prepared_archive_snapshot" ]; then rm -f -- "$prepared_archive_snapshot" || status=1; fi
+  if [ -n "$stock_catalog_bundle" ]; then rm -f -- "$stock_catalog_bundle" || status=1; fi
+  return "$status"
+}
+trap 'cleanup_upload_files || true' EXIT
+if [ -n "$prepared_archive_sha256" ]; then
+  prepared_archive_snapshot="$(mktemp "/tmp/${release_name}.prepared-release.XXXXXX")"
+  cp -- "$remote_archive" "$prepared_archive_snapshot"
+  chmod 0600 "$prepared_archive_snapshot"
+  actual_archive_sha256="$(sha256sum < "$prepared_archive_snapshot")"
+  if [ "${actual_archive_sha256%% *}" != "$prepared_archive_sha256" ]; then
+    echo "uploaded prepared release archive SHA-256 mismatch" >&2
+    exit 65
+  fi
+  archive_for_extraction="$prepared_archive_snapshot"
+fi
 reader_env_path="$(dirname "$env_path")/quotemux-public-reader.env"
 publisher_env_path="$(dirname "$env_path")/quotemux-futures-partial-publisher.env"
 release_root="$remote_root/releases/$release_name"
@@ -195,14 +330,13 @@ if expected and str(value.get("version", value.get("release", ""))) != expected:
 ' "$expected_release"
 }
 restart_on_exit() {
+  cleanup_upload_files || true
   restore_peer_runtime_access || true
   if [ -n "$migration_stage" ]; then sudo -n rm -rf "$migration_stage" || true; fi
   if [ -n "$publisher_target_stage" ]; then sudo -n rm -f "$publisher_target_stage" || true; fi
   if [ -n "$reader_target_stage" ]; then sudo -n rm -f "$reader_target_stage" || true; fi
   if [ "$catalog_recovery_started" = 1 ]; then
     sudo -n systemctl stop "$service_name.service" >/dev/null 2>&1 || true
-    rm -f "$remote_archive" || true
-    if [ -n "$stock_catalog_bundle" ]; then rm -f "$stock_catalog_bundle" || true; fi
     echo "stock catalog recovery started; refusing incompatible legacy rollback and keeping MarketHub stopped" >&2
     return
   fi
@@ -228,7 +362,21 @@ trap restart_on_exit EXIT
 
 test -f "$env_path"
 mkdir -p "$release_root" "$runtime_root"
-tar --no-same-owner -xzf "$remote_archive" -C "$release_root"
+if [ -n "$prepared_archive_sha256" ]; then
+  python3 - "$archive_for_extraction" "$prepared_archive_sha256" <<'PY' | tar --no-same-owner -xzf - -C "$release_root"
+from hashlib import sha256
+from pathlib import Path
+import sys
+
+archive = Path(sys.argv[1]).read_bytes()
+if sha256(archive).hexdigest() != sys.argv[2]:
+    print("prepared archive changed before extraction", file=sys.stderr)
+    raise SystemExit(65)
+sys.stdout.buffer.write(archive)
+PY
+else
+  tar --no-same-owner -xzf "$archive_for_extraction" -C "$release_root"
+fi
 printf '{"market_hub_commit":"%s","quote_mux_commit":"%s","quote_mux_packages_commit":"%s"}\n' "$market_hub_commit" "$quote_mux_commit" "$quote_mux_packages_commit" > "$release_root/release-inputs.json"
 find "$release_root/MarketHub" -type f -name '*.sh' -exec chmod 0755 {} +
 rm -rf "$release_root/QuoteMux_Packages/quotemux_packages.egg-info" "$release_root/QuoteMux_Packages/build"
@@ -920,8 +1068,8 @@ RECOVERY_TIMER
     sudo -n systemctl enable --now markethub-live-bar-recovery.timer
     current_switched=0
     trap - EXIT
-    rm -f "$remote_archive" /tmp/markethub-service /tmp/markethub-live-bar-recovery.service /tmp/markethub-live-bar-recovery.timer
-    if [ -n "$stock_catalog_bundle" ]; then rm -f "$stock_catalog_bundle"; fi
+    cleanup_upload_files
+    rm -f /tmp/markethub-service /tmp/markethub-live-bar-recovery.service /tmp/markethub-live-bar-recovery.timer
     exit 0
   fi
   sleep 2
@@ -935,9 +1083,24 @@ exit 1
 '@
 $encodedRemoteScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteScript.Replace("`r", "")))
 $captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }
-$encodedRemoteScript | ssh $HostName "base64 --decode --ignore-garbage | bash -s -- '$RemoteRoot' '$releaseName' '$remoteArchive' '$RemoteRuntimeRoot' '$RemoteEnvPath' '$ServiceName' '$ServiceUser' '$HealthUrl' '$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit' '$PrivilegedMigrationMode' '$PrivilegedMigrationEnvPath' '$CaptureDrainTimeoutSeconds' '$CaptureDrainRetrySeconds' '$captureDrainServiceStopFlag' '$ReusePackageVenvRoot' '$remoteStockCatalogBundle' '$StockCatalogRunKey' '$stockCatalogDirtyBase64'"
-if ($LASTEXITCODE -ne 0) {
-    throw "远端发布失败"
+try {
+    $remoteArguments = @(
+        $RemoteRoot, $releaseName, $remoteArchive, $RemoteRuntimeRoot, $RemoteEnvPath, $ServiceName,
+        $ServiceUser, $HealthUrl, $marketHubCommit, $quoteMuxCommit, $quoteMuxPackagesCommit,
+        $PrivilegedMigrationMode, $PrivilegedMigrationEnvPath, $CaptureDrainTimeoutSeconds,
+        $CaptureDrainRetrySeconds, $captureDrainServiceStopFlag, $ReusePackageVenvRoot,
+        $remoteStockCatalogBundle, $StockCatalogRunKey, $stockCatalogDirtyBase64, $PreparedReleaseArchiveSha256
+    ) | ForEach-Object { ConvertTo-ShellArgument $_ }
+    $remotePipeline = 'base64 --decode --ignore-garbage | bash -s -- ' + ($remoteArguments -join ' ')
+    $remoteLauncher = "bash -o pipefail -c '" + $remotePipeline.Replace("'", "'\''") + "'"
+    $encodedRemoteScript | ssh $HostName $remoteLauncher
+    if ($LASTEXITCODE -ne 0) {
+        throw "远端发布失败"
+    }
+}
+catch {
+    Clear-RemoteUpload @($remoteArchive, $remoteStockCatalogBundle)
+    throw
 }
 # 服务重启后允许短暂启动窗口，健康检查固定在远端执行，避免本机解析或转发时序造成误报。
 Invoke-NativeCommand -FilePath "ssh" -Arguments @($HostName, "curl -fsS --retry 20 --retry-delay 2 --retry-connrefused '$HealthUrl'")
