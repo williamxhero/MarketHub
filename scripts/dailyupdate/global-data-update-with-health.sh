@@ -119,6 +119,12 @@ run_once() {
         return 64
     fi
     if [ -e "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ] || [ -L "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ]; then
+        if MARKETHUB_DUE_CAPTURE_PENDING_PATH="$MARKETHUB_DUE_CAPTURE_PENDING_PATH" \
+            MARKETHUB_GLOBAL_UPDATE_LOCK_FD="$MARKETHUB_GLOBAL_UPDATE_LOCK_FD" \
+            bash "$SCRIPT_DIR/global-data-update.sh" --recover-due-owner; then
+            log "global_update_capture_outcome=recovered retry_semantics=next_timer"
+            return 75
+        fi
         log "global_update_capture_outcome=blocked reason=previous_due_owner_unknown path=$MARKETHUB_DUE_CAPTURE_PENDING_PATH retry_semantics=operator"
         return 75
     fi
