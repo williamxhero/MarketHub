@@ -120,6 +120,7 @@ run_once() {
     fi
     if [ -e "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ] || [ -L "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ]; then
         if MARKETHUB_DUE_CAPTURE_PENDING_PATH="$MARKETHUB_DUE_CAPTURE_PENDING_PATH" \
+            MARKETHUB_GLOBAL_UPDATE_LOCK_PATH="$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH" \
             MARKETHUB_GLOBAL_UPDATE_LOCK_FD="$MARKETHUB_GLOBAL_UPDATE_LOCK_FD" \
             bash "$SCRIPT_DIR/global-data-update.sh" --recover-due-owner; then
             log "global_update_capture_outcome=recovered retry_semantics=next_timer"

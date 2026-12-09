@@ -208,11 +208,20 @@ complete_due_owner() (
 recover_due_owner() {
     local owner
     local response_digest
+    local lock_probe_fd
     if ! [[ "${MARKETHUB_GLOBAL_UPDATE_LOCK_FD:-}" =~ ^[0-9]+$ ]] ||
-        ! flock -n "$MARKETHUB_GLOBAL_UPDATE_LOCK_FD"; then
+        ! [ "/proc/self/fd/$MARKETHUB_GLOBAL_UPDATE_LOCK_FD" -ef "${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$RUNTIME_ROOT/locks/global-data-update.lock}" ] ||
+        ! exec {lock_probe_fd}<"${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$RUNTIME_ROOT/locks/global-data-update.lock}"; then
         log "capture_event=due_owner_recovery_blocked reason=global_update_lock_not_held"
         return 75
     fi
+    if flock -n "$lock_probe_fd"; then
+        flock -u "$lock_probe_fd" || true
+        exec {lock_probe_fd}<&-
+        log "capture_event=due_owner_recovery_blocked reason=global_update_lock_not_held"
+        return 75
+    fi
+    exec {lock_probe_fd}<&-
     if [ ! -f "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ] ||
         [ -L "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ]; then
         return 75
