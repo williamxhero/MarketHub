@@ -15,6 +15,7 @@ MARKETHUB_HOST="${MARKETHUB_HOST:-127.0.0.1}"
 MARKETHUB_PORT="${MARKETHUB_PORT:-8803}"
 MARKETHUB_BASE_URL="${MARKETHUB_BASE_URL:-http://${MARKETHUB_HOST/0.0.0.0/127.0.0.1}:$MARKETHUB_PORT}"
 MARKETHUB_PYTHON="${MARKETHUB_PYTHON:-$RUNTIME_ROOT/.venv/bin/python}"
+MARKETHUB_GLOBAL_UPDATE_LOCK_PATH="${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$RUNTIME_ROOT/locks/global-data-update.lock}"
 # This script is also used by schedules that do not gate a publication.  Those
 # schedules must enqueue due work instead of holding their systemd unit open
 # while unrelated historical backlog is replayed.
@@ -208,20 +209,6 @@ complete_due_owner() (
 recover_due_owner() {
     local owner
     local response_digest
-    local lock_probe_fd
-    if ! [[ "${MARKETHUB_GLOBAL_UPDATE_LOCK_FD:-}" =~ ^[0-9]+$ ]] ||
-        ! [ "/proc/self/fd/$MARKETHUB_GLOBAL_UPDATE_LOCK_FD" -ef "${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$RUNTIME_ROOT/locks/global-data-update.lock}" ] ||
-        ! exec {lock_probe_fd}<"${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$RUNTIME_ROOT/locks/global-data-update.lock}"; then
-        log "capture_event=due_owner_recovery_blocked reason=global_update_lock_not_held"
-        return 75
-    fi
-    if flock -n "$lock_probe_fd"; then
-        flock -u "$lock_probe_fd" || true
-        exec {lock_probe_fd}<&-
-        log "capture_event=due_owner_recovery_blocked reason=global_update_lock_not_held"
-        return 75
-    fi
-    exec {lock_probe_fd}<&-
     if [ ! -f "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ] ||
         [ -L "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ]; then
         return 75
@@ -256,9 +243,17 @@ main() {
     log "完成每日数据更新 result=$RESULT_PATH"
 }
 
-if [ "${1:-}" = "--recover-due-owner" ]; then
-    recover_due_owner
-else
-    mkdir -p "$LOG_ROOT"
-    main 2>&1 | tee -a "$LOG_PATH"
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    if [ "${1:-}" = "--recover-due-owner" ]; then
+        mkdir -p "$(dirname "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH")"
+        exec {recovery_lock_fd}>"$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH"
+        if ! flock -n "$recovery_lock_fd"; then
+            log "capture_event=due_owner_recovery_blocked reason=global_update_lock_busy"
+            exit 75
+        fi
+        recover_due_owner
+    else
+        mkdir -p "$LOG_ROOT"
+        main 2>&1 | tee -a "$LOG_PATH"
+    fi
 fi
