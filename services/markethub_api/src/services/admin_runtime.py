@@ -1467,11 +1467,10 @@ def _datetime_from_value(value: object) -> datetime:
 def _serialize_datetime(value: object) -> str:
     if value is None:
         return ''
-    if pd.isna(value):
+    timestamp = pd.Timestamp(value)
+    if pd.isna(timestamp):
         return ''
-    if isinstance(value, datetime):
-        return value.strftime('%Y-%m-%d %H:%M:%S')
-    return pd.Timestamp(value).strftime('%Y-%m-%d %H:%M:%S')
+    return timestamp.strftime('%Y-%m-%d %H:%M:%S')
 
 
 def _ensure_warmup_schema() -> bool:
