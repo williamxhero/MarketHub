@@ -13,7 +13,7 @@ dependencies = [
     "pandas==2.3.3",
     "psycopg[binary]==3.3.3",
     "pyarrow==21.0.0",
-    "quotemux @ git+https://github.com/williamxhero/QuoteMux.git@6cd07140293964818034caf95ddcb5c8e1b72d6e",
+    "quotemux @ git+https://github.com/williamxhero/QuoteMux.git@48c325441a32e17b24031cfdda62da7aa87394d6",
     "uvicorn[standard]==0.35.0",
 ]
 
