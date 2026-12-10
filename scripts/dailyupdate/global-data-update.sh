@@ -178,6 +178,8 @@ if isinstance(payload, dict):
     print(f"capture_event=due_enqueued accepted=true detail={json.dumps(payload, ensure_ascii=False, sort_keys=True)}")
 elif isinstance(payload, list):
     if require_success:
+        if not payload:
+            raise SystemExit("同步到期采集没有运行项")
         failed = [
             f"{item.get('capability_id', '')}:{item.get('status', '')}" if isinstance(item, dict) else "invalid_result"
             for item in payload
