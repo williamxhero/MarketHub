@@ -122,13 +122,11 @@ $stagingRoot = Join-Path $temporaryRoot "$releaseName-source-$([guid]::NewGuid()
 $stagingRoot = (New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop).FullName
 $archiveSnapshotPath = ""
 $archiveSnapshotStream = $null
+$bundleSnapshotStream = $null
+$stagedCatalogBundle = ""
 $snapshotReady = $false
-$archivePath = Join-Path $temporaryRoot "$releaseName.tgz"
-$referenceArchive = $archivePath
-if ($preparedArchivePath) {
-    $archivePath = $preparedArchivePath
-    $referenceArchive = Join-Path $stagingRoot "pinned-release.tgz"
-}
+$referenceArchive = Join-Path $stagingRoot "pinned-release.tgz"
+$archivePath = $referenceArchive
 try {
     foreach ($source in @(
         @{ Path = $marketHubRoot; Commit = $marketHubCommit; Name = "MarketHub" },
@@ -179,14 +177,45 @@ try {
             throw "Prepared release archive SHA-256 differs from the approved digest"
         }
         Invoke-NativeCommand -FilePath "python" -Arguments @(
-            (Join-Path $PSScriptRoot "verify_release_archive.py"), $referenceArchive, $archiveSnapshotPath
+            "-I", "-B", (Join-Path $stagingRoot "MarketHub/scripts/local/verify_release_archive.py"),
+            $referenceArchive, $archiveSnapshotPath
         )
         $archivePath = $archiveSnapshotPath
-        $snapshotReady = $true
     }
+    if ($stockCatalogBundlePath) {
+        $stagedCatalogBundle = Join-Path $stagingRoot "stock-catalog-authority.json"
+        [System.IO.File]::Copy($stockCatalogBundlePath, $stagedCatalogBundle)
+        $bundleSnapshotStream = [System.IO.File]::Open(
+            $stagedCatalogBundle,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read
+        )
+        $releaseInputs = [ordered]@{
+            market_hub_commit = $marketHubCommit
+            quote_mux_commit = $quoteMuxCommit
+            quote_mux_packages_commit = $quoteMuxPackagesCommit
+        }
+        [System.IO.File]::WriteAllText(
+            (Join-Path $stagingRoot "release-inputs.json"),
+            (ConvertTo-Json -Compress -InputObject $releaseInputs),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        Invoke-NativeCommand -FilePath "python" -Arguments @(
+            "-I", "-B", (Join-Path $stagingRoot "MarketHub/scripts/local/verify_release_archive.py"),
+            "--check-stock-catalog-release",
+            (Join-Path $stagingRoot "MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py"),
+            $stagedCatalogBundle, $marketHubCommit, $quoteMuxCommit, $quoteMuxPackagesCommit,
+            $archivePath
+        )
+    }
+    $snapshotReady = $true
 }
 finally {
     if (-not $snapshotReady) {
+        if ($null -ne $bundleSnapshotStream) {
+            $bundleSnapshotStream.Dispose()
+        }
         if ($null -ne $archiveSnapshotStream) {
             $archiveSnapshotStream.Dispose()
             $archiveSnapshotStream = $null
@@ -206,9 +235,9 @@ try {
 
     $remoteArchive = "/tmp/$releaseName.tgz"
     Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
-    if (-not [string]::IsNullOrWhiteSpace($stockCatalogBundlePath)) {
+    if ($stagedCatalogBundle) {
         $remoteStockCatalogBundle = "/tmp/$releaseName-stock-catalog-authority.json"
-        Invoke-NativeCommand -FilePath "scp" -Arguments @($stockCatalogBundlePath, ($HostName + ':' + $remoteStockCatalogBundle))
+        Invoke-NativeCommand -FilePath "scp" -Arguments @($stagedCatalogBundle, ($HostName + ':' + $remoteStockCatalogBundle))
     }
 }
 catch {
@@ -217,6 +246,9 @@ catch {
 }
 finally {
     try {
+        if ($null -ne $bundleSnapshotStream) {
+            $bundleSnapshotStream.Dispose()
+        }
         if ($null -ne $archiveSnapshotStream) {
             $archiveSnapshotStream.Dispose()
         }

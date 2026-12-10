@@ -5,10 +5,12 @@ import ast
 from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
+import runpy
 import tarfile
 
 
 ALLOWED_PAX_HEADERS = {"path", "mtime", "atime", "ctime"}
+CATALOG_CONTROLLER = "MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py"
 
 
 def archive_inventory(path: Path) -> dict[str, tuple[bytes, int, str]]:
@@ -138,17 +140,62 @@ def require_stock_backfill_dependencies(path: Path) -> None:
         check_stock_backfill_dependencies(archive)
 
 
+def require_catalog_release_inputs(
+    archive_path: Path,
+    controller_path: Path,
+    bundle_path: Path,
+    market_hub_commit: str,
+    quote_mux_commit: str,
+    quote_mux_packages_commit: str,
+) -> None:
+    controller_bytes = controller_path.read_bytes()
+    with tarfile.open(archive_path, "r:gz") as archive:
+        inventory_members(archive)
+        if _archive_file(archive, CATALOG_CONTROLLER) != controller_bytes:
+            raise ValueError("stock catalog controller differs from the pinned Git input")
+        check_stock_backfill_dependencies(archive)
+
+    controller = runpy.run_path(str(controller_path))
+    try:
+        bundle = controller["_load_bundle"](bundle_path)
+        captured = bundle.get("release_inputs")
+        if not isinstance(captured, dict) or set(captured) != controller["RELEASE_INPUT_KEYS"]:
+            raise ValueError("authority bundle release inputs are missing or malformed")
+        controller["_validate_release_inputs"](
+            argparse.Namespace(
+                action="preflight",
+                release_inputs=bundle_path.with_name("release-inputs.json"),
+                expected_market_hub_commit=market_hub_commit,
+                expected_quote_mux_commit=quote_mux_commit,
+                expected_quote_mux_packages_commit=quote_mux_packages_commit,
+            ),
+            expected_release_inputs=captured,
+        )
+    except controller["NoGo"] as exc:
+        raise ValueError(exc.reason) from exc
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("prepared", type=Path, nargs="?")
     parser.add_argument("--check-stock-backfill-dependencies", action="store_true")
+    parser.add_argument("--check-stock-catalog-release", nargs=5, metavar=(
+        "CONTROLLER", "BUNDLE", "MARKETHUB_COMMIT", "QUOTEMUX_COMMIT", "PACKAGES_COMMIT",
+    ))
     args = parser.parse_args()
-    if args.check_stock_backfill_dependencies and args.prepared is not None:
+    if args.check_stock_backfill_dependencies and args.check_stock_catalog_release:
+        parser.error("choose one release check")
+    single_archive = args.check_stock_backfill_dependencies or args.check_stock_catalog_release
+    if single_archive and args.prepared is not None:
         parser.error("supply one archive when checking stock backfill dependencies")
-    if not args.check_stock_backfill_dependencies and args.prepared is None:
+    if not single_archive and args.prepared is None:
         parser.error("supply both the reference and prepared archives")
     try:
+        if args.check_stock_catalog_release:
+            controller, bundle, *commits = args.check_stock_catalog_release
+            require_catalog_release_inputs(args.reference, Path(controller), Path(bundle), *commits)
+            return
         if args.check_stock_backfill_dependencies:
             require_stock_backfill_dependencies(args.reference)
             return
