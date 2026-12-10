@@ -358,6 +358,24 @@ async def api_admin_run_capture(capability_id: str) -> dict[str, object]:
     return await anyio.to_thread.run_sync(admin_runtime.run_capture, capability_id)
 
 
+@router.post("/api/admin/capture-runs/{capability_id}/resume")
+async def api_admin_resume_capture_checkpoint(
+    capability_id: str,
+    source_run_id: int = Query(..., ge=1),
+) -> dict[str, object]:
+    try:
+        return await anyio.to_thread.run_sync(
+            admin_runtime.resume_capture_checkpoint,
+            capability_id,
+            source_run_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "CAPTURE_CHECKPOINT_NOT_RESUMABLE", "message": str(exc)},
+        ) from exc
+
+
 @router.post("/api/admin/futures/coverage-backfill")
 async def api_admin_resume_future_1m_coverage_backfill(
     max_groups: int = Query(8, ge=1, le=100),

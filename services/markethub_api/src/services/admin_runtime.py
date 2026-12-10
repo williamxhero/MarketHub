@@ -1254,6 +1254,20 @@ def run_capture(capability_id: str) -> dict[str, object]:
     return result
 
 
+
+
+def resume_capture_checkpoint(capability_id: str, source_run_id: int) -> dict[str, object]:
+    capture_admin = _capture_admin()
+    root_capability_id = get_capability_config_root(capability_id)
+    result = run_with_memory_log(
+        "capture.resume_checkpoint",
+        {"capability_id": root_capability_id, "source_run_id": source_run_id},
+        lambda: capture_admin.resume_capture_checkpoint(root_capability_id, source_run_id),
+    )
+    _finalize_capture_read_models((result,))
+    return result
+
+
 def resume_future_1m_coverage_backfill(
     max_groups: int = 8,
     statement_timeout_seconds: int = 120,

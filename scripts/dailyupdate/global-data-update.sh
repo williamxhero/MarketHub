@@ -20,6 +20,7 @@ MARKETHUB_GLOBAL_UPDATE_LOCK_PATH="${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$RUNTIME
 # schedules must enqueue due work instead of holding their systemd unit open
 # while unrelated historical backlog is replayed.
 MARKETHUB_CAPTURE_ENDPOINT="${MARKETHUB_CAPTURE_ENDPOINT:-/api/admin/capture/run-due-async}"
+MARKETHUB_CHECKPOINT_RESUME_ENDPOINT="${MARKETHUB_CHECKPOINT_RESUME_ENDPOINT:-/api/admin/capture-runs/concepts.members/resume}"
 MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES="${MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES:-}"
 MARKETHUB_REQUIRED_CAPTURE_RETRIES="${MARKETHUB_REQUIRED_CAPTURE_RETRIES:-12}"
 MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS="${MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS:-300}"
@@ -245,7 +246,113 @@ main() {
     log "完成每日数据更新 result=$RESULT_PATH"
 }
 
+resume_capture_checkpoint() {
+    local capability_id="${1:-}"
+    local source_run_id="${2:-}"
+    local response_path="${3:-}"
+    local status=0
+    local marker_digest
+    if [ -z "$capability_id" ] || [ -z "$source_run_id" ] || [ -z "$response_path" ] ||
+        ! [[ "$source_run_id" =~ ^[1-9][0-9]*$ ]]; then
+        log "capture_event=checkpoint_resume_rejected reason=invalid_arguments"
+        return 64
+    fi
+    if [ "$capability_id" != "concepts.members" ]; then
+        log "capture_event=checkpoint_resume_rejected reason=unsupported_capability capability_id=$capability_id"
+        return 64
+    fi
+    if [ -L "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ] || [ ! -f "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ]; then
+        log "capture_event=checkpoint_resume_rejected reason=due_owner_marker_missing_or_invalid"
+        return 75
+    fi
+    marker_digest=$(sha256sum < "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" | cut -d ' ' -f 1) || return 75
+    mkdir -p "$(dirname "$response_path")"
+    if [ -e "$response_path" ] || [ -L "$response_path" ] ||
+        [ -e "${response_path}.sha256" ] || [ -L "${response_path}.sha256" ] ||
+        [ -e "${response_path}.http-status" ] || [ -L "${response_path}.http-status" ]; then
+        log "capture_event=checkpoint_resume_rejected reason=response_path_already_exists path=$response_path"
+        return 73
+    fi
+    local temporary_path
+    temporary_path=$(mktemp "$(dirname "$response_path")/.checkpoint-resume.XXXXXXXX") || return 1
+    local response_http_status=""
+    log "capture_event=checkpoint_resume_started capability_id=$capability_id source_run_id=$source_run_id"
+    if response_http_status=$(curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time "${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-3600}" \
+        -X POST "$MARKETHUB_BASE_URL$MARKETHUB_CHECKPOINT_RESUME_ENDPOINT?source_run_id=$source_run_id" \
+        -o "$temporary_path" --write-out '%{http_code}'); then
+        :
+    else
+        status=$?
+        local http_status_path="${response_path}.http-status"
+        printf '%s\n' "$response_http_status" > "$http_status_path"
+        if [ -s "$temporary_path" ]; then
+            mv -T -- "$temporary_path" "$response_path"
+            local failed_digest_path="${response_path}.sha256"
+            local failed_digest_temporary_path
+            failed_digest_temporary_path=$(mktemp "$(dirname "$failed_digest_path")/.checkpoint-resume-digest.XXXXXXXX") || return 1
+            sha256sum < "$response_path" > "$failed_digest_temporary_path"
+            mv -T -- "$failed_digest_temporary_path" "$failed_digest_path"
+            log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=curl_exit_$status http_status=$response_http_status response=$response_path digest=$failed_digest_path"
+        else
+            rm -f -- "$temporary_path"
+            log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=curl_exit_$status http_status=$response_http_status"
+        fi
+        return "$status"
+    fi
+    mv -T -- "$temporary_path" "$response_path"
+    local digest_path="${response_path}.sha256"
+    local http_status_path="${response_path}.http-status"
+    printf '%s\n' "$response_http_status" > "$http_status_path"
+    local digest_temporary_path
+    digest_temporary_path=$(mktemp "$(dirname "$digest_path")/.checkpoint-resume-digest.XXXXXXXX") || return 1
+    sha256sum < "$response_path" > "$digest_temporary_path"
+    mv -T -- "$digest_temporary_path" "$digest_path"
+    if [ -L "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ] || [ ! -f "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ] ||
+        [ "$(sha256sum < "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" | cut -d ' ' -f 1)" != "$marker_digest" ]; then
+        log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=due_owner_marker_changed response=$response_path digest=$digest_path"
+        return 75
+    fi
+    if "$MARKETHUB_PYTHON" - "$response_path" "$capability_id" "$source_run_id" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(payload, dict):
+    raise SystemExit("checkpoint resume response is not an object")
+detail = payload.get("detail_json")
+detail = detail if isinstance(detail, dict) else {}
+source_run_id = payload.get("source_run_id", detail.get("source_run_id", detail.get("resume_source_run_id")))
+if payload.get("capability_id") != sys.argv[2] or source_run_id != int(sys.argv[3]):
+    raise SystemExit("checkpoint resume response identity mismatch")
+if payload.get("status") not in {"partial", "success"}:
+    raise SystemExit(f"checkpoint resume returned non-terminal status: {payload}")
+PY
+    then
+        :
+    else
+        status=$?
+        log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=invalid_response response=$response_path digest=$digest_path"
+        return "$status"
+    fi
+    log "capture_event=checkpoint_resume_completed capability_id=$capability_id source_run_id=$source_run_id response=$response_path digest=$digest_path marker_unchanged=true"
+}
+
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    if [ "${1:-}" = "--resume-capture-checkpoint" ]; then
+        if [ "$#" -ne 4 ]; then
+            log "capture_event=checkpoint_resume_rejected reason=invalid_arguments"
+            exit 64
+        fi
+        mkdir -p "$(dirname "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH")"
+        exec {resume_lock_fd}>"$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH"
+        if ! flock -n "$resume_lock_fd"; then
+            log "capture_event=checkpoint_resume_blocked reason=global_update_lock_busy"
+            exit 75
+        fi
+        resume_capture_checkpoint "$2" "$3" "$4"
+        exit $?
+    fi
     if [ "${1:-}" = "--recover-due-owner" ]; then
         mkdir -p "$(dirname "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH")"
         exec {recovery_lock_fd}>"$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH"
