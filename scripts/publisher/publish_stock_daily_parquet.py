@@ -21,6 +21,7 @@ from services.daily_coverage_read_model import (
     inspect_stock_daily_day,
     mark_stock_daily_publication_online,
 )
+from services.dataset_versions import STOCK_DAILY_SCOPE, dataset_version_from_state, has_current_stock_daily_scope
 from services.market_data_version import current_market_data_version
 
 try:
@@ -110,7 +111,7 @@ with bounds as not materialized (
 ), catalog as materialized (
     select distinct on (code) market,code,listed_date,delisted_date
     from ref.stock
-    where code<>'000000'
+    where market in ('SHSE','SZSE') and code<>'000000'
       and not (identity_status='provisional' and exists (
           select 1 from recovery_provisional recovered
           where recovered.market=ref.stock.market and recovered.code=ref.stock.code
@@ -124,31 +125,22 @@ with bounds as not materialized (
     select distinct scope.trade_date,stock.market,stock.code
     from reviewed_scope scope
     cross join lateral jsonb_to_recordset(scope.expected_priced) as stock(market text, code text)
+    where stock.market in ('SHSE','SZSE')
 )
 """
 
 _COVERAGE_SQL = _PUBLICATION_SCOPE_SQL + """
 , universe as materialized (
     select market,code,
-           case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
+           listed_date,
            delisted_date
     from catalog cross join bounds
-    where (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < bounds.end_exclusive
+    where listed_date < bounds.end_exclusive
       and (delisted_date is null or delisted_date > bounds.first)
-      and (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < coalesce(delisted_date,date 'infinity')
+      and listed_date < coalesce(delisted_date,date 'infinity')
       and (
         (market='SHSE' and left(code,1)='6')
         or (market='SZSE' and left(code,1) in ('0','3'))
-        or (
-            market='BJSE'
-            and (
-                (left(code,3)='920' and listed_date >= date '2024-04-22')
-                or exists (
-                    select 1 from ref.stock_code_migration migration
-                    where migration.old_market='BJSE' and migration.old_code=catalog.code
-                )
-            )
-        )
       )
 ), open_dates as materialized (
     select trade_date from ref.trade_calendar cross join bounds
@@ -181,21 +173,16 @@ group by u.market,u.code order by u.market,u.code
 """
 
 _BARS_SQL = _PUBLICATION_SCOPE_SQL + """
-, bar_catalog as (
-    select market,code,
-           case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
-           delisted_date
-    from catalog
-)
 select b.market,b.code,b.trade_date,b.open,b.high,b.low,b.close,b.volume,b.amount,
        coalesce(b.is_suspended,false) as is_suspended,coalesce(b.is_st,false) as is_st,
        b.pre_close,b.change,b.pct_chg,b.adj_factor,b.loaded_at
 from fact.stock_daily_1d b
 cross join bounds
-left join bar_catalog s on s.market=b.market and s.code=b.code
+left join catalog s on s.market=b.market and s.code=b.code
 left join reviewed_scope scope on scope.trade_date=b.trade_date
 left join reviewed_priced priced on priced.trade_date=b.trade_date and priced.market=b.market and priced.code=b.code
-where b.trade_date >= bounds.first and b.trade_date < bounds.end_exclusive
+where b.market in ('SHSE','SZSE')
+  and b.trade_date >= bounds.first and b.trade_date < bounds.end_exclusive
   and (
     (scope.trade_date is not null and priced.code is not null and not coalesce(b.is_suspended,false))
     or (
@@ -203,16 +190,6 @@ where b.trade_date >= bounds.first and b.trade_date < bounds.end_exclusive
         and (
             (b.market='SHSE' and left(b.code,1)='6')
             or (b.market='SZSE' and left(b.code,1) in ('0','3'))
-            or (
-                b.market='BJSE'
-                and (
-                    (left(b.code,3)='920' and s.listed_date >= date '2024-04-22')
-                    or exists (
-                        select 1 from ref.stock_code_migration migration
-                        where migration.old_market='BJSE' and migration.old_code=b.code
-                    )
-                )
-            )
         )
         and (s.listed_date is null or s.listed_date<=b.trade_date)
         and (s.delisted_date is null or b.trade_date<s.delisted_date)
@@ -303,14 +280,7 @@ def _publication_lock() -> Iterator[None]:
 
 
 def _version(dataset_id: str, baseline_id: str, generation: int) -> str:
-    payload = {
-        "contract": "markethub-dataset-v1",
-        "dataset_id": dataset_id,
-        "baseline_id": baseline_id,
-        "generation": generation,
-    }
-    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
-    return f"mhd-v1-{hashlib.sha256(encoded).hexdigest()}"
+    return dataset_version_from_state(dataset_id, baseline_id, generation)
 
 
 def _dataset_state(connection: psycopg.Connection[Any]) -> tuple[str, int, str]:
@@ -379,6 +349,7 @@ def _read_published_manifest(
     if (
         manifest.get("dataset_id") != DATASET_ID
         or manifest.get("dataset_version") != dataset_version
+        or not has_current_stock_daily_scope(manifest)
     ):
         raise RuntimeError(f"published manifest identity mismatch: {path}")
     return manifest
@@ -422,6 +393,8 @@ def _verify_existing_publication(
     here catches an incorrectly unchanged generation and fails closed instead of
     silently advertising a stale or modified frozen publication.
     """
+    if not has_current_stock_daily_scope(manifest):
+        raise RuntimeError("existing publication market scope differs from SHSE/SZSE")
     expected_range = {"start": first.isoformat(), "end": last.isoformat()}
     if manifest.get("range") != expected_range:
         raise RuntimeError(
@@ -677,6 +650,7 @@ def _staged_month(
     ]
     if (
         not isinstance(receipt, dict)
+        or receipt.get("market_scope") != STOCK_DAILY_SCOPE
         or receipt.get("partition_key") != partition_key(month_start, month_end)
         or receipt.get("files") != [item["sha256"] for item in files]
     ):
@@ -766,6 +740,38 @@ def _verify_reviewed_days(snapshot: psycopg.Connection[Any]) -> set[date]:
     return dates
 
 
+def _scoped_reusable_partitions(parent: Path, dataset_version: str) -> list[dict[str, Any]]:
+    # Discovery verifies file digests. Also verify each source publication as a
+    # whole so a lone scope tag cannot make a mixed manifest eligible for reuse.
+    checked: dict[Path, bool] = {}
+    reusable = []
+    for item in discover_reusable_partitions(parent, dataset_version):
+        if item.get("market_scope") != STOCK_DAILY_SCOPE:
+            continue
+        root = Path(item["root"])
+        if root not in checked:
+            try:
+                _read_published_manifest(root / "manifest.json", root.name)
+            except RuntimeError:
+                checked[root] = False
+            else:
+                checked[root] = True
+        if checked[root]:
+            reusable.append(item)
+    return reusable
+
+
+def _require_available_mapping(snapshot: psycopg.Connection[Any], dataset_version: str, market_version: str) -> None:
+    # Market tokens are immutable. An occupied token may still point at the previous scope.
+    mapping = snapshot.execute(
+        "select dataset_version from audit.dataset_version_publication "
+        "where dataset_id=%s and market_data_version=%s",
+        (DATASET_ID, market_version),
+    ).fetchone()
+    if mapping is not None and mapping["dataset_version"] != dataset_version:
+        raise RuntimeError("market version already bound to another dataset; advance the market version before publication")
+
+
 def _publish_locked(
     export_root: Path,
     compression: str,
@@ -775,13 +781,18 @@ def _publish_locked(
     start: date | None = None,
     end: date | None = None,
 ) -> dict[str, object]:
+    # Bounded CLI exports never bind the public market token.
+    full_publication = start is None and end is None
+    if full_publication:
+        with _connect() as probe:
+            probe.execute("set transaction isolation level repeatable read read only")
+            _require_available_mapping(probe, _dataset_state(probe)[2], _market_version(probe))
     coverage_state = ensure_current_stock_daily_coverage()
     if not bool(coverage_state.get("complete", False)):
         raise RuntimeError(f"stock daily coverage is incomplete: {coverage_state}")
     export_root = export_root.resolve()
     parent = export_root / DATASET_ID
     staging_parent = parent / ".staging"
-    staging_parent.mkdir(parents=True, exist_ok=True)
     with _connect() as snapshot:
         snapshot.execute("set transaction isolation level repeatable read read only")
         _baseline, generation, dataset_version = _dataset_state(snapshot)
@@ -792,7 +803,8 @@ def _publish_locked(
             )
         with snapshot.cursor() as cursor:
             cursor.execute(
-                "select min(trade_date) as first,max(trade_date) as last from fact.stock_daily_1d"
+                "select min(trade_date) as first,max(trade_date) as last from fact.stock_daily_1d "
+                "where market in ('SHSE','SZSE')"
             )
             bounds = cursor.fetchone()
         if bounds is None or bounds["first"] is None or bounds["last"] is None:
@@ -803,9 +815,9 @@ def _publish_locked(
         if first > last:
             raise RuntimeError(f"empty publication range: {first}..{last}")
         reviewed_days = _verify_reviewed_days(snapshot)
-        # A deployment may publish its complete supported history from a configured
-        # date. Explicit CLI bounds always produce a separate local export.
-        full_publication = start is None and end is None
+        if full_publication:
+            _require_available_mapping(snapshot, dataset_version, market_version_start)
+        staging_parent.mkdir(parents=True, exist_ok=True)
         scope_id = "full"
         final_root = parent / dataset_version
         if not full_publication:
@@ -837,7 +849,7 @@ def _publish_locked(
         staging, completed_months = _resume_staging(
             staging_parent, dataset_version, first, last, reviewed_days, scope_id
         )
-        reusable = discover_reusable_partitions(parent, dataset_version)
+        reusable = _scoped_reusable_partitions(parent, dataset_version)
         files: list[dict[str, object]] = []
         partitions: list[dict[str, object]] = []
         publication_stats = {
@@ -872,6 +884,7 @@ def _publish_locked(
                             "partition_key": partition_key(month_start, month_end),
                             "schema_version": PARTITION_SCHEMA_VERSION,
                             "source_identity_version": PARTITION_SOURCE_IDENTITY_VERSION,
+                            "market_scope": STOCK_DAILY_SCOPE,
                             "status": "frozen",
                             "rows": source_rows,
                             "source_sha256": source_sha,
@@ -1008,6 +1021,7 @@ def _publish_locked(
                     )
                 receipt_path.write_text(
                     json.dumps({
+                        "market_scope": STOCK_DAILY_SCOPE,
                         "partition_key": partition_key(month_start, month_end),
                         "source_sha256": source_sha,
                         "coverage_sha256": coverage_sha,
@@ -1023,6 +1037,7 @@ def _publish_locked(
                         "partition_key": partition_key(month_start, month_end),
                         "schema_version": PARTITION_SCHEMA_VERSION,
                         "source_identity_version": PARTITION_SOURCE_IDENTITY_VERSION,
+                        "market_scope": STOCK_DAILY_SCOPE,
                         "status": "frozen",
                         "rows": bars_rows,
                         "source_sha256": source_sha,
@@ -1056,6 +1071,7 @@ def _publish_locked(
             publication_stats["staging_bytes"] = sum(int(item["bytes"]) for item in files)
             manifest = {
                 "schema_version": SCHEMA_VERSION,
+                "market_scope": STOCK_DAILY_SCOPE,
                 "dataset_id": DATASET_ID,
                 "dataset_version": dataset_version,
                 "market_data_version": market_version,

@@ -17,11 +17,22 @@ def ensure_limit(limit: int) -> int:
     return min(limit, MAX_LIMIT)
 
 
+def is_beijing_stock(code: str) -> bool:
+    value = code.strip().upper()
+    left, _, right = value.partition(".")
+    if left in {"BJ", "BSE", "BJSE"} or right in {"BJ", "BSE", "BJSE"}:
+        return True
+    return any(
+        len(part) == 6 and part.isascii() and part.isdigit() and part.startswith(("4", "8", "920"))
+        for part in (left, right)
+    ) or value.startswith(("BJ", "BSE"))
+
+
 def require_codes(code: str, codes: str) -> list[str]:
-    items = []
-    if code:
-        items.append(normalize_stock_code(code))
-    items.extend(normalize_stock_code(item) for item in split_csv(codes))
+    values = ([code] if code else []) + split_csv(codes)
+    if any(is_beijing_stock(item) for item in values):
+        raise HTTPException(status_code=400, detail="当前股票范围仅支持沪深市场")
+    items = [normalize_stock_code(item) for item in values]
     items = [item for item in items if item]
     if not items:
         raise HTTPException(status_code=400, detail="code 和 codes 至少需要传一个")

@@ -13,23 +13,22 @@ from services.dataset_versions import current_stock_daily_dataset_version
 
 CHINA_TZ = ZoneInfo("Asia/Shanghai")
 MARKET_CLOSE = time(15, 0)
-UNIVERSE_CONTRACT = "cn-a-share-listed-eligible-v1"
+UNIVERSE_CONTRACT = "cn-a-share-shsz-listed-eligible-v2"
 
 BREADTH_SQL = """
 with catalog as materialized (
     select distinct on (code) market,code,listed_date,delisted_date
     from ref.stock
-    where code <> '000000'
+    where market in ('SHSE','SZSE') and code <> '000000'
     order by code,(delisted_date is null) desc,listed_date desc,market
 ), universe as materialized (
     select market,code
     from catalog
     where listed_date is not null
-      and (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) <= %(trade_date)s::date
+      and listed_date <= %(trade_date)s::date
       and (delisted_date is null or %(trade_date)s::date < delisted_date)
       and ((market='SHSE' and left(code,1)='6')
-        or (market='SZSE' and left(code,1) in ('0','3'))
-        or (market='BJSE' and left(code,1) in ('4','8','9')))
+        or (market='SZSE' and left(code,1) in ('0','3')))
 ), classified as materialized (
     select u.market,u.code,b.loaded_at,
            (b.code is not null
@@ -152,9 +151,9 @@ def build_market_breadth(
         },
         "universe": {
             "contract": UNIVERSE_CONTRACT,
-            "markets": ["SHSE", "SZSE", "BJSE"],
-            "security_scope": "A shares only; SHSE 6*, SZSE 0*/3*, BJSE 4*/8*/9*",
-            "eligibility": "listed_date <= trade_date < delisted_date; BJSE no earlier than 2021-11-15",
+            "markets": ["SHSE", "SZSE"],
+            "security_scope": "A shares only; SHSE 6*, SZSE 0*/3*",
+            "eligibility": "listed_date <= trade_date < delisted_date",
             "suspension_policy": "eligible suspended securities remain in universe and require dated suspension evidence",
         },
         "coverage": coverage,

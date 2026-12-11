@@ -21,6 +21,8 @@ DATASET_IDS = (
     "stock_research_daily",
 )
 STOCK_DAILY_DATASET_ID = "stock_daily_1d"
+# The same source generation may already have an immutable three-market publication.
+STOCK_DAILY_SCOPE = "SHSE,SZSE"
 READ_MODEL_DATASET_IDS = frozenset(("stock_daily_1d", "stock_bar_1m", "future_bar_1m"))
 _CAPABILITY_DATASET_IDS = {
     "futures.quotes.back_adjusted_continuous.1m": "future_bar_1m",
@@ -46,10 +48,21 @@ ROUTE_DATASET_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 }
 
 
+def has_current_stock_daily_scope(manifest: dict[str, object]) -> bool:
+    partitions = manifest.get("partitions")
+    return (
+        manifest.get("market_scope") == STOCK_DAILY_SCOPE
+        and isinstance(partitions, list) and bool(partitions)
+        and all(isinstance(part, dict) and part.get("market_scope") == STOCK_DAILY_SCOPE for part in partitions)
+    )
+
+
 def dataset_version_from_state(dataset_id: str, baseline_id: str, generation: int) -> str:
     if dataset_id not in DATASET_IDS or baseline_id == "" or generation < 1:
         return ""
     payload = {"contract": "markethub-dataset-v1", "dataset_id": dataset_id, "baseline_id": baseline_id, "generation": generation}
+    if dataset_id == STOCK_DAILY_DATASET_ID:
+        payload["market_scope"] = STOCK_DAILY_SCOPE
     encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
     return f"mhd-v1-{hashlib.sha256(encoded).hexdigest()}"
 

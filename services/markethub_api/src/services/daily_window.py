@@ -20,7 +20,8 @@ from fastapi import HTTPException
 from quotemux.infra.db.client import query_dataframe, stream_query_batches
 from routers.stock_quote_models import StockDailyWindowQueryPayload
 from services.daily_coverage_read_model import load_stock_daily_coverage_summary
-from services.dataset_versions import STOCK_DAILY_DATASET_ID, require_dataset_version
+from services.common import is_beijing_stock
+from services.dataset_versions import STOCK_DAILY_DATASET_ID, STOCK_DAILY_SCOPE, require_dataset_version
 from services.request_timing import record_stage_ms
 from services.runtime_memory import process_rss_mb
 from services.versioned_response_cache import CacheValue, VersionedResponseCache
@@ -37,14 +38,14 @@ with catalog as materialized (
         listed_date,
         delisted_date
     from ref.stock
-    where code <> '000000'
+    where market in ('SHSE','SZSE') and code <> '000000'
     order by code, (delisted_date is null) desc, listed_date desc, market
 ), requested_codes as materialized (
     select requested.code
     from unnest(%s::text[]) as requested(code)
 ), universe as materialized (
     select catalog.market, catalog.code,
-        case when catalog.market = 'BJSE' then greatest(catalog.listed_date, date '2021-11-15') else catalog.listed_date end as listed_date,
+        catalog.listed_date,
         catalog.delisted_date
     from catalog
     where (
@@ -52,22 +53,12 @@ with catalog as materialized (
         and exists (select 1 from requested_codes where requested_codes.code = catalog.code)
     ) or (
         %s = 'all_a'
-        and (case when catalog.market = 'BJSE' then greatest(catalog.listed_date, date '2021-11-15') else catalog.listed_date end) <= %s::date
+        and catalog.listed_date <= %s::date
         and (catalog.delisted_date is null or catalog.delisted_date > %s::date)
-        and (case when catalog.market = 'BJSE' then greatest(catalog.listed_date, date '2021-11-15') else catalog.listed_date end) < coalesce(catalog.delisted_date, date 'infinity')
+        and catalog.listed_date < coalesce(catalog.delisted_date, date 'infinity')
         and (
             (catalog.market = 'SHSE' and left(catalog.code, 1) = '6')
             or (catalog.market = 'SZSE' and left(catalog.code, 1) in ('0', '3'))
-            or (
-                catalog.market = 'BJSE'
-                and (
-                    (left(catalog.code, 3) = '920' and catalog.listed_date >= date '2024-04-22')
-                    or exists (
-                        select 1 from ref.stock_code_migration migration
-                        where migration.old_market = 'BJSE' and migration.old_code = catalog.code
-                    )
-                )
-            )
         )
     )
 ), open_dates as materialized (
@@ -498,6 +489,7 @@ def _elapsed_ms(started: float) -> float:
 
 def _request_fingerprint(payload: StockDailyWindowQueryPayload) -> str:
     value = {
+        "market_scope": STOCK_DAILY_SCOPE,
         "freq": payload.freq,
         "universe": payload.universe,
         "codes": sorted(payload.codes),
@@ -559,7 +551,7 @@ def _decode_cursor(payload: StockDailyWindowQueryPayload) -> tuple[str | None, s
         raise HTTPException(status_code=409, detail={"code": "DAILY_WINDOW_CURSOR_MISMATCH", "message": "cursor 不属于当前版本或查询窗口"})
     trade_time = str(value.get("trade_time", ""))
     code = str(value.get("code", ""))
-    if len(trade_time) != 10 or len(code) != 6 or not code.isdigit():
+    if len(trade_time) != 10 or len(code) != 6 or not code.isascii() or not code.isdigit() or is_beijing_stock(code):
         raise HTTPException(status_code=400, detail={"code": "DAILY_WINDOW_CURSOR_INVALID", "message": "cursor 页边界无效"})
     return trade_time, code
 
@@ -725,6 +717,11 @@ def _cached_coverage(payload: StockDailyWindowQueryPayload) -> tuple[dict[str, o
 
 
 def _pin_dataset_version(payload: StockDailyWindowQueryPayload) -> StockDailyWindowQueryPayload:
+    if (payload.universe == "codes") != bool(payload.codes) or any(
+        len(code) != 6 or not code.isascii() or not code.isdigit() or is_beijing_stock(code)
+        for code in payload.codes
+    ):
+        raise HTTPException(status_code=400, detail="日线窗口仅接受沪深股票代码")
     actual = require_dataset_version(
         STOCK_DAILY_DATASET_ID,
         requested_dataset_version=payload.dataset_version,
@@ -1013,6 +1010,7 @@ def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDai
     coverage_started = time.perf_counter()
     coverage_row, coverage = _cached_coverage(payload)
     coverage_db_ms = _elapsed_ms(coverage_started)
+    _raise_incomplete(coverage_row, coverage, [])
     if payload.include_adj_factor:
         missing_factor_codes = _missing_adj_factor_codes(payload)
         if missing_factor_codes:
