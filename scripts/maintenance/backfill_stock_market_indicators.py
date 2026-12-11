@@ -35,6 +35,7 @@ from backfill_contracts import (
 )
 from backfill_stock_money_flow import _bootstrap_env, require_recorded_file_money_flow
 
+STAGE = "market_indicators"
 DEFAULT_START_DATE = "20200101"
 DEFAULT_BATCH_DAYS = 5
 REQUIRED_BASIC_FIELDS = ("turnover_rate", "total_share", "float_share", "free_share")
@@ -389,7 +390,7 @@ def main() -> int:
     if args.batch_days < 1:
         raise ValueError("batch_days 必须大于 0")
     state_path = _state_path(args.state_path)
-    inputs = read_backfill_worker_input(args.start_date, args.end_date, "market_indicators", state_path)
+    inputs = read_backfill_worker_input(args.start_date, args.end_date, STAGE, state_path)
     if inputs is None:
         source_package_id = require_non_tushare_source_package(args.source_package)
         resolved_source = _resolve_source_handlers(source_package_id)
@@ -402,6 +403,7 @@ def main() -> int:
         state_path,
         args.start_date,
         args.end_date,
+        stage=STAGE,
         source_package_id=source_package_id,
     )
     completed = set(days)
@@ -462,6 +464,7 @@ def main() -> int:
             state_path,
             completed,
             stock_universes,
+            stage=STAGE,
             source_package_id=source_package_id,
         )
         print(f"stock_market_indicators_backfill=success trade_date={trade_date}")
