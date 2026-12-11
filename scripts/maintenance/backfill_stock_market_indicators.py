@@ -229,12 +229,19 @@ def _write_fact_rows(
                 "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
                 (trade_date,),
             )
+            # The daily amount may have changed since the funding transaction.
+            # Check the locked funding rows against the same quotes as the indicators.
+            reviewed_quotes = None
             if cursor.fetchone() is not None:
-                _check_reviewed_quote_values(cursor, trade_date, rows)
+                reviewed_quotes = _check_reviewed_quote_values(cursor, trade_date, rows)
             if funded_file is not None:
-                require_recorded_file_money_flow(trade_date, markets, *funded_file, cursor=cursor)
+                require_recorded_file_money_flow(
+                    trade_date, markets, *funded_file, cursor=cursor, reviewed_quotes=reviewed_quotes,
+                )
             if funded_money_flow_digest is not None:
-                actual_digest = stock_money_flow_fact_digest(trade_date, markets, cursor=cursor)
+                actual_digest = stock_money_flow_fact_digest(
+                    trade_date, markets, cursor=cursor, reviewed_quotes=reviewed_quotes,
+                )
                 if actual_digest != funded_money_flow_digest:
                     raise RuntimeError(f"配对资金流事实在指标写入前发生变化: trade_date={trade_date}")
             if funded_file is not None:
@@ -279,10 +286,10 @@ def _matches_quote(reported, calculated: Fraction) -> bool:
     return abs(actual - calculated) <= tolerance
 
 
-def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> None:
+def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> dict[tuple[str, str], dict]:
     cursor.execute(
         f"""
-        select market, code, close, volume from fact.stock_daily_1d
+        select market, code, close, volume, amount from fact.stock_daily_1d
         where trade_date = %s::date and coalesce(amount, 0) > 0 and {ORDINARY_A_SHARE_FILTER}
         """,
         (trade_date,),
@@ -315,6 +322,7 @@ def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> 
                 raise RuntimeError(
                     f"市场指标与定日行情不一致: trade_date={trade_date} market={market} code={code} field={field}"
                 )
+    return by_key
 
 
 def _backfill_trade_date(

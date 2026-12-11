@@ -3,12 +3,11 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from fractions import Fraction
-from math import isfinite
 from pathlib import Path
 from typing import Callable
 
 from backfill_contracts import (
+    MONEY_FLOW_FIELDS as REQUIRED_FIELDS,
     WORKER_RUN_ID_ENV,
     active_stock_universe,
     backfill_file_rows,
@@ -20,6 +19,7 @@ from backfill_contracts import (
     ORDINARY_A_SHARE_FILTER,
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
+    require_money_flow_within_turnover,
     require_non_tushare_source_package,
     stock_money_flow_fact_digest,
     stock_universe_digest,
@@ -29,9 +29,6 @@ from backfill_contracts import (
 
 DEFAULT_START_DATE = "20200101"
 DEFAULT_BATCH_DAYS = 1
-REQUIRED_FIELDS = ("main_inflow", "main_outflow", "net_inflow", "active_buy_amount")
-# Four directional buckets may each be rounded independently to 0.01 ten-thousand yuan.
-AMOUNT_ROUNDING_TOLERANCE_YUAN = 200
 
 
 def _load_env_file(path: Path) -> bool:
@@ -165,6 +162,7 @@ def _fetch_snapshot(
 
 def require_recorded_file_money_flow(
     trade_date: str, markets: dict[str, str], items: list[dict[str, object]], source: str, *, cursor=None,
+    reviewed_quotes: dict[tuple[str, str], dict] | None = None,
 ) -> None:
     from backfill_contracts import require_complete_rows
 
@@ -193,6 +191,8 @@ def require_recorded_file_money_flow(
         # Both the input and PostgreSQL double precision use binary64 amounts.
         if row["source"] != source or any(row[field] != float(expected[code][field]) for field in REQUIRED_FIELDS):
             raise RuntimeError(f"资金流事实与配对文件不一致: trade_date={trade_date} market={market} code={code}")
+        if reviewed_quotes is not None:
+            require_money_flow_within_turnover(trade_date, market, code, reviewed_quotes[market, code]["amount"], row)
 
 
 def _check_reviewed_turnover(cursor, trade_date: str, markets: dict[str, str], by_code: dict[str, dict]) -> None:
@@ -208,18 +208,7 @@ def _check_reviewed_turnover(cursor, trade_date: str, markets: dict[str, str], b
     if len(by_key) != len(daily) or set(by_key) != {(market, code) for code, market in markets.items()}:
         raise RuntimeError(f"资金流与定日行情证券范围不一致: trade_date={trade_date}")
     for code, market in sorted(markets.items()):
-        turnover = by_key[(market, code)]
-        if not isfinite(turnover):
-            raise RuntimeError(f"资金流定日行情无有效成交额: trade_date={trade_date} market={market} code={code}")
-        for field in REQUIRED_FIELDS:
-            amount = abs(float(by_code[code][field]))
-            # Compare the reported decimal amounts without rounding the difference in binary.
-            if amount > turnover and (
-                Fraction(str(amount)) - Fraction(str(turnover)) > AMOUNT_ROUNDING_TOLERANCE_YUAN
-            ):
-                raise RuntimeError(
-                    f"资金流金额超过定日成交额: trade_date={trade_date} market={market} code={code} field={field}"
-                )
+        require_money_flow_within_turnover(trade_date, market, code, by_key[market, code], by_code[code])
 
 
 def _write_fact_rows(
