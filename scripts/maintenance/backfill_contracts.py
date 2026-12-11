@@ -19,6 +19,14 @@ import tempfile
 
 
 MIN_ACTIVE_BACKFILL_STOCKS = 1000
+STOCK_MARKETS = ("SHSE", "SZSE")
+MARKET_SCOPE = ",".join(STOCK_MARKETS)
+# Existing quotes, receipts and facts can still include Beijing. Keep unknown
+# markets visible so the exact-key checks below reject them rather than hide them.
+EXCLUDE_BEIJING_SQL = "coalesce(market, '') not in ('BJSE', 'BSE', 'BJ')"
+BEIJING_CODE = re.compile(
+    r"(?:(?:BJSE|BSE|BJ)\.?)?(?:[48][0-9]{5}|920[0-9]{3})(?:\.(?:BJSE|BSE|BJ))?", re.IGNORECASE,
+)
 MONEY_FLOW_FIELDS = ("main_inflow", "main_outflow", "net_inflow", "active_buy_amount")
 # Four directional buckets may each be rounded independently to 0.01 ten-thousand yuan.
 AMOUNT_ROUNDING_TOLERANCE_YUAN = 200
@@ -150,9 +158,10 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
             for index, row in enumerate(rows):
                 if (
                     not isinstance(row, dict)
-                    or row.get("market") not in ("SHSE", "SZSE", "BJSE")
+                    or row.get("market") not in STOCK_MARKETS
                     or not isinstance(row.get("code"), str)
                     or re.fullmatch(r"[0-9]{6}", row["code"]) is None
+                    or BEIJING_CODE.fullmatch(row["code"])
                     or row.get("trade_date") != day
                 ):
                     raise ValueError(f"invalid stock identity or trade date in input: {day} {stage}")
@@ -191,6 +200,7 @@ def read_backfill_worker_input(start_date: str, end_date: str, stage: str, state
         raise ValueError("invalid paired batch intent for stock backfill")
     identity = intent["identity"]
     dispatch = {
+        "market_scope": MARKET_SCOPE,
         "start_date": start_date,
         "end_date": end_date,
         f"{stage}_state": str(state_path),
@@ -264,7 +274,11 @@ def read_paired_worker_checkpoint(
     state = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
     if not isinstance(state, dict) or state.get("worker_run_id") != worker_run_id:
         raise ValueError(f"worker state belongs to a different execution: {path}")
-    allowed_fields = {"worker_run_id", "completed_trade_dates", "completed_stock_universes"}
+    if state.get("market_scope") != MARKET_SCOPE:
+        raise ValueError(f"worker state has an unverified stock market scope: {path}")
+    allowed_fields = {
+        "worker_run_id", "completed_trade_dates", "completed_stock_universes", "market_scope",
+    }
     allowed_variants = (
         allowed_fields,
         allowed_fields | {"source_package_id"},
@@ -283,6 +297,7 @@ def _standalone_identity(stage: str | None, source_package_id: str | None) -> di
     return {
         "stage": stage,
         "source_package_id": require_non_tushare_source_package(source_package_id),
+        "market_scope": MARKET_SCOPE,
     }
 
 
@@ -323,13 +338,17 @@ def read_backfill_checkpoint(
     if not isinstance(payload, dict) or "completed_trade_dates" not in payload:
         raise ValueError(f"断点状态格式无效: {path}")
     completed = payload.pop("completed_trade_dates")
-    # A legacy checkpoint without a stage is safe only when it records no work.
-    if completed == [] and payload in ({}, {"source_package_id": source_package_id}):
+    # Old standalone checkpoints don't prove which markets were completed.
+    if completed == [] and payload in (
+        {},
+        {"source_package_id": source_package_id},
+        {"source_package_id": source_package_id, "stage": stage},
+    ):
         return (), {}
     if payload.get("source_package_id") != source_package_id:
         raise ValueError(f"断点来源与当前 source package 不一致。请保留原文件并核对: {path}")
     if payload != identity:
-        raise ValueError(f"独立补数断点无法确认属于 {stage}。请保留原文件并核对: {path}")
+        raise ValueError(f"独立补数断点无法确认属于 {stage} 的沪深范围。请保留原文件并核对: {path}")
     if completed == []:
         return (), {}
     # Unlike a named batch, a standalone job can reuse dates across different windows.
@@ -349,6 +368,7 @@ def write_backfill_checkpoint(
     worker_run_id = os.getenv(WORKER_RUN_ID_ENV)
     if worker_run_id:
         payload["worker_run_id"] = worker_run_id
+        payload["market_scope"] = MARKET_SCOPE
         payload["completed_stock_universes"] = dict(stock_universes)
         if money_flow_fact_digests is not None:
             payload["completed_money_flow_fact_digests"] = dict(money_flow_fact_digests)
@@ -409,10 +429,10 @@ def read_exact_stock_money_flow_facts(trade_date: str, markets: Mapping[str, str
     # Row locks cannot prevent a concurrent insertion of a new key.
     cursor.execute("lock table fact.stock_money_flow_daily in share mode")
     cursor.execute(
-        """
+        f"""
         select market, code, main_inflow, main_outflow, net_inflow, active_buy_amount, source
         from fact.stock_money_flow_daily
-        where trade_date = %s::date
+        where trade_date = %s::date and {EXCLUDE_BEIJING_SQL}
         order by market, code
         """,
         (trade_date,),
@@ -488,7 +508,9 @@ def stock_money_flow_fact_digest(
 
 
 # Shanghai depositary receipts are retained in reviewed quote coverage.
-ORDINARY_A_SHARE_FILTER = "not (market = 'SHSE' and left(code, 3) = '689')"
+ORDINARY_A_SHARE_FILTER = (
+    f"{EXCLUDE_BEIJING_SQL} and not (market = 'SHSE' and left(code, 3) = '689')"
+)
 
 
 def active_stock_universe(
@@ -500,7 +522,7 @@ def active_stock_universe(
         ), active as materialized (
             select market::text as market, code::text as code
             from fact.stock_daily_1d join target using (trade_date)
-            where coalesce(amount, 0) > 0
+            where coalesce(amount, 0) > 0 and {EXCLUDE_BEIJING_SQL}
         ), reviewed as materialized (
             select expected_priced
             from audit.stock_daily_recovery_scope join target using (trade_date)
@@ -512,7 +534,8 @@ def active_stock_universe(
                    (select array_agg(array[key.market, key.code] order by key.market, key.code)
                     from reviewed
                     cross join lateral jsonb_to_recordset(reviewed.expected_priced)
-                        as key(market text, code text))
+                        as key(market text, code text)
+                    where {EXCLUDE_BEIJING_SQL})
                ) as matches_reviewed_scope
         from active
         where not exists (select 1 from reviewed) or {ORDINARY_A_SHARE_FILTER}
@@ -527,6 +550,12 @@ def active_stock_universe(
 
         rows = query_dataframe(statement, (trade_date,)).to_dict("records")
     markets = {str(row["code"]).zfill(6): str(row["market"]) for row in rows}
+    if any(
+        market not in STOCK_MARKETS or not re.fullmatch(r"[0-9]{6}", code)
+        or BEIJING_CODE.fullmatch(code)
+        for code, market in markets.items()
+    ):
+        raise RuntimeError(f"日线股票池含非沪深证券: trade_date={trade_date}")
     if len(markets) < MIN_ACTIVE_BACKFILL_STOCKS or len(markets) != len(rows):
         raise RuntimeError(f"日线股票池缺失或代码重复: trade_date={trade_date}")
     if not all(row["matches_reviewed_scope"] for row in rows):
@@ -555,7 +584,7 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
             select (
                 select array[stored.market, stored.code]
                 from {} stored join reviewed using (trade_date)
-                where not exists (
+                where {} and not exists (
                     select 1 from expected
                     where expected.market = stored.market and expected.code = stored.code
                 )
@@ -563,7 +592,11 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
                 limit 1
             ) as unexpected
             """
-        ).format(sql.SQL(ORDINARY_A_SHARE_FILTER), sql.Identifier("fact", table)).as_string()
+        ).format(
+            sql.SQL(ORDINARY_A_SHARE_FILTER),
+            sql.Identifier("fact", table),
+            sql.SQL(EXCLUDE_BEIJING_SQL),
+        ).as_string()
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
         row = cursor.fetchone()
@@ -592,6 +625,7 @@ def eligible_active_trade_dates(start_date: str, end_date: str, *, cursor=None) 
             from fact.stock_daily_1d
             where trade_date >= %s::date
               and trade_date <= coalesce(nullif(%s, '')::date, current_date)
+              and market in ('SHSE', 'SZSE')
             group by trade_date
             having count(*) filter (where coalesce(amount, 0) > 0) >= %s
         ) eligible
@@ -729,6 +763,10 @@ def require_complete_rows(
         code = str(item.get("code", "")).zfill(6)
         if code not in expected or str(item.get("trade_date", "")).replace("-", "") != trade_date:
             continue
+        if "market" in item and item["market"] not in STOCK_MARKETS:
+            raise RuntimeError(
+                f"{label} 返回非沪深市场: trade_date={trade_date} code={code}"
+            )
         if code in by_code:
             raise RuntimeError(f"{label} 返回重复代码: trade_date={trade_date} code={code}")
         by_code[code] = item
