@@ -5,6 +5,18 @@ set local lock_timeout = '5s';
 create schema if not exists audit;
 create schema if not exists readmodel;
 
+-- Create the writer's ledger before resolving the version dependencies below.
+create table if not exists audit.stock_bar_1m_write_event (
+    event_id bigserial primary key,
+    source_semantics text not null,
+    min_bar_time timestamp without time zone not null,
+    max_bar_time timestamp without time zone not null,
+    row_count bigint not null check (row_count > 0),
+    written_at timestamp with time zone not null default now()
+);
+create index if not exists stock_bar_1m_write_event_written_at_idx
+    on audit.stock_bar_1m_write_event(written_at desc);
+
 create table if not exists readmodel.future_1m_completeness_rebuild (
     rebuild_id bigserial primary key,
     dataset_id text not null,
@@ -83,6 +95,27 @@ where dataset_id='stock_daily_1d' and not exists (
     select 1 from audit.dataset_version_dependency
     where dataset_id='stock_daily_1d' and source_schema='audit' and source_table='stock_daily_recovery_scope'
 );
+
+-- Prior builds may have omitted entire stock-days or missed ledger writes.
+-- A trigger without its dependency row silently skips the dataset.
+with required(source_schema,source_table) as (values
+    ('audit','stock_bar_1m_write_event'), ('fact','stock_daily_1d'),
+    ('fact','stock_suspension_history'), ('ref','stock'), ('ref','trade_calendar')
+)
+update audit.dataset_version_state
+set generation=generation+1,updated_at_utc=clock_timestamp()
+where dataset_id='stock_bar_1m' and exists (
+    select 1 from required r
+    left join audit.dataset_version_dependency d
+      on d.dataset_id='stock_bar_1m' and d.source_schema=r.source_schema and d.source_table=r.source_table
+    where d.dataset_id is null or (
+        to_regclass(format('%I.%I',r.source_schema,r.source_table)) is not null and not exists (
+            select 1 from pg_trigger
+            where tgrelid=to_regclass(format('%I.%I',r.source_schema,r.source_table))
+              and tgname='markethub_dataset_version_bump' and not tgisinternal
+        )
+    )
+);
 delete from audit.dataset_version_dependency where managed_by='query_read_v3';
 
 insert into audit.dataset_version_dependency(dataset_id,source_schema,source_table,managed_by)
@@ -97,6 +130,7 @@ values
     ('stock_daily_1d','ref','stock_code_migration','query_read_v3'),
     ('stock_daily_1d','audit','stock_daily_recovery_scope','query_read_v3'),
     ('stock_bar_1m','audit','stock_bar_1m_write_event','query_read_v3'),
+    ('stock_bar_1m','fact','stock_daily_1d','query_read_v3'),
     ('stock_bar_1m','fact','stock_suspension_history','query_read_v3'),
     ('stock_bar_1m','ref','stock','query_read_v3'),
     ('stock_bar_1m','ref','trade_calendar','query_read_v3'),
@@ -158,6 +192,52 @@ begin
                 'create trigger markethub_dataset_version_bump after insert or update or delete or truncate on %s for each statement execute function audit.bump_dataset_versions()',
                 target
             );
+        end if;
+    end loop;
+end;
+$$;
+
+-- Older trigger-backed installations may predate the minute ledger. Invalidate
+-- the old public token when attaching it, even without a DDL event trigger.
+do $$
+begin
+    if to_regclass('audit.market_data_version_state') is not null and not exists (
+        select 1 from pg_trigger
+        where tgrelid='audit.stock_bar_1m_write_event'::regclass
+          and tgname='markethub_market_data_version_bump' and not tgisinternal
+    ) then
+        create trigger markethub_market_data_version_bump
+        after insert or update or delete or truncate on audit.stock_bar_1m_write_event
+        for each statement execute function audit.bump_market_data_version();
+        update audit.market_data_version_state
+        set generation=generation+1,updated_at_utc=clock_timestamp()
+        where singleton;
+    end if;
+end;
+$$;
+
+-- A disabled or unrelated namesake must not make the upgrade look successful.
+do $$
+declare required record;
+begin
+    for required in
+        select to_regclass(format('%I.%I',source_schema,source_table)) as rel,
+               'markethub_dataset_version_bump' as name, 'audit.bump_dataset_versions()' as handler
+        from audit.dataset_version_dependency
+        where dataset_id='stock_bar_1m' and managed_by='query_read_v3'
+        union all
+        select 'audit.stock_bar_1m_write_event'::regclass,
+               'markethub_market_data_version_bump', 'audit.bump_market_data_version()'
+        where to_regclass('audit.market_data_version_state') is not null
+    loop
+        if required.rel is not null and not exists (
+            select 1 from pg_trigger
+            where tgrelid=required.rel and tgname=required.name and not tgisinternal
+              and tgfoid=to_regprocedure(required.handler) and tgenabled in ('O','A')
+              -- AFTER STATEMENT for INSERT, DELETE, UPDATE and TRUNCATE, without filters.
+              and tgtype=60 and tgqual is null and tgattr=''::int2vector
+        ) then
+            raise exception 'Invalid minute version trigger % on %', required.name, required.rel;
         end if;
     end loop;
 end;

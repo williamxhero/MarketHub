@@ -10,18 +10,21 @@ from __future__ import annotations
 import argparse
 import atexit
 import fcntl
+import hashlib
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import psycopg
 
 
 CAPABILITY = "stocks.quotes.intraday"
 DATASET = "stock_bar_1m"
+RETRYABLE_GAPS = {"pending", "retrying", "provider_empty", "system_failed"}
 
 
 def maintenance_runtime_root() -> Path:
@@ -46,14 +49,35 @@ def maintenance_lock_path() -> Path:
 def acquire_maintenance_lock() -> bool:
     lock_path = maintenance_lock_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+")
+    handle = os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), "a+")
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = os.fstat(handle.fileno())
+        if locked.st_nlink != 1 or not os.path.samestat(locked, lock_path.lstat()):
+            raise RuntimeError("unsafe stock-bar maintenance lock")
     except BlockingIOError:
         handle.close()
         return False
     atexit.register(handle.close)
     return True
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _invalid_number(value: str) -> None:
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate field: {key}")
+        result[key] = value
+    return result
 
 
 def request_json(base_url: str, path: str, *, payload: dict | None = None) -> object:
@@ -64,14 +88,28 @@ def request_json(base_url: str, path: str, *, payload: dict | None = None) -> ob
         method="POST" if body is not None else "GET",
         headers={"Content-Type": "application/json"} if body is not None else {},
     )
-    with urlopen(request, timeout=300 if body is not None else 20) as response:
-        return json.load(response)
+    with build_opener(_NoRedirect()).open(request, timeout=300 if body is not None else 20) as response:
+        if response.status != 200 or response.geturl() != request.full_url:
+            raise RuntimeError("unexpected maintenance response")
+        return json.load(response, object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
 
 
 def save_state(path: Path, state: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            json.dump(state, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def record_event(path: Path, event: dict) -> None:
@@ -160,13 +198,88 @@ def select_batch(gaps: list[dict], run_attempts: dict[str, int], size: int) -> l
     """
     eligible = [
         gap for gap in gaps
-        if gap.get("status") != "resolved"
+        if gap.get("status") in RETRYABLE_GAPS
         and run_attempts.get(gap_key(gap), 0) < 2
     ]
     if not eligible:
         return []
     target_date = str(eligible[0]["trade_date"])
     return [gap for gap in eligible if str(gap["trade_date"]) == target_date][:size]
+
+
+def validate_batch(batch: dict) -> None:
+    # Never clear a partial or empty key list via a vacuous readback.
+    day, codes, markets = batch["trade_date"], batch["codes"], batch["markets"]
+    if (
+        datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day
+        or not isinstance(codes, list) or not 1 <= len(codes) <= 120
+        or len(set(codes)) != len(codes)
+        or not all(isinstance(c, str) and len(c) == 6 and c.isascii() and c.isdigit() for c in codes)
+        or not isinstance(markets, list) or len(markets) != len(codes)
+        or any(m not in {"SHSE", "SZSE", "BJSE"} for m in markets)
+        or batch["keys"] != [f"{day}|{m}|{c}" for m, c in zip(markets, codes)]
+    ):
+        raise ValueError("invalid stock minute repair batch identity")
+
+
+def validate_receipt(result: dict, scope: dict) -> None:
+    task_id = result.get("repair_task_id")
+    if (
+        type(task_id) is not int or not 0 < task_id < 2**63
+        or type(result.get("id")) is not int or result["id"] != task_id
+        or result.get("capability_id") != CAPABILITY or result.get("dataset_id") != DATASET
+        or result.get("dataset_version") != ""
+    ):
+        raise ValueError("invalid repair task identity")
+    detail = result["detail_json"]
+    if not isinstance(detail, dict) or "is_base_exception" in detail:
+        raise ValueError("repair terminated without a confirmed result")
+    status = result["status"]
+    expected = 240 * len(scope["codes"])
+    rows, coverage = result["row_count"], result["coverage_count"]
+    if type(rows) is not int or type(coverage) is not int or not 0 <= coverage <= rows <= expected or coverage % 240:
+        raise ValueError("invalid minute repair counts")
+    canonical = {**scope, "codes": sorted(scope["codes"])}
+    # QuoteMux pre-execution skips return only a top-level fingerprint. All
+    # dispatched runs retain their canonical scope and fingerprint in detail.
+    identity = {"dataset": CAPABILITY, "dataset_version": "", "scope": canonical, "write_receipt": "stock_1m_code_day_v1"}
+    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    if result.get("repair_fingerprint", fingerprint) != fingerprint:
+        raise ValueError("repair fingerprint mismatch")
+    if status == "skipped" and rows == 0 and detail.get("reason") in {
+        "cache_policy_disabled", "repair_path_unavailable", "empty_window", "empty_batch_size",
+    }:
+        if "repair_fingerprint" not in result or set(detail) != {"reason"}:
+            raise ValueError("invalid repair skip evidence")
+        return
+    if (
+        detail.get("mode") != "repair" or detail.get("repair_dataset") != CAPABILITY
+        or detail.get("repair_scope") != canonical or detail.get("repair_dataset_version") != ""
+        or detail.get("repair_fingerprint") != fingerprint
+    ):
+        raise ValueError("repair response does not match the requested scope")
+    if status == "skipped" and rows == 0 and detail.get("reason") == "advisory_lock_busy":
+        if "failed_batches" in detail or "partial_batches" in detail:
+            raise ValueError("inconsistent busy response")
+        return
+    failures, partial = detail["failed_batches"], detail["partial_batches"]
+    if not isinstance(failures, list) or not isinstance(partial, list):
+        raise ValueError("invalid repair batch evidence")
+    for issue in failures + partial:
+        if "xid" in issue or "code" in issue:
+            raise RuntimeError(f"repair commit unconfirmed: code={issue.get('code')} xid={issue.get('xid')}")
+        if (
+            issue.get("request_identity") not in (canonical, {})
+            or not isinstance(issue.get("error"), str) or not issue["error"]
+        ):
+            raise ValueError("invalid repair issue identity")
+    if status == "success" and not failures and not partial and coverage == expected:
+        return
+    if status == "partial" and not failures and partial:
+        return
+    if status == "failed" and failures:
+        return
+    raise ValueError("inconsistent or nonterminal minute repair result")
 
 
 def main() -> int:
@@ -182,24 +295,41 @@ def main() -> int:
         parser.error("batch-size must be 1..120 and max-batches 1..10000")
     if args.audit_dir is None:
         args.audit_dir = maintenance_runtime_root() / "audit/stock-intraday-gap-backfill"
+    state_path = args.audit_dir / "state.json"
+    events_path = args.audit_dir / "events.jsonl"
+    if os.getenv("MARKETHUB_RUNTIME_ROOT") and maintenance_lock_path().resolve() in {
+        state_path.resolve(), events_path.resolve(),
+    }:
+        raise RuntimeError("maintenance lock aliases the repair audit")
     if not acquire_maintenance_lock():
         print("deferred: stock-bar maintenance is already running", file=sys.stderr)
         return 75
     stop_time = time.fromisoformat(args.stop_at_utc)
     stop_at = datetime.combine(datetime.now(timezone.utc).date(), stop_time, timezone.utc)
     args.audit_dir.mkdir(parents=True, exist_ok=True)
-    state_path = args.audit_dir / "state.json"
-    events_path = args.audit_dir / "events.jsonl"
-    state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {
-        "started_at": datetime.now(timezone.utc).isoformat(), "attempts": {}, "total_batches": 0
-    }
+    if state_path.is_symlink() or events_path.is_symlink():
+        raise RuntimeError("unsafe repair audit path")
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
+    except FileNotFoundError:
+        state = {"started_at": datetime.now(timezone.utc).isoformat(), "attempts": {}, "total_batches": 0}
+    if "unconfirmed_batch" in state:
+        pending = state["unconfirmed_batch"]
+        validate_batch(pending)
+        statuses = batch_statuses(pending["trade_date"], pending["codes"])
+        if not all(statuses.get(key) == "resolved" for key in pending["keys"]):
+            print("deferred: prior stock minute repair remains unconfirmed; reconcile before resubmitting", file=sys.stderr)
+            return 2
+        record_event(events_path, {**pending, "status": "reconciled_by_gap_readback", "verified_by_result": False})
+        del state["unconfirmed_batch"]
+        save_state(state_path, state)
     attempts = state.setdefault("attempts", {})  # lifetime audit, not a permanent retry ban
     run_attempts: dict[str, int] = {}
     start_health = request_json(args.api_url, "/api/health")
     if not isinstance(start_health, dict) or start_health.get("status") != "ok":
         raise RuntimeError("MarketHub health is not ok")
-    release = str(start_health.get("version", ""))
-    if not release:
+    release = start_health.get("version")
+    if not isinstance(release, str) or not release.strip():
         raise RuntimeError("MarketHub release identity is absent")
     state["release"] = release
     state["last_started_at"] = datetime.now(timezone.utc).isoformat()
@@ -214,7 +344,7 @@ def main() -> int:
             state["last_stop_reason"] = "time_window"
             break
         current_health = request_json(args.api_url, "/api/health")
-        if not isinstance(current_health, dict) or current_health.get("version") != release:
+        if not isinstance(current_health, dict) or current_health.get("status") != "ok" or current_health.get("version") != release:
             raise RuntimeError("MarketHub release changed during historical backfill")
         if task_center_busy(args.task_url) or capture_busy(args.api_url):
             state["last_stop_reason"] = "daily_capture_or_task_running"
@@ -239,13 +369,19 @@ def main() -> int:
             "start_time": f"{trade_date} 09:31:00",
             "end_time": f"{trade_date} 15:00:00",
         }
+        # Persist ownership before the side effect. An interrupted caller can
+        # only relinquish this batch after independent readback of every key.
+        state["unconfirmed_batch"] = {**event, "keys": keys}
+        validate_batch(state["unconfirmed_batch"])
+        save_state(state_path, state)
         try:
             result = request_json(args.api_url, "/api/admin/data-repairs", payload={"dataset_id": DATASET, "scope": scope})
             if not isinstance(result, dict):
                 raise RuntimeError("MarketHub returned a non-object repair result")
+            event["repair_task_id"] = result.get("repair_task_id")
+            validate_receipt(result, scope)
             expected = 240 * len(batch)
             event.update({
-                "repair_task_id": result.get("repair_task_id"),
                 "status": result.get("status"),
                 "row_count": result.get("row_count"),
                 "coverage_count": result.get("coverage_count"),
@@ -259,23 +395,29 @@ def main() -> int:
             )
             statuses = batch_statuses(trade_date, codes)
             resolved = {key for key in keys if statuses.get(key) == "resolved"}
+            suspended = {key for key in keys if statuses.get(key) == "ineligible_suspended"}
+            retryable = {key for key in keys if statuses.get(key) in RETRYABLE_GAPS}
+            if len(resolved | suspended | retryable) != len(keys) or result["coverage_count"] > 240 * len(resolved):
+                raise RuntimeError("gap readback does not confirm minute repair coverage")
             event["resolved_code_days"] = len(resolved)
             event["verified_by_result"] = event["verified_by_result"] and len(resolved) == len(keys)
-            gaps = [gap for gap in gaps if gap_key(gap) not in resolved]
-            for key in keys:
-                if key not in resolved:
-                    run_attempts[key] = run_attempts.get(key, 0) + 1
-                    attempts[key] = attempts.get(key, 0) + 1
-        except Exception as exc:
-            event.update({"status": "exception", "error": f"{type(exc).__name__}: {exc}"[:1000], "verified_by_result": False})
-            for key in keys:
+            finished = resolved | suspended
+            gaps = [gap for gap in gaps if gap_key(gap) not in finished]
+            for key in retryable:
                 run_attempts[key] = run_attempts.get(key, 0) + 1
                 attempts[key] = attempts.get(key, 0) + 1
+            del state["unconfirmed_batch"]
+        except Exception as exc:
+            event.update({"status": "exception", "error": f"{type(exc).__name__}: {exc}"[:1000], "verified_by_result": False})
+            state["unconfirmed_batch"].update(event)
+            state["last_stop_reason"] = "unconfirmed_batch"
         state["total_batches"] = int(state.get("total_batches", 0)) + 1
         state["last_event"] = {key: event[key] for key in ("started_at", "trade_date", "status", "verified_by_result")}
         state["updated_at"] = datetime.now(timezone.utc).isoformat()
         record_event(events_path, event)
         save_state(state_path, state)
+        if "unconfirmed_batch" in state:
+            break
     else:
         state["last_stop_reason"] = "max_batches"
     state["last_finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -289,7 +431,7 @@ def main() -> int:
         "unresolved_after": state["unresolved_after"],
         "last_event": state.get("last_event"),
     }))
-    return 0 if state["unresolved_after"] == 0 else 2
+    return 0 if state["unresolved_after"] == 0 and "unconfirmed_batch" not in state else 2
 
 
 if __name__ == "__main__":
