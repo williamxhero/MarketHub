@@ -30,6 +30,18 @@ FILE_DISPATCH_FD_ENV = "MARKETHUB_BACKFILL_FILE_DISPATCH_FD"
 MAX_WORKER_STATE_BYTES = 1024 * 1024
 MAX_FILE_INPUT_BYTES = 64 * 1024 * 1024
 FILE_INPUT_FORMAT = "markethub-stock-backfill-input-v1"
+REVIEWED_INDICATOR_FIELDS = {"turnover_rate", "total_mv", "float_mv", "total_share", "float_share"}
+
+
+class FileFloat(float):
+    """Keep the JSON token for optional quote checks without changing float semantics."""
+
+    __slots__ = ("literal",)
+
+    def __new__(cls, literal: str):
+        value = super().__new__(cls, literal)
+        value.literal = literal
+        return value
 
 
 def unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -81,7 +93,8 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
         data = stream.read(MAX_FILE_INPUT_BYTES + 1)
     if len(data) > MAX_FILE_INPUT_BYTES or sha256(data).hexdigest() != expected_sha256:
         raise ValueError(f"stock backfill input size or SHA-256 disagrees: {path}")
-    document = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
+    document = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant,
+                          parse_float=FileFloat)
     if (
         not isinstance(document, dict)
         or set(document) != {"format", "days"}
@@ -115,6 +128,12 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
                     or row.get("trade_date") != day
                 ):
                     raise ValueError(f"invalid stock identity or trade date in input: {day} {stage}")
+                # Only the reviewed quote operands need their original decimal precision.
+                for field, value in row.items():
+                    if stage == "market_indicators" and field in REVIEWED_INDICATOR_FIELDS:
+                        continue
+                    if isinstance(value, FileFloat):
+                        row[field] = float(value)
     return days
 
 
