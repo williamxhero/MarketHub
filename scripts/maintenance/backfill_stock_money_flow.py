@@ -27,6 +27,7 @@ from backfill_contracts import (
     write_backfill_checkpoint,
 )
 
+STAGE = "money_flow"
 DEFAULT_START_DATE = "20200101"
 DEFAULT_BATCH_DAYS = 1
 
@@ -321,7 +322,7 @@ def main() -> int:
     if args.batch_days < 1:
         raise ValueError("batch_days 必须大于 0")
     state_path = _state_path(args.state_path)
-    inputs = read_backfill_worker_input(args.start_date, args.end_date, "money_flow", state_path)
+    inputs = read_backfill_worker_input(args.start_date, args.end_date, STAGE, state_path)
     if inputs is None:
         source_package_id = require_non_tushare_source_package(args.source_package)
         resolved_source = _resolve_source_handlers(source_package_id)
@@ -335,6 +336,7 @@ def main() -> int:
         state_path,
         args.start_date,
         args.end_date,
+        stage=STAGE,
         source_package_id=source_package_id,
         money_flow_fact_digests=fact_digests,
     )
@@ -368,6 +370,7 @@ def main() -> int:
             state_path,
             completed,
             stock_universes,
+            stage=STAGE,
             source_package_id=source_package_id,
             money_flow_fact_digests=fact_digests,
         )
