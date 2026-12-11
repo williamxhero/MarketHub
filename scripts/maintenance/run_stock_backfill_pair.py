@@ -632,7 +632,7 @@ def _check_input_stage(
 
     items, source = backfill_file_rows(days, day, stage.name, markets)
     if stage == STAGES[0]:
-        by_code = validate_money_flow_rows(day, markets, items)
+        by_code = validate_money_flow_rows(day, markets, items, reviewed=reviewed)
         if reviewed:
             _check_reviewed_turnover(cursor, day, markets, by_code)
     else:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date
-from decimal import Decimal
+from decimal import Context, Decimal, Inexact
 from fractions import Fraction
 from hashlib import sha256
 from inspect import signature
@@ -46,6 +46,30 @@ class FileFloat(float):
         value = super().__new__(cls, literal)
         value.literal = literal
         return value
+
+
+class FileMoneyFlowRow(dict):
+    """Keep JSON literals outside the fields used for binding and inspection."""
+
+    __slots__ = ("literals",)
+
+    def __init__(self, row: dict) -> None:
+        super().__init__(row)
+        self.literals = {
+            field: row[field].literal
+            for field in MONEY_FLOW_FIELDS if isinstance(row.get(field), FileFloat)
+        }
+
+    def amount(self, field: str) -> Decimal:
+        if field not in self.literals:
+            return Decimal(self[field])  # JSON integers are already exact.
+        literal = self.literals[field]
+        if not self[field]:
+            # A true zero can have an exponent outside Decimal's supported range.
+            if literal.lower().partition("e")[0].strip("-0."):
+                raise RuntimeError(f"资金流定日核对数值下溢: code={self['code']} field={field}")
+            return Decimal(0)
+        return Decimal(literal)
 
 
 def unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -123,7 +147,7 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
             ):
                 raise ValueError(f"invalid input provenance or rows: {day} {stage}")
             require_non_tushare_source_package(provider)
-            for row in rows:
+            for index, row in enumerate(rows):
                 if (
                     not isinstance(row, dict)
                     or row.get("market") not in ("SHSE", "SZSE", "BJSE")
@@ -132,7 +156,8 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
                     or row.get("trade_date") != day
                 ):
                     raise ValueError(f"invalid stock identity or trade date in input: {day} {stage}")
-                # Only the reviewed quote operands need their original decimal precision.
+                if stage == "money_flow":
+                    rows[index] = row = FileMoneyFlowRow(row)
                 for field, value in row.items():
                     if stage == "market_indicators" and field in REVIEWED_INDICATOR_FIELDS:
                         continue
@@ -400,20 +425,49 @@ def read_exact_stock_money_flow_facts(trade_date: str, markets: Mapping[str, str
     return rows
 
 
+def require_money_flow_relationships(trade_date: str, code: str, row: Mapping[str, object]) -> None:
+    for field in ("main_inflow", "main_outflow", "active_buy_amount"):
+        if row[field] < 0:
+            raise RuntimeError(
+                f"资金流成交金额为负: trade_date={trade_date} code={code} field={field}"
+            )
+    # Main inflow is the large and extra-large portion of all active buys.
+    if row["main_inflow"] > row["active_buy_amount"]:
+        raise RuntimeError(
+            f"资金流 main_inflow 超过 active_buy_amount: trade_date={trade_date} code={code}"
+        )
+
+
 def require_money_flow_within_turnover(
     trade_date: str, market: str, code: str, turnover: float, row: Mapping[str, object],
+    *, file_row: Mapping[str, object] | None = None,
 ) -> None:
     if not math.isfinite(turnover):
         raise RuntimeError(f"资金流定日行情无有效成交额: trade_date={trade_date} market={market} code={code}")
     for field in MONEY_FLOW_FIELDS:
         amount = abs(float(row[field]))
-        # Compare the reported decimal amounts without rounding the difference in binary.
+        # Check the double that will be bound or was read under the publication lock.
         if amount > turnover and (
             Fraction(str(amount)) - Fraction(str(turnover)) > AMOUNT_ROUNDING_TOLERANCE_YUAN
         ):
             raise RuntimeError(
                 f"资金流金额超过定日成交额: trade_date={trade_date} market={market} code={code} field={field}"
             )
+    original = row if file_row is None else file_row
+    if isinstance(original, FileMoneyFlowRow):
+        # A finite binary64 turnover can extend to 324 decimal places. Add the
+        # allowance exactly without rounding the (potentially much longer) input.
+        limit = Context(prec=350, traps=[Inexact]).add(
+            Decimal(str(turnover)), Decimal(AMOUNT_ROUNDING_TOLERANCE_YUAN),
+        )
+        amounts = {field: original.amount(field) for field in MONEY_FLOW_FIELDS}
+        for field, amount in amounts.items():
+            if amount.copy_abs() > limit:
+                raise RuntimeError(
+                    f"资金流金额超过定日成交额: trade_date={trade_date} "
+                    f"market={market} code={code} field={field}"
+                )
+        require_money_flow_relationships(trade_date, code, amounts)
 
 
 def stock_money_flow_fact_digest(

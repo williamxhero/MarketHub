@@ -10,6 +10,7 @@ from typing import Callable
 from backfill_contracts import (
     MONEY_FLOW_FIELDS as REQUIRED_FIELDS,
     WORKER_RUN_ID_ENV,
+    FileMoneyFlowRow,
     active_stock_universe,
     backfill_file_rows,
     eligible_active_trade_dates,
@@ -20,6 +21,7 @@ from backfill_contracts import (
     ORDINARY_A_SHARE_FILTER,
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
+    require_money_flow_relationships,
     require_money_flow_within_turnover,
     require_non_tushare_source_package,
     stock_money_flow_fact_digest,
@@ -190,11 +192,14 @@ def require_recorded_file_money_flow(
     by_identity = {(row["market"], row["code"]): row for row in recorded}
     for code, market in sorted(markets.items()):
         row = by_identity[(market, code)]
-        # Both the input and PostgreSQL double precision use binary64 amounts.
+        # Compare the bound binary64 amounts before rechecking the original JSON.
         if row["source"] != source or any(row[field] != float(expected[code][field]) for field in REQUIRED_FIELDS):
             raise RuntimeError(f"资金流事实与配对文件不一致: trade_date={trade_date} market={market} code={code}")
         if reviewed_quotes is not None:
-            require_money_flow_within_turnover(trade_date, market, code, reviewed_quotes[market, code]["amount"], row)
+            require_money_flow_within_turnover(
+                trade_date, market, code, reviewed_quotes[market, code]["amount"], row,
+                file_row=expected[code],
+            )
 
 
 def _check_reviewed_turnover(cursor, trade_date: str, markets: dict[str, str], by_code: dict[str, dict]) -> None:
@@ -234,6 +239,12 @@ def _write_fact_rows(
             )
             if cursor.fetchone() is not None:
                 _check_reviewed_turnover(cursor, trade_date, markets, by_code)
+            else:
+                # Only now is the worker's review status known. Unreviewed files
+                # retain the original mixed int/float comparison from preflight.
+                for code, row in by_code.items():
+                    if isinstance(row, FileMoneyFlowRow):
+                        require_money_flow_relationships(trade_date, code, row)
             paired = bool(os.getenv(WORKER_RUN_ID_ENV))
             if paired:
                 # Prevent concurrent writes that do not use the advisory lock.
@@ -249,6 +260,7 @@ def _write_fact_rows(
 
 def validate_money_flow_rows(
     trade_date: str, markets: dict[str, str], items: list[dict[str, object]],
+    *, reviewed: bool | None = None,
 ) -> dict[str, Mapping[str, object]]:
     from backfill_contracts import require_complete_rows
 
@@ -261,12 +273,11 @@ def validate_money_flow_rows(
     )
     for code in sorted(by_code):
         row = by_code[code]
-        for field in ("main_inflow", "main_outflow", "active_buy_amount"):
-            if row[field] < 0:
-                raise RuntimeError(f"资金流成交金额为负: trade_date={trade_date} code={code} field={field}")
-        # Main inflow is the large and extra-large portion of all active buys.
-        if row["main_inflow"] > row["active_buy_amount"]:
-            raise RuntimeError(f"资金流 main_inflow 超过 active_buy_amount: trade_date={trade_date} code={code}")
+        if isinstance(row, FileMoneyFlowRow) and reviewed is not False:
+            # Compare like representations. The locked review checks the original
+            # JSON separately, including integers not representable in binary64.
+            row = {field: float(row[field]) for field in REQUIRED_FIELDS}
+        require_money_flow_relationships(trade_date, code, row)
     return by_code
 
 
