@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import tarfile
+import unicodedata
 
 
 MARKETS = ("SHSE", "SZSE", "BJSE")
@@ -119,6 +120,15 @@ def _list(value: object, context: str) -> list:
 def _text(value: object, context: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise EvidenceError(f"{context} must be nonempty text")
+    return value.strip()
+
+
+def _security_name(value: object, code: str) -> str:
+    if not isinstance(value, str) or value.strip() in ("", "-"):
+        raise EvidenceError(f"{code} security name is missing or a placeholder")
+    # Check the original text before strip() can hide boundary controls or line breaks.
+    if "\ufffd" in value or any(unicodedata.category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in value):
+        raise EvidenceError(f"{code} security name contains invalid characters")
     return value.strip()
 
 
@@ -267,7 +277,7 @@ def _snapshot(path: Path, pin: str, market: str, target: date) -> tuple[date, di
             elif item["delisted_date"] is not None:
                 raise EvidenceError(f"{code} has a delisting date in the {status} partition")
             securities[code] = Security(
-                code, _text(item["name"], "security name"), status, listed.isoformat(),
+                code, _security_name(item["name"], code), status, listed.isoformat(),
                 delisted.isoformat() if delisted is not None else None,
                 entry.isoformat() if entry is not None else None,
                 issuer_listed.isoformat() if issuer_listed is not None else None,
@@ -286,7 +296,7 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
             raise EvidenceError(f"{action} is incompatible with status {status} for {code}")
         if action in ("list", "relist", "bse_selected_tier_migration"):
             _check_instrument(item["instrument_type"])
-            name = _text(item["name"], "listing name")
+            name = _security_name(item["name"], code)
             if action == "bse_selected_tier_migration":
                 listed = _day(item["selected_tier_listed_date"], "selected_tier_listed_date")
                 _check_beijing_opening_migration(market, listed, effective_on)
@@ -298,7 +308,7 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
                 securities[code] = Security(code, name, next_status, effective_on.isoformat())
         elif action == "replace_issuer" and stock is not None:
             _check_instrument(item["instrument_type"])
-            name = _text(item["name"], "successor issuer name")
+            name = _security_name(item["name"], code)
             previous_exit = _day(item["previous_issuer_delisted_date"], "predecessor delisting date")
             if stock.delisted_date != previous_exit.isoformat():
                 raise EvidenceError(f"predecessor delisting date does not match the history for {code}")
@@ -313,7 +323,7 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
         if action == "terminate":
             securities[code] = replace(stock, status="D", delisted_date=effective_on.isoformat())
         elif action == "rename":
-            new_name = _text(item["name"], "new name")
+            new_name = _security_name(item["name"], code)
             if stock.name == new_name:
                 raise EvidenceError(f"rename does not change the name for {code}")
             securities[code] = replace(stock, name=new_name)

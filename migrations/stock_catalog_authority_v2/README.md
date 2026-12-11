@@ -15,6 +15,8 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 | 事件段 | `format=markethub-catalog-authority-events-v2`、`scope`、`market`、`source`、`source_evidence_sha256`、`from_exclusive`、`through`、`complete=true`、`complete_through_utc`、`observed_at_utc`、`count`、`events`。每段从上个截止点接续，首段连接快照截止点。没有事件的已确认时段也要提供零行段。 |
 | 跨市场转板 | `format=markethub-catalog-authority-transfer-v2`、`scope`、`source`、`source_evidence_sha256`、`from_market`、`from_code`、`to_market`、`to_code`、`termination_date`、`listing_date`、`issuer_continuity=true`。将确认同一发行人连续性的文件摘要列入 `transfers_sha256`。旧市场的终止生效日和新市场的上市生效日都要与各市场输入逐项相符。 |
 
+快照和所有带 `name` 的事件都须提供有效证券名称。复核拒绝空白、去除首尾空格后仅为 `-` 的占位值，以及含解码替换符（U+FFFD）、控制字符、格式控制符、未配对代理码点、行分隔符或段落分隔符的名称。名称内的空格与连字符保留，如 `优刻得-W`。若退市登记中的简称栏为 `-`，须由来源方核实名称并重新提交证据。复核入口不代填，校验失败返回 20。
+
 所有回执以对应日期的北京时间 15:30 为截止点，`complete_through_utc` 写成该日 07:30 UTC。观测不能早于所声明的截止点。事件用 `effective_at_utc` 记录生效时刻，只给生效日的正式公告按当日北京时间 00:00 归一。事件时间须落在前一截止点之后且不晚于当前截止点。同一生效时刻按来源确认的正整数 `sequence` 排序。稳定的 `source_event_id` 在同一市场内不得重复。归一化时以原始事件的发行方与稳定编号确定该标识，独立于回执的来源标签。
 
 同一市场的后继发行人沿用证券代码时，已核实的快照可用 `listed_date` 保留代码的历史上市日，并用 `current_issuer_listed_date` 记录现发行人证券的上市日。两个日期均须由固定的原始证据支持。现发行人上市日须晚于该代码进入市场的日期，且不得晚于快照截止日或该发行人证券的终止上市日。复核输出保留这两个日期，快照仍以同一市场和代码只计一个身份。带此字段的证券作为转板目的地时，用现发行人上市日对账。沪市 600018 的代码沿革见[原发行人终止上市公告](https://finance.sina.cn/sa/2006-10-19/detail-ikknscsi3838647.d.html)和[上交所年鉴](https://www.sse.com.cn/aboutus/publication/yearly/documents/c/10061087/files/5d57e51da9af4c2b946cc14811c6c4c3.pdf#page=278)。
