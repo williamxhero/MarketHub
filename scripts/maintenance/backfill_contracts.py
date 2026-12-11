@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 from inspect import signature
 import json
@@ -18,6 +19,9 @@ import tempfile
 
 
 MIN_ACTIVE_BACKFILL_STOCKS = 1000
+MONEY_FLOW_FIELDS = ("main_inflow", "main_outflow", "net_inflow", "active_buy_amount")
+# Four directional buckets may each be rounded independently to 0.01 ten-thousand yuan.
+AMOUNT_ROUNDING_TOLERANCE_YUAN = 200
 WORKER_RUN_ID_ENV = "MARKETHUB_BACKFILL_WORKER_RUN_ID"
 FUNDED_SCOPE_RECEIPT_ENV = "MARKETHUB_BACKFILL_FUNDED_SCOPE_RECEIPT"
 FUNDED_SCOPE_RECEIPT_SHA256_ENV = "MARKETHUB_BACKFILL_FUNDED_SCOPE_RECEIPT_SHA256"
@@ -357,13 +361,34 @@ def read_exact_stock_money_flow_facts(trade_date: str, markets: Mapping[str, str
     return rows
 
 
-def stock_money_flow_fact_digest(trade_date: str, markets: Mapping[str, str], *, cursor) -> str:
+def require_money_flow_within_turnover(
+    trade_date: str, market: str, code: str, turnover: float, row: Mapping[str, object],
+) -> None:
+    if not math.isfinite(turnover):
+        raise RuntimeError(f"资金流定日行情无有效成交额: trade_date={trade_date} market={market} code={code}")
+    for field in MONEY_FLOW_FIELDS:
+        amount = abs(float(row[field]))
+        # Compare the reported decimal amounts without rounding the difference in binary.
+        if amount > turnover and (
+            Fraction(str(amount)) - Fraction(str(turnover)) > AMOUNT_ROUNDING_TOLERANCE_YUAN
+        ):
+            raise RuntimeError(
+                f"资金流金额超过定日成交额: trade_date={trade_date} market={market} code={code} field={field}"
+            )
+
+
+def stock_money_flow_fact_digest(
+    trade_date: str, markets: Mapping[str, str], *, cursor, reviewed_quotes: Mapping[tuple[str, str], dict] | None = None,
+) -> str:
     rows = read_exact_stock_money_flow_facts(trade_date, markets, cursor=cursor)
     payload = []
     for row in rows:
-        values = [row[field] for field in ("main_inflow", "main_outflow", "net_inflow", "active_buy_amount")]
+        values = [row[field] for field in MONEY_FLOW_FIELDS]
         if any(not _valid_metric(value) for value in values) or not isinstance(row["source"], str):
             raise RuntimeError(f"资金流事实字段无效: trade_date={trade_date} market={row['market']} code={row['code']}")
+        if reviewed_quotes is not None:
+            market, code = row["market"], row["code"]
+            require_money_flow_within_turnover(trade_date, market, code, reviewed_quotes[market, code]["amount"], row)
         payload.append([row["market"], row["code"], *[float(value) for value in values], row["source"]])
     data = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
     return sha256(data).hexdigest()
