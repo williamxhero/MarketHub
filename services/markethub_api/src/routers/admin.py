@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import anyio.to_thread
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from services import adj_factor_warmup, admin_runtime, stocks
 
@@ -37,7 +37,7 @@ class SourceInstancePayload(BaseModel):
     instance_id: str
     package_id: str
     display_name: str
-    enabled: bool = True
+    enabled: StrictBool = False
     priority: int = 100
     timeout_seconds: int | None = None
     config_values: dict[str, str] = {}
@@ -46,7 +46,7 @@ class SourceInstancePayload(BaseModel):
 
 
 class SourceInstanceEnabledPayload(BaseModel):
-    enabled: bool
+    enabled: StrictBool
 
 
 class SourcePackageOrderPayload(BaseModel):
