@@ -32,7 +32,8 @@ ARTIFACTS = ("daily", "price_bands", "adjustment_factors")
 ORDINARY_DRAFT_FORMAT = "markethub-dated-ordinary-ashare-facts-draft-v1"
 MAX_BYTES = 40 * 1024 * 1024
 # TDX change and percentage change are rounded to four decimal places.
-HALF_QUOTE_UNIT = Fraction("0.00005")
+QUOTE_UNIT = Fraction("0.0001")
+HALF_QUOTE_UNIT = QUOTE_UNIT / 2
 
 
 class ScopeError(ValueError):
@@ -206,11 +207,14 @@ def check_quote_values(daily: dict, bands: dict) -> None:
                 and all(real_value(row[col]) for col in ("change", "pct_chg"))
                 and row["low"] <= min(row["open"], row["close"])
                 and max(row["open"], row["close"]) <= row["high"], f"invalid daily values: {key}")
+        change, pct_chg = Fraction(str(row["change"])), Fraction(str(row["pct_chg"]))
+        require(change % QUOTE_UNIT == 0 and pct_chg % QUOTE_UNIT == 0,
+                f"daily change or percentage exceeds four decimal places: {key}")
         # Compare against the unrounded price difference, including exact half-unit ties.
         previous = Fraction(str(row["pre_close"]))
         delta = Fraction(str(row["close"])) - previous
-        require(abs(Fraction(str(row["change"])) - delta) <= HALF_QUOTE_UNIT
-                and abs(Fraction(str(row["pct_chg"])) - delta * 100 / previous) <= HALF_QUOTE_UNIT,
+        require(abs(change - delta) <= HALF_QUOTE_UNIT
+                and abs(pct_chg - delta * 100 / previous) <= HALF_QUOTE_UNIT,
                 f"daily change disagrees with closing prices: {key}")
         require(key in bands, f"missing price band: {key}")
         band = bands[key]
