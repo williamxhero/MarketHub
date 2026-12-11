@@ -206,7 +206,8 @@ if expected and str(value.get("version", value.get("release", ""))) != expected:
 check_due_owner() {
   # Only ENOENT means absent. Shell -e also returns false for EACCES/ELOOP.
   python3 -I -S - "$runtime_root" "$app_root" "$env_path" "$global_lock_path" "$maintenance_lock_path" \
-    "${owner_paths[@]}" "${MARKETHUB_OWNER_STATE_PATH:-}" <<'PY'
+    "${owner_paths[@]}" "${MARKETHUB_OWNER_STATE_PATH:-}" \
+    "${MARKETHUB_DATA_UPDATE_ROOT:-$runtime_root/data-update}/pending-required-owner" <<'PY'
 import os
 import sys
 
@@ -234,8 +235,10 @@ for path in owners:
     except OSError as exc:
         refuse(f"cannot verify owner marker: {exc}")
     refuse(f"active owner marker: {path}")
-if {os.path.realpath(p) for p in locks} & {os.path.realpath(p) for p in owners}:
-    refuse("cutover lock collides with owner path")
+for lock in map(os.path.realpath, locks):
+    for owner in map(os.path.realpath, owners):
+        if lock == owner or lock.startswith(owner + "/") or owner.startswith(lock + "/"):
+            refuse("cutover lock collides with owner path")
 PY
 }
 
@@ -244,7 +247,7 @@ load_deployment_env() {
   # Import data for a fixed set of names; no shell text, PATH or loader settings.
   local key present value
   local -a keys=(MARKETHUB_RUNTIME_ROOT MARKETHUB_GLOBAL_UPDATE_LOCK_PATH
-    MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK MARKETHUB_OWNER_STATE_PATH
+    MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK MARKETHUB_OWNER_STATE_PATH MARKETHUB_DATA_UPDATE_ROOT
     MARKETHUB_DB_{,ADMIN_}{HOST,PORT,NAME,USER,PASSWORD})
   {
     for key in "${keys[@]}"; do
@@ -276,7 +279,8 @@ read_cutover_paths() {
   printf '%s\0' "${MARKETHUB_RUNTIME_ROOT:-$runtime_root}" \
     "${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$runtime_root/locks/global-data-update.lock}" \
     "${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-$runtime_root/audit/stock-bar-maintenance.lock}" \
-    "${MARKETHUB_OWNER_STATE_PATH:-}"
+    "${MARKETHUB_OWNER_STATE_PATH:-}" \
+    "${MARKETHUB_DATA_UPDATE_ROOT:-$runtime_root/data-update}/pending-required-owner"
 }
 
 verify_cutover_locks() {
@@ -288,7 +292,7 @@ verify_cutover_locks() {
 }
 
 acquire_cutover_locks() {
-  local configured_runtime configured_owner path
+  local configured_runtime configured_owner configured_required_owner path
   readonly runtime_root env_path RUNTIME_ROOT="$runtime_root"
   [[ ! -L "$env_path" ]] || { echo "refusing symlink deployment environment: $env_path" >&2; exit 64; }
   {
@@ -296,10 +300,12 @@ acquire_cutover_locks() {
     IFS= read -r -d '' global_lock_path
     IFS= read -r -d '' maintenance_lock_path
     IFS= read -r -d '' configured_owner
+    IFS= read -r -d '' configured_required_owner
   } < <(read_cutover_paths)
   wait "$!"  # A successful read alone does not prove the env loader succeeded.
   readonly global_lock_path maintenance_lock_path
   readonly -a owner_paths=("$runtime_root/data-update/pending-due-owner" "$runtime_root/audit/pending-due-owner"
+    "$runtime_root/data-update/pending-required-owner" "$configured_required_owner"
     "${MARKETHUB_OWNER_STATE_PATH:-}" "$configured_owner")
   if [[ "$runtime_root" != /* || "$runtime_root" == */ || "$configured_runtime" != "$runtime_root" ]]; then
     echo "MARKETHUB_RUNTIME_ROOT must match the absolute deployment runtime root" >&2

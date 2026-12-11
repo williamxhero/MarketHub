@@ -4,6 +4,8 @@ set -Eeuo pipefail
 # 04:00 全局数据更新入口：数据更新成功结束后，再执行数据健康检查。
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 requested_root="${MARKETHUB_RUNTIME_ROOT:-}"
+requested_lock="${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-}"
+requested_update_root="${MARKETHUB_DATA_UPDATE_ROOT:-}"
 requested_task_url="${MARKETHUB_TASK_CENTER_URL:-}"
 RUNTIME_ROOT="${requested_root:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 ENV_PATH="${MARKETHUB_ENV_PATH:-$RUNTIME_ROOT/env/markethub.env}"
@@ -59,6 +61,16 @@ MARKETHUB_CAPTURE_RUNS_ENDPOINT="${MARKETHUB_CAPTURE_RUNS_ENDPOINT:-/api/admin/c
 MARKETHUB_HEALTH_CAPTURE_ENDPOINT="${MARKETHUB_HEALTH_CAPTURE_ENDPOINT:-/api/admin/capture/run-due}"
 MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS="${MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS:-14400}"
 MARKETHUB_DUE_CAPTURE_PENDING_PATH="$RUNTIME_ROOT/data-update/pending-due-owner"
+if [[ -n "$requested_lock" && "$requested_lock" != "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH" ]]; then
+    echo "Conflicting global update lock in $ENV_PATH" >&2
+    exit 64
+fi
+export MARKETHUB_GLOBAL_UPDATE_LOCK_PATH
+if [[ -n "$requested_update_root" && "$requested_update_root" != "${MARKETHUB_DATA_UPDATE_ROOT:-}" ]]; then
+    echo "Conflicting data update root in $ENV_PATH" >&2
+    exit 64
+fi
+UPDATE_ROOT="${MARKETHUB_DATA_UPDATE_ROOT:-$RUNTIME_ROOT/data-update}"
 MARKETHUB_GLOBAL_UPDATE_REQUIRED_CAPABILITIES="${MARKETHUB_GLOBAL_UPDATE_REQUIRED_CAPABILITIES:-stocks.quotes.daily_snapshot,indexes.quotes.daily}"
 # The publication is gated on its own declared health dependencies, not on the
 # platform-wide aggregate.  The aggregate covers every registered capability,
@@ -87,12 +99,43 @@ acquire_global_update_lock() {
             return 64
             ;;
     esac
-    mkdir -p "$(dirname "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH")"
-    exec {MARKETHUB_GLOBAL_UPDATE_LOCK_FD}>"$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH"
+    local path="$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH" resolved_lock reserved
+    [[ "$path" == /* && "$UPDATE_ROOT" == /* ]] || return 64
+    # Bash -e cannot distinguish an absent owner from an inaccessible directory.
+    "$MARKETHUB_PYTHON" -I -S - "$RUNTIME_ROOT/data-update" "$UPDATE_ROOT" <<'PY' || return 64
+import os
+import sys
+
+for root in set(sys.argv[1:]):
+    try:
+        os.lstat(os.path.join(root, "pending-required-owner"))
+    except FileNotFoundError:
+        if os.path.islink(root) and not os.path.isdir(root):
+            raise SystemExit("invalid data update directory")
+PY
+    resolved_lock=$(realpath -m -- "$path") || return 64
+    for reserved in "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" "$RUNTIME_ROOT/data-update/pending-required-owner" \
+        "$UPDATE_ROOT/pending-required-owner"; do
+        reserved=$(realpath -m -- "$reserved") || return 64
+        [[ "$resolved_lock/" != "$reserved/"* ]] || return 64
+    done
+    mkdir -p -- "$(dirname -- "$path")" || return 64
+    if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ||
+          "$path" -ef "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ||
+          "$path" -ef "$RUNTIME_ROOT/data-update/pending-required-owner" ]]; then
+        log "global_update_outcome=blocked reason=unsafe_lock_path"
+        return 64
+    fi
+    exec {MARKETHUB_GLOBAL_UPDATE_LOCK_FD}>>"$path" || return 64
+    [[ "$path" -ef "/proc/$BASHPID/fd/$MARKETHUB_GLOBAL_UPDATE_LOCK_FD" &&
+       "$(stat -c %h -- "$path")" == 1 ]] || return 64
     if ! flock -w "$MARKETHUB_GLOBAL_UPDATE_LOCK_TIMEOUT_SECONDS" "$MARKETHUB_GLOBAL_UPDATE_LOCK_FD"; then
         log "全局更新锁超时 path=$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH timeout_seconds=$MARKETHUB_GLOBAL_UPDATE_LOCK_TIMEOUT_SECONDS；未启动重复采集或发布"
         return 75
     fi
+    # The name may have been replaced while flock waited on the old inode.
+    [[ ! -L "$path" && "$path" -ef "/proc/$BASHPID/fd/$MARKETHUB_GLOBAL_UPDATE_LOCK_FD" &&
+       "$(stat -c %h -- "$path")" == 1 ]] || return 64
     log "已获得全局更新锁 path=$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH"
 }
 
@@ -135,6 +178,13 @@ run_suspension_reconcile_preflight() {
 }
 
 run_once() {
+    local required_owner
+    for required_owner in "$RUNTIME_ROOT/data-update/pending-required-owner" "$UPDATE_ROOT/pending-required-owner"; do
+        if [[ -e "$required_owner" || -L "$required_owner" ]]; then
+            log "global_update_capture_outcome=blocked reason=previous_required_owner_unknown"
+            return 75
+        fi
+    done
     if [ "$MARKETHUB_HEALTH_CAPTURE_ENDPOINT" != "/api/admin/capture/run-due" ] ||
         ! [[ "$MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
         log "无效的同步采集配置 endpoint=$MARKETHUB_HEALTH_CAPTURE_ENDPOINT timeout_seconds=$MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS"
@@ -157,6 +207,7 @@ run_once() {
         fi
     fi
     run_suspension_reconcile_preflight
+    MARKETHUB_INHERITED_UPDATE_FD="$MARKETHUB_GLOBAL_UPDATE_LOCK_FD" \
     MARKETHUB_CAPTURE_ENDPOINT="$MARKETHUB_HEALTH_CAPTURE_ENDPOINT" \
         MARKETHUB_CAPTURE_TIMEOUT_SECONDS="$MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS" \
         MARKETHUB_DUE_CAPTURE_PENDING_PATH="$MARKETHUB_DUE_CAPTURE_PENDING_PATH" \

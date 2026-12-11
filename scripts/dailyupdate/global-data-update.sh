@@ -5,10 +5,31 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME_ROOT="${MARKETHUB_RUNTIME_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 ENV_PATH="${MARKETHUB_ENV_PATH:-$RUNTIME_ROOT/env/markethub.env}"
 
-if [ -f "$ENV_PATH" ]; then
-    set -a
-    . "$ENV_PATH"
-    set +a
+# A health wrapper sourcing the recovery functions already has its locked
+# configuration. A child process must not silently switch away from it.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    declare -A requested=()
+    for key in MARKETHUB_INHERITED_UPDATE_FD MARKETHUB_RUNTIME_ROOT MARKETHUB_DATA_UPDATE_ROOT MARKETHUB_GLOBAL_UPDATE_LOCK_PATH MARKETHUB_DUE_CAPTURE_PENDING_PATH \
+        MARKETHUB_CAPTURE_ENDPOINT MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE \
+        MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES MARKETHUB_CHECKPOINT_RESUME_ENDPOINT; do
+        if [[ -v "$key" ]]; then requested[$key]="${!key}"; fi
+    done
+    if [[ -f "$ENV_PATH" ]]; then
+        set -a
+        . "$ENV_PATH"
+        set +a
+    elif [[ -n "${MARKETHUB_ENV_PATH:-}" ]]; then
+        echo "MARKETHUB_ENV_PATH does not name a file: $ENV_PATH" >&2
+        exit 64
+    fi
+    for key in "${!requested[@]}"; do
+        if [[ "${!key-}" != "${requested[$key]}" ]]; then
+            echo "Conflicting $key in $ENV_PATH" >&2
+            exit 64
+        fi
+    done
+    RUNTIME_ROOT="${MARKETHUB_RUNTIME_ROOT:-$RUNTIME_ROOT}"
+    [[ "$RUNTIME_ROOT" == /* ]] || exit 64
 fi
 
 MARKETHUB_HOST="${MARKETHUB_HOST:-127.0.0.1}"
@@ -37,23 +58,126 @@ log() {
     printf '[%s] %s\n' "$(date '+%F %T')" "$1"
 }
 
+check_owner_lock() {
+    local path=$1
+    [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] &&
+        [[ ! "$path" -ef "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ]] &&
+        [[ ! "$path" -ef "$RUNTIME_ROOT/data-update/pending-required-owner" ]] &&
+        [[ ! -e "$path" || "$(stat -c %h -- "$path")" == 1 ]]
+}
+
+acquire_update_lock() {
+    local path="$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH" marker="${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}"
+    local canonical="$RUNTIME_ROOT/data-update/pending-due-owner"
+    [[ "$path" == /* && "$RUN_ROOT" == /* ]] || return 64
+    # Bash -e cannot distinguish an absent owner from an inaccessible directory.
+    "$MARKETHUB_PYTHON" -I -S - "$RUNTIME_ROOT/data-update" "$RUN_ROOT" <<'PY' || return 64
+import os
+import sys
+
+for root in set(sys.argv[1:]):
+    try:
+        os.lstat(os.path.join(root, "pending-required-owner"))
+    except FileNotFoundError:
+        if os.path.islink(root) and not os.path.isdir(root):
+            raise SystemExit("invalid data update directory")
+PY
+    if [[ "$1" == recovery ]]; then
+        [[ -f "$marker" && ! -L "$marker" ]] || return 75
+        if [[ -e "$canonical" || -L "$canonical" ]]; then
+            [[ ! -L "$canonical" && "$marker" -ef "$canonical" ]] || return 75
+        fi
+    fi
+    local lock_path required_path pending
+    lock_path=$(realpath -m -- "$path") || return 75
+    for pending in "$canonical" "$marker"; do
+        [[ -n "$pending" ]] || continue
+        required_path=$(realpath -m -- "$pending") || return 75
+        [[ "$lock_path/" != "$required_path/"* && ! "$path" -ef "$pending" ]] || return 75
+    done
+    for pending in "$RUNTIME_ROOT/data-update/pending-required-owner" "$RUN_ROOT/pending-required-owner"; do
+        if [[ -e "$pending" || -L "$pending" ]]; then
+            log "capture_event=recovery_blocked reason=previous_required_owner_unknown"
+            return 75
+        fi
+        required_path=$(realpath -m -- "$pending") || return 75
+        [[ "$lock_path/" != "$required_path/"* ]] || return 75
+    done
+    mkdir -p -- "$(dirname -- "$path")" || return 75
+    check_owner_lock "$path" || return 75
+    # A wrapper holds this open file description through health and publication.
+    # Reacquire on the same descriptor. A descriptor number alone is not ownership.
+    if [[ "$1" == normal && -n "${MARKETHUB_INHERITED_UPDATE_FD:-}" ]]; then
+        update_lock_fd="$MARKETHUB_INHERITED_UPDATE_FD"
+        [[ "$update_lock_fd" =~ ^[0-9]+$ && "$path" -ef "/proc/$BASHPID/fd/$update_lock_fd" ]] || return 75
+    else
+        exec {update_lock_fd}>>"$path" || return 75
+    fi
+    flock -n "$update_lock_fd" || return 75
+    check_owner_lock "$path" && [[ "$path" -ef "/proc/$BASHPID/fd/$update_lock_fd" ]] || return 75
+}
+
 preprocess() {
     mkdir -p "$RESULT_DIR"
     test -x "$MARKETHUB_PYTHON"
-    curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "$MARKETHUB_BASE_URL/api/health" >/dev/null
+    curl --disable --globoff --fail --silent --show-error --connect-timeout 10 --max-time 30 "$MARKETHUB_BASE_URL/api/health" >/dev/null
+}
+
+required_capture_result() {
+    "$MARKETHUB_PYTHON" - "$1" "$2" "$3" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def reject_constant(value):
+    raise ValueError(value)
+
+
+path, http, capability_id = sys.argv[1:]
+try:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique_keys, parse_constant=reject_constant)
+except (OSError, ValueError):
+    payload = None
+if not isinstance(payload, dict):
+    print("unknown")
+elif http != "200" and any(key in payload for key in ("id", "status", "capability_id")):
+    print("unknown")
+elif http == "503" and payload.get("code") == "CAPTURE_POLICY_UNAVAILABLE":
+    print("policy_unavailable")
+elif http == "404" and payload.get("code") == "UNKNOWN_RESOURCE" and (
+    payload.get("message") == f"未知 capture 策略: {capability_id}"
+):
+    print("policy_missing")
+elif http == "200" and "code" not in payload and payload.get("capability_id") == capability_id and (
+    type(payload.get("id")) is int and 0 < payload["id"] < 2**63
+) and payload.get("status") in ("success", "partial", "failed", "skipped"):
+    print(payload["status"], payload["id"])
+else:
+    print("unknown")
+PY
 }
 
 core_execute() {
     local capability_id
     local capture_path
     local attempt_path
-    local safe_capability_id
     local attempt
     local max_attempts
     local retry_delay
     local status
     local reason
 
+    # Direct synchronous callers need the same durable, cross-run proof as the wrapper.
+    if [[ "$MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE" == 1 && "${MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS:-}" == 1 ]]; then
+        MARKETHUB_DUE_CAPTURE_PENDING_PATH="${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-$RUNTIME_ROOT/data-update/pending-due-owner}"
+    fi
     if [ -n "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ] &&
         { [ "$MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE" != 1 ] ||
             [ "$MARKETHUB_CAPTURE_ENDPOINT" != /api/admin/capture/run-due ] ||
@@ -62,10 +186,22 @@ core_execute() {
         return 64
     fi
 
+    local REQUIRED_CAPTURE_OWNER="$RUNTIME_ROOT/data-update/pending-required-owner"
+    local http_code result outcome capture_run_id
+    local -a required_capabilities
+    local pending
+    for pending in "$REQUIRED_CAPTURE_OWNER" "$RUN_ROOT/pending-required-owner" \
+        "$RUNTIME_ROOT/data-update/pending-due-owner" "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}"; do
+        if [[ -e "$pending" || -L "$pending" ]]; then
+            log "capture_event=required_blocked reason=previous_owner_unknown path=$pending"
+            return 75
+        fi
+    done
+    mkdir -p -- "$RUNTIME_ROOT/data-update"
     IFS=',' read -r -a required_capabilities <<< "$MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES"
     max_attempts="$MARKETHUB_REQUIRED_CAPTURE_RETRIES"
     retry_delay="$MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS"
-    if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+    if ! [[ "$max_attempts" =~ ^[1-9][0-9]{0,17}$ ]]; then
         log "无效的 MARKETHUB_REQUIRED_CAPTURE_RETRIES=$max_attempts"
         return 64
     fi
@@ -73,46 +209,91 @@ core_execute() {
         log "无效的 MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS=$retry_delay"
         return 64
     fi
+    local -A seen_capabilities=() seen_runs=()
+    local -a requested_capabilities=()
+    if [[ "$MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES" == *$'\n'* || "$MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES" == *, ]]; then
+        return 64
+    fi
     for capability_id in "${required_capabilities[@]}"; do
-        capability_id="$(printf '%s' "$capability_id" | xargs)"
-        [ -n "$capability_id" ] || continue
-        safe_capability_id="${capability_id//[^A-Za-z0-9_.-]/_}"
-        capture_path="$RESULT_DIR/$RUN_ID.required-$safe_capability_id.json"
+        if ! [[ "$capability_id" =~ ^[[:blank:]]*([A-Za-z0-9_][A-Za-z0-9_.-]*)[[:blank:]]*$ ]]; then
+            return 64
+        fi
+        capability_id="${BASH_REMATCH[1]}"
+        [[ ! -v "seen_capabilities[$capability_id]" ]] || return 64
+        seen_capabilities[$capability_id]=1
+        requested_capabilities+=("$capability_id")
+    done
+    for capability_id in "${requested_capabilities[@]}"; do
+        capture_path="$RESULT_DIR/$RUN_ID.required-$capability_id.json"
         log "capture_event=required_started capability_id=$capability_id max_attempts=$max_attempts timeout_seconds=${MARKETHUB_REQUIRED_CAPTURE_TIMEOUT_SECONDS:-3600}"
         for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-            attempt_path="$capture_path.attempt-$attempt"
-            log "capture_event=required_attempt capability_id=$capability_id attempt=$attempt/$max_attempts"
-            if curl --fail --silent --show-error --connect-timeout 10 --max-time "${MARKETHUB_REQUIRED_CAPTURE_TIMEOUT_SECONDS:-3600}" \
-                -X POST "$MARKETHUB_BASE_URL/api/admin/capture-runs/$capability_id" \
-                -o "$attempt_path"; then
-                if "$MARKETHUB_PYTHON" - "$attempt_path" "$capability_id" <<'PY'
-from __future__ import annotations
-
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-capability_id = sys.argv[2]
-if not isinstance(payload, dict) or payload.get("status") != "success":
-    raise SystemExit(f"required capture failed capability_id={capability_id} payload={payload}")
-print(f"capture_event=required_completed capability_id={capability_id} capture_run_id={payload.get('id', '')}")
-PY
-                then
-                    cp -- "$attempt_path" "$capture_path"
-                    log "capture_event=required_completed capability_id=$capability_id attempt=$attempt/$max_attempts"
-                    break
-                else
-                    status=$?
-                    reason="capture_status_failed"
-                fi
-            else
-                status=$?
-                reason="curl_exit_$status"
-                [ "$status" -eq 28 ] && reason="timeout"
+            if ! mkdir -- "$REQUIRED_CAPTURE_OWNER"; then
+                log "capture_event=required_blocked reason=required_owner_unavailable path=$REQUIRED_CAPTURE_OWNER"
+                return 75
             fi
-            log "capture_event=required_failed capability_id=$capability_id reason=$reason attempt=$attempt/$max_attempts"
-            if [ "$attempt" -eq "$max_attempts" ]; then
+            attempt_path=$(mktemp -- "$capture_path.attempt-$attempt.XXXXXXXX")
+            printf 'capability_id=%s\nstarted_at=%s\nattempt_path=%s\n' "$capability_id" \
+                "$(date -u '+%FT%TZ')" "$attempt_path" > "$REQUIRED_CAPTURE_OWNER/request"
+            log "capture_event=required_attempt capability_id=$capability_id attempt=$attempt/$max_attempts"
+            status=0
+            http_code=$(curl --disable --globoff --fail-with-body --silent --show-error --write-out '%{http_code}' \
+                --connect-timeout 10 --max-time "${MARKETHUB_REQUIRED_CAPTURE_TIMEOUT_SECONDS:-3600}" \
+                -X POST "$MARKETHUB_BASE_URL/api/admin/capture-runs/$capability_id" \
+                -o "$attempt_path") || status=$?
+            outcome=unknown
+            printf 'http_status=%s\ncurl_exit=%s\n' "$http_code" "$status" > "$attempt_path.transport"
+            if [[ ( "$status" == 0 && "$http_code" == 200 ) ||
+                  ( "$status" == 22 && ( "$http_code" == 404 || "$http_code" == 503 ) ) ]]; then
+                result=$(required_capture_result "$attempt_path" "$http_code" "$capability_id")
+                read -r outcome capture_run_id <<< "$result"
+                if [[ -n "$capture_run_id" ]]; then
+                    if [[ -v "seen_runs[$capture_run_id]" ]]; then
+                        outcome=unknown
+                    else
+                        seen_runs[$capture_run_id]=1
+                    fi
+                fi
+            elif [ "$status" -eq 7 ] && [ "$http_code" = "000" ]; then
+                outcome=connect_failed
+            fi
+            case "$outcome" in
+                success)
+                    # Preserve every attempt, including same-second invocations.
+                    local summary_path
+                    summary_path=$(mktemp -- "$capture_path.XXXXXXXX")
+                    cp -- "$attempt_path" "$summary_path"
+                    mv -T -- "$summary_path" "$capture_path"
+                    ;;
+                partial|failed|skipped)
+                    status=1
+                    reason="capture_status_$outcome"
+                    ;;
+                policy_missing|policy_unavailable)
+                    reason="capture_$outcome"
+                    ;;
+                connect_failed)
+                    reason="$outcome"
+                    ;;
+                *)
+                    # A recent run row without a request ID cannot prove who owns this POST.
+                    curl --disable --globoff --fail --silent --show-error --connect-timeout 5 --max-time 10 --get \
+                        --data-urlencode "capability_id=$capability_id" --data-urlencode 'limit=20' \
+                        "$MARKETHUB_BASE_URL/api/admin/capture-runs" \
+                        -o "$REQUIRED_CAPTURE_OWNER/recent-runs.json" || true
+                    [ "$status" -ne 0 ] || status=1
+                    log "capture_event=required_failed capability_id=$capability_id reason=required_owner_unknown http_status=$http_code curl_exit=$status attempt=$attempt/$max_attempts path=$REQUIRED_CAPTURE_OWNER"
+                    return "$status"
+                    ;;
+            esac
+            mv -T -- "$REQUIRED_CAPTURE_OWNER/request" "$attempt_path.request"
+            rmdir -- "$REQUIRED_CAPTURE_OWNER"
+            if [ "$outcome" = "success" ]; then
+                log "capture_event=required_completed capability_id=$capability_id capture_run_id=$capture_run_id"
+                log "capture_event=required_completed capability_id=$capability_id attempt=$attempt/$max_attempts"
+                break
+            fi
+            log "capture_event=required_failed capability_id=$capability_id reason=$reason http_status=$http_code attempt=$attempt/$max_attempts"
+            if [ "$outcome" = "policy_missing" ] || [ "$attempt" -eq "$max_attempts" ]; then
                 return "$status"
             fi
             log "capture_event=required_retry_scheduled capability_id=$capability_id delay_seconds=$retry_delay"
@@ -136,21 +317,28 @@ PY
                 ln -T -- "$receipt_dir/owner" "$MARKETHUB_DUE_CAPTURE_PENDING_PATH"
                 RESULT_PATH="$receipt_dir/response.tmp"
             fi
-            curl --fail --silent --show-error --connect-timeout 10 --max-time "${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-60}" \
-                -X POST "$MARKETHUB_BASE_URL$MARKETHUB_CAPTURE_ENDPOINT" \
-                -o "$RESULT_PATH" || {
-                    local status=$?
-                    local reason="curl_exit_$status"
-                    [ "$status" -eq 28 ] && reason="timeout"
-                    log "capture_event=due_enqueue_failed endpoint=$MARKETHUB_CAPTURE_ENDPOINT reason=$reason"
-                    return "$status"
-                }
+            local response_status
+            status=0
+            response_status=$(curl --disable --globoff --fail-with-body --silent --show-error --connect-timeout 10 \
+                --max-time "${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-60}" -X POST "$MARKETHUB_BASE_URL$MARKETHUB_CAPTURE_ENDPOINT" \
+                -o "$RESULT_PATH" --write-out '%{http_code}') || status=$?
             if [ -n "$receipt_dir" ]; then
-                # A parseable temporary file can still come from a failed transfer.
-                mv -T -- "$RESULT_PATH" "$receipt_dir/response.json"
+                printf '%s\n' "$response_status" > "$receipt_dir/http-status"
+            fi
+            if (( status != 0 )) || [[ ! "$response_status" =~ ^2[0-9]{2}$ ]]; then
+                log "capture_event=due_enqueue_failed endpoint=$MARKETHUB_CAPTURE_ENDPOINT curl_exit=$status http_status=$response_status"
+                (( status != 0 )) || status=22
+                return "$status"
+            fi
+            if [ -n "$receipt_dir" ]; then
+                # Neither a redirect nor a partial transport may leave a completion receipt.
+                save_once "$RESULT_PATH" "$receipt_dir/response.json"
                 RESULT_PATH="$receipt_dir/response.json"
+                # Only publish a recoverable completion proof after checking this
+                # response against every required attempt, including failed retries.
+                validate_capture_response sync "$RESULT_PATH" "${!seen_runs[@]}"
                 sha256sum < "$RESULT_PATH" > "$receipt_dir/response-complete.tmp"
-                mv -T -- "$receipt_dir/response-complete.tmp" "$receipt_dir/response-complete"
+                save_once "$receipt_dir/response-complete.tmp" "$receipt_dir/response-complete"
             fi
             ;;
         *)
@@ -160,78 +348,113 @@ PY
     esac
 }
 
-postprocess() {
-    "$MARKETHUB_PYTHON" - "$RESULT_PATH" <<'PY'
-from __future__ import annotations
+# Both files are on the same filesystem. A racing destination must survive.
+save_once() {
+    ln -T -- "$1" "$2" && rm -- "$1"
+}
 
+validate_capture_response() {
+    "$MARKETHUB_PYTHON" - "$@" <<'PY'
 import json
-import os
+import re
 import sys
+from hashlib import sha256
 from pathlib import Path
 
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-require_success = os.environ.get("MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS") == "1"
-if isinstance(payload, dict):
-    if require_success:
-        raise SystemExit("同步到期采集未返回完整运行结果")
+
+def unique_fields(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise SystemExit("duplicate capture response field")
+    return result
+
+
+def reject_constant(value):
+    raise SystemExit("invalid JSON number: " + value)
+
+
+def run_identity(row):
+    if not isinstance(row, dict) or "code" in row or type(row.get("id")) is not int or not 0 < row["id"] < 2**63:
+        raise SystemExit("missing or invalid capture run id")
+    capability = row.get("capability_id")
+    if not isinstance(capability, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", capability):
+        raise SystemExit("invalid capture capability")
+    return row["id"], capability
+
+
+mode = sys.argv[1]
+raw = Path(sys.argv[2]).read_bytes()
+if mode == "due" and Path(sys.argv[3]).read_bytes() != (sha256(raw).hexdigest() + "  -\n").encode():
+    raise SystemExit("due response digest mismatch")
+payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=reject_constant)
+if mode == "resume":
+    run_id, capability = run_identity(payload)
+    expected_id = int(sys.argv[4])
+    detail = payload.get("detail_json", {})
+    if not isinstance(detail, dict):
+        raise SystemExit("invalid checkpoint detail")
+    ids = [item[key] for item in (payload, detail)
+           for key in ("source_run_id", "resume_source_run_id", "checkpoint_source_run_id") if key in item]
+    if (capability != sys.argv[3] or run_id == expected_id
+            or not ("source_run_id" in payload or "source_run_id" in detail or "resume_source_run_id" in detail)
+            or any(type(value) is not int or value != expected_id for value in ids)):
+        raise SystemExit("checkpoint resume response identity mismatch")
+    if payload.get("status") not in ("partial", "success"):
+        raise SystemExit("checkpoint resume returned invalid status")
+elif mode == "async" and isinstance(payload, dict):
     if payload.get("accepted") is not True:
         raise SystemExit("到期采集异步请求未被接受")
     print(f"capture_event=due_enqueued accepted=true detail={json.dumps(payload, ensure_ascii=False, sort_keys=True)}")
 elif isinstance(payload, list):
-    if require_success:
+    if mode != "async":
         if not payload:
             raise SystemExit("同步到期采集没有运行项")
-        failed = [
-            f"{item.get('capability_id', '')}:{item.get('status', '')}" if isinstance(item, dict) else "invalid_result"
-            for item in payload
-            if not isinstance(item, dict)
-            or item.get("status") != "success"
-            or not isinstance(item.get("capability_id"), str)
-            or not item["capability_id"].strip()
-        ]
-    else:
-        failed = [str(item.get("capability_id", "")) for item in payload if isinstance(item, dict) and item.get("status") == "failed"]
-    if failed:
-        message = "到期采集未完全成功" if require_success else "到期采集失败"
-        raise SystemExit(f"{message}: {','.join(failed)}")
+        identities = [run_identity(row) for row in payload]
+        if mode == "sync" and set(sys.argv[3:]).intersection(str(i) for i, _ in identities):
+            raise SystemExit("required and due capture reused a run ID")
+        if len({i for i, _ in identities}) != len(payload) or len({c for _, c in identities}) != len(payload):
+            raise SystemExit("duplicate due capture identity")
+        if any(row.get("status") != "success" for row in payload):
+            raise SystemExit("到期采集未完全成功")
+    elif any(not isinstance(row, dict) or row.get("status") == "failed" for row in payload):
+        raise SystemExit("到期采集失败")
     print(f"due_capture_completed=true runs={len(payload)}")
 else:
     raise SystemExit("到期采集接口返回值无效")
 PY
 }
 
-complete_due_owner() (
-    # Serialize marker removal even if recovery is invoked outside the wrapper.
-    exec {archive_lock_fd}>"$MARKETHUB_DUE_CAPTURE_PENDING_PATH.archive.lock" || return 75
+recover_due_owner() (
+    local marker="${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" archive_lock owner evidence
+    [[ -f "$marker" && ! -L "$marker" ]] || return 75
+    archive_lock="$marker.archive.lock"
+    check_owner_lock "$archive_lock" || return 75
+    exec {archive_lock_fd}>>"$archive_lock" || return 75
     flock -n "$archive_lock_fd" || return 75
-    # The marker must still refer to the owner whose response was validated.
-    [ "$receipt_dir/owner" -ef "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ] || return 75
-    mv -T -- "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" "$receipt_dir/completed-owner"
-)
-
-recover_due_owner() {
-    local owner
-    local response_digest
-    if [ ! -f "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ] ||
-        [ -L "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ]; then
-        return 75
-    fi
-    owner=$(cat -- "$MARKETHUB_DUE_CAPTURE_PENDING_PATH") || return 75
+    check_owner_lock "$archive_lock" && [[ "$archive_lock" -ef "/proc/$BASHPID/fd/$archive_lock_fd" ]] || return 75
+    IFS= read -r owner < "$marker" || return 75
     [[ "$owner" =~ ^due-owner\.[A-Za-z0-9]{10}$ ]] || return 75
-    receipt_dir="$(dirname "$MARKETHUB_DUE_CAPTURE_PENDING_PATH")/$owner"
-    RESULT_PATH="$receipt_dir/response.json"
-    if [ -L "$receipt_dir" ] || [ -L "$receipt_dir/owner" ] ||
-        [ -L "$RESULT_PATH" ] || [ ! -f "$RESULT_PATH" ] ||
-        [ -L "$receipt_dir/response-complete" ] || [ ! -f "$receipt_dir/response-complete" ] ||
-        ! [ "$receipt_dir/owner" -ef "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ]; then
-        return 75
+    local expected_dir
+    expected_dir="$(dirname -- "$marker")/$owner"
+    [[ -z "$receipt_dir" || "$receipt_dir" == "$expected_dir" ]] || return 75
+    receipt_dir="$expected_dir"
+    [[ ! -L "$receipt_dir" && ! -L "$receipt_dir/owner" && "$receipt_dir/owner" -ef "$marker" &&
+       "$(stat -c %h -- "$marker")" == 2 ]] || return 75
+    printf '%s\n' "$owner" | cmp -s - "$marker" || return 75
+    for evidence in "$receipt_dir/response.json" "$receipt_dir/response-complete"; do
+        [[ -f "$evidence" && ! -L "$evidence" && "$(stat -c %h -- "$evidence")" == 1 ]] || return 75
+    done
+    # Legacy completed responses predate the status sidecar.
+    evidence="$receipt_dir/http-status"
+    if [[ -e "$evidence" || -L "$evidence" ]]; then
+        [[ -f "$evidence" && ! -L "$evidence" && "$(stat -c %h:%s -- "$evidence")" == 1:4 &&
+           "$(cat -- "$evidence")" =~ ^2[0-9]{2}$ ]] || return 75
     fi
-    response_digest=$(sha256sum < "$RESULT_PATH") || return 75
-    [ "$response_digest" = "$(cat -- "$receipt_dir/response-complete")" ] || return 75
-    MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS=1 postprocess || return 75
-    complete_due_owner || return 75
-    log "capture_event=due_owner_recovered result=$RESULT_PATH"
-}
+    validate_capture_response due "$receipt_dir/response.json" "$receipt_dir/response-complete" || return 75
+    [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" ]] || return 75
+    save_once "$marker" "$receipt_dir/completed-owner" || return 75
+    log "capture_event=due_owner_recovered result=$receipt_dir/response.json"
+)
 
 main() {
     log "预处理：检查 API 和运行环境"
@@ -239,9 +462,12 @@ main() {
     log "核心执行：运行当前发布依赖并入队到期采集"
     core_execute
     log "后处理：校验采集结果"
-    postprocess
     if [ -n "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ]; then
-        complete_due_owner
+        recover_due_owner
+    elif [[ "${MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS:-}" == 1 ]]; then
+        validate_capture_response sync "$RESULT_PATH"
+    else
+        validate_capture_response async "$RESULT_PATH"
     fi
     log "完成每日数据更新 result=$RESULT_PATH"
 }
@@ -253,7 +479,8 @@ resume_capture_checkpoint() {
     local status=0
     local marker_digest
     if [ -z "$capability_id" ] || [ -z "$source_run_id" ] || [ -z "$response_path" ] ||
-        ! [[ "$source_run_id" =~ ^[1-9][0-9]*$ ]]; then
+        ! [[ "$source_run_id" =~ ^[1-9][0-9]{0,18}$ ]] ||
+        [[ ${#source_run_id} == 19 && "$source_run_id" > 9223372036854775807 ]]; then
         log "capture_event=checkpoint_resume_rejected reason=invalid_arguments"
         return 64
     fi
@@ -261,92 +488,81 @@ resume_capture_checkpoint() {
         log "capture_event=checkpoint_resume_rejected reason=unsupported_capability capability_id=$capability_id"
         return 64
     fi
-    if [ -L "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ] || [ ! -f "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ]; then
+    if [[ "$MARKETHUB_CHECKPOINT_RESUME_ENDPOINT" != "/api/admin/capture-runs/concepts.members/resume" ]]; then
+        log "capture_event=checkpoint_resume_rejected reason=invalid_endpoint"
+        return 64
+    fi
+    local marker="${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}"
+    if [[ -L "$marker" || ! -f "$marker" || ! -s "$marker" ]]; then
         log "capture_event=checkpoint_resume_rejected reason=due_owner_marker_missing_or_invalid"
         return 75
     fi
-    marker_digest=$(sha256sum < "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" | cut -d ' ' -f 1) || return 75
-    mkdir -p "$(dirname "$response_path")"
-    if [ -e "$response_path" ] || [ -L "$response_path" ] ||
-        [ -e "${response_path}.sha256" ] || [ -L "${response_path}.sha256" ] ||
-        [ -e "${response_path}.http-status" ] || [ -L "${response_path}.http-status" ]; then
-        log "capture_event=checkpoint_resume_rejected reason=response_path_already_exists path=$response_path"
-        return 73
-    fi
-    local temporary_path
-    temporary_path=$(mktemp "$(dirname "$response_path")/.checkpoint-resume.XXXXXXXX") || return 1
-    local response_http_status=""
-    log "capture_event=checkpoint_resume_started capability_id=$capability_id source_run_id=$source_run_id"
-    if response_http_status=$(curl --fail-with-body --silent --show-error --connect-timeout 10 --max-time "${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-3600}" \
-        -X POST "$MARKETHUB_BASE_URL$MARKETHUB_CHECKPOINT_RESUME_ENDPOINT?source_run_id=$source_run_id" \
-        -o "$temporary_path" --write-out '%{http_code}'); then
-        :
-    else
-        status=$?
-        local http_status_path="${response_path}.http-status"
-        printf '%s\n' "$response_http_status" > "$http_status_path"
-        if [ -s "$temporary_path" ]; then
-            mv -T -- "$temporary_path" "$response_path"
-            local failed_digest_path="${response_path}.sha256"
-            local failed_digest_temporary_path
-            failed_digest_temporary_path=$(mktemp "$(dirname "$failed_digest_path")/.checkpoint-resume-digest.XXXXXXXX") || return 1
-            sha256sum < "$response_path" > "$failed_digest_temporary_path"
-            mv -T -- "$failed_digest_temporary_path" "$failed_digest_path"
-            log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=curl_exit_$status http_status=$response_http_status response=$response_path digest=$failed_digest_path"
-        else
-            rm -f -- "$temporary_path"
-            log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=curl_exit_$status http_status=$response_http_status"
+    local owner_fd
+    exec {owner_fd}<"$marker" || return 75
+    marker_digest=$(sha256sum < "$marker") || return 75
+    local directory temporary_path response_http_status destination
+    local digest_path="${response_path}.sha256" http_status_path="${response_path}.http-status"
+    local reserved target absolute
+    for reserved in "$RUNTIME_ROOT/data-update/pending-required-owner" "$RUN_ROOT/pending-required-owner" \
+        "$RUNTIME_ROOT/data-update/pending-due-owner" "$marker.archive.lock"; do
+        reserved=$(realpath -m -- "$reserved") || return 73
+        for target in "$response_path" "$digest_path" "$http_status_path"; do
+            absolute=$(realpath -m -- "$target") || return 73
+            [[ "$absolute/" != "$reserved/"* ]] || return 73
+        done
+    done
+    directory=$(dirname -- "$response_path")
+    mkdir -p -- "$directory"
+    for destination in "$response_path" "$digest_path" "$http_status_path"; do
+        if [[ -e "$destination" || -L "$destination" ]]; then
+            log "capture_event=checkpoint_resume_rejected reason=response_path_already_exists path=$destination"
+            return 73
         fi
+    done
+    temporary_path=$(mktemp -d -- "$directory/.checkpoint-resume.XXXXXXXX") || return 1
+    log "capture_event=checkpoint_resume_started capability_id=$capability_id source_run_id=$source_run_id"
+    response_http_status=$(curl --disable --globoff --fail-with-body --silent --show-error --connect-timeout 10 \
+        --max-time "${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-3600}" -X POST \
+        "$MARKETHUB_BASE_URL$MARKETHUB_CHECKPOINT_RESUME_ENDPOINT?source_run_id=$source_run_id" \
+        -o "$temporary_path/response" --write-out '%{http_code}') || status=$?
+    # Publish only complete files. On collision keep the original and any remaining
+    # temporary evidence, even for a failed transfer or an HTTP redirect.
+    printf '%s\n' "$response_http_status" > "$temporary_path/http-status"
+    if [[ -f "$temporary_path/response" ]]; then
+        sha256sum < "$temporary_path/response" > "$temporary_path/sha256"
+        save_once "$temporary_path/response" "$response_path" || return 73
+        save_once "$temporary_path/sha256" "$digest_path" || return 73
+    fi
+    save_once "$temporary_path/http-status" "$http_status_path" || return 73
+    rmdir -- "$temporary_path"
+    if (( status != 0 )) || [[ ! "$response_http_status" =~ ^2[0-9]{2}$ ]]; then
+        log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=curl_exit_$status http_status=$response_http_status response=$response_path"
+        (( status != 0 )) || status=22
         return "$status"
     fi
-    mv -T -- "$temporary_path" "$response_path"
-    local digest_path="${response_path}.sha256"
-    local http_status_path="${response_path}.http-status"
-    printf '%s\n' "$response_http_status" > "$http_status_path"
-    local digest_temporary_path
-    digest_temporary_path=$(mktemp "$(dirname "$digest_path")/.checkpoint-resume-digest.XXXXXXXX") || return 1
-    sha256sum < "$response_path" > "$digest_temporary_path"
-    mv -T -- "$digest_temporary_path" "$digest_path"
-    if [ -L "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ] || [ ! -f "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" ] ||
-        [ "$(sha256sum < "$MARKETHUB_DUE_CAPTURE_PENDING_PATH" | cut -d ' ' -f 1)" != "$marker_digest" ]; then
+    if [[ -L "$marker" || ! "$marker" -ef "/proc/$BASHPID/fd/$owner_fd" ||
+          "$(sha256sum < "$marker")" != "$marker_digest" ]]; then
         log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=due_owner_marker_changed response=$response_path digest=$digest_path"
         return 75
     fi
-    if "$MARKETHUB_PYTHON" - "$response_path" "$capability_id" "$source_run_id" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-if not isinstance(payload, dict):
-    raise SystemExit("checkpoint resume response is not an object")
-detail = payload.get("detail_json")
-detail = detail if isinstance(detail, dict) else {}
-source_run_id = payload.get("source_run_id", detail.get("source_run_id", detail.get("resume_source_run_id")))
-if payload.get("capability_id") != sys.argv[2] or source_run_id != int(sys.argv[3]):
-    raise SystemExit("checkpoint resume response identity mismatch")
-if payload.get("status") not in {"partial", "success"}:
-    raise SystemExit(f"checkpoint resume returned non-terminal status: {payload}")
-PY
-    then
-        :
-    else
-        status=$?
+    if ! validate_capture_response resume "$response_path" "$capability_id" "$source_run_id"; then
         log "capture_event=checkpoint_resume_failed capability_id=$capability_id source_run_id=$source_run_id reason=invalid_response response=$response_path digest=$digest_path"
-        return "$status"
+        return 1
     fi
     log "capture_event=checkpoint_resume_completed capability_id=$capability_id source_run_id=$source_run_id response=$response_path digest=$digest_path marker_unchanged=true"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    if [[ "$MARKETHUB_BASE_URL" == *[?#{}]* ]]; then
+        log "capture_event=invalid_base_url"
+        exit 64
+    fi
     if [ "${1:-}" = "--resume-capture-checkpoint" ]; then
         if [ "$#" -ne 4 ]; then
             log "capture_event=checkpoint_resume_rejected reason=invalid_arguments"
             exit 64
         fi
-        mkdir -p "$(dirname "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH")"
-        exec {resume_lock_fd}>"$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH"
-        if ! flock -n "$resume_lock_fd"; then
+        if ! acquire_update_lock recovery; then
             log "capture_event=checkpoint_resume_blocked reason=global_update_lock_busy"
             exit 75
         fi
@@ -354,14 +570,15 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         exit $?
     fi
     if [ "${1:-}" = "--recover-due-owner" ]; then
-        mkdir -p "$(dirname "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH")"
-        exec {recovery_lock_fd}>"$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH"
-        if ! flock -n "$recovery_lock_fd"; then
+        [[ "$#" == 1 ]] || exit 64
+        if ! acquire_update_lock recovery; then
             log "capture_event=due_owner_recovery_blocked reason=global_update_lock_busy"
             exit 75
         fi
         recover_due_owner
     else
+        [[ "$#" == 0 ]] || exit 64
+        acquire_update_lock normal || exit 75
         mkdir -p "$LOG_ROOT"
         main 2>&1 | tee -a "$LOG_PATH"
     fi
