@@ -530,11 +530,8 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
         )
 
 
-def eligible_active_trade_dates(start_date: str, end_date: str) -> tuple[str, ...]:
-    from quotemux.infra.db.client import query_dataframe
-
-    frame = query_dataframe(
-        """
+def eligible_active_trade_dates(start_date: str, end_date: str, *, cursor=None) -> tuple[str, ...]:
+    statement = """
         select coalesce(array_agg(trade_date::text order by trade_date), array[]::text[]) as dates
         from (
             select trade_date
@@ -544,14 +541,21 @@ def eligible_active_trade_dates(start_date: str, end_date: str) -> tuple[str, ..
             group by trade_date
             having count(*) filter (where coalesce(amount, 0) > 0) >= %s
         ) eligible
-        """,
-        (start_date, end_date, MIN_ACTIVE_BACKFILL_STOCKS),
-    )
+        """
+    params = (start_date, end_date, MIN_ACTIVE_BACKFILL_STOCKS)
+    if cursor is not None:
+        cursor.execute(statement, params)
+        row = cursor.fetchone()
+    else:
+        from quotemux.infra.db.client import query_dataframe
+
+        frame = query_dataframe(statement, params)
+        row = frame.iloc[0] if len(frame) == 1 else None
     # The database reader returns an empty frame on error. A successful
     # aggregate always contains a row, even for an empty trading window.
-    if len(frame) != 1:
+    if row is None:
         raise RuntimeError("无法读取补数所需的股票日线交易日")
-    return tuple(day.replace("-", "") for day in frame.iloc[0]["dates"])
+    return tuple(day.replace("-", "") for day in row["dates"])
 
 
 def require_enabled_backfill_source(package_id: str):

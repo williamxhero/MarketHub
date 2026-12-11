@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import os
 import sys
 from pathlib import Path
@@ -246,10 +247,9 @@ def _write_fact_rows(
         _release_connection(connection)
 
 
-def _write_rows(
-    trade_date: str, markets: dict[str, str], items: list[dict[str, object]], *, source: str,
-    fact_digests: dict[str, str] | None = None,
-) -> int:
+def validate_money_flow_rows(
+    trade_date: str, markets: dict[str, str], items: list[dict[str, object]],
+) -> dict[str, Mapping[str, object]]:
     from backfill_contracts import require_complete_rows
 
     by_code = require_complete_rows(
@@ -259,8 +259,7 @@ def _write_rows(
         required_fields=REQUIRED_FIELDS,
         label="资金流",
     )
-    codes = sorted(by_code)
-    for code in codes:
+    for code in sorted(by_code):
         row = by_code[code]
         for field in ("main_inflow", "main_outflow", "active_buy_amount"):
             if row[field] < 0:
@@ -268,13 +267,21 @@ def _write_rows(
         # Main inflow is the large and extra-large portion of all active buys.
         if row["main_inflow"] > row["active_buy_amount"]:
             raise RuntimeError(f"资金流 main_inflow 超过 active_buy_amount: trade_date={trade_date} code={code}")
+    return by_code
+
+
+def _write_rows(
+    trade_date: str, markets: dict[str, str], items: list[dict[str, object]], *, source: str,
+    fact_digests: dict[str, str] | None = None,
+) -> int:
+    by_code = validate_money_flow_rows(trade_date, markets, items)
     rows = [
         (
             markets[code], code, trade_date,
             by_code[code]["main_inflow"], by_code[code]["main_outflow"],
             by_code[code]["net_inflow"], by_code[code]["active_buy_amount"], source,
         )
-        for code in codes
+        for code in sorted(by_code)
     ]
     statement = """
         insert into fact.stock_money_flow_daily (market, code, trade_date, main_inflow, main_outflow, net_inflow, active_buy_amount, source)
