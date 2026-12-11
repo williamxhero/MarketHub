@@ -26,7 +26,7 @@ from quotemux.infra.db.client import close_pool, get_pool_metrics
 from quotemux.infra.db.read_client import close_read_pool, get_read_pool_metrics
 from quotemux.runtime_core.audit import read_fallback_summary
 from quotemux.runtime_core.health import get_provider_metrics
-from quotemux.store.capture import reconcile_stale_capture_runs
+from quotemux.store.capture import CapturePolicyUnavailable, reconcile_stale_capture_runs
 from routers.admin import router as admin_router
 from routers.concepts import router as concepts_router
 from routers.concepts_runtime import router as concepts_runtime_router
@@ -212,6 +212,12 @@ async def value_error_exception_handler(_: Request, exc: ValueError) -> JSONResp
 async def key_error_exception_handler(_: Request, exc: KeyError) -> JSONResponse:
     payload = ApiError(code="UNKNOWN_RESOURCE", message=str(exc).strip("'"))
     return JSONResponse(status_code=404, content=payload.model_dump())
+
+
+@app.exception_handler(CapturePolicyUnavailable)
+async def capture_policy_unavailable_handler(_: Request, exc: CapturePolicyUnavailable) -> JSONResponse:
+    payload = ApiError(code="CAPTURE_POLICY_UNAVAILABLE", message=str(exc))
+    return JSONResponse(status_code=503, content=payload.model_dump())
 
 
 @app.exception_handler(Exception)
