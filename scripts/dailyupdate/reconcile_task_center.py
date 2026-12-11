@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 
@@ -11,7 +12,33 @@ INTRADAY_TASK_ID = "markethub_stock_intraday_capture"
 SUSPENSION_TASK_ID = "markethub_stock_suspension_eligibility"
 
 
+def _runtime_root() -> Path:
+    script = Path(__file__).resolve()
+    default_root = (script.parents[1] if script.parent.name == "scripts" else
+                    Path(os.getenv("MARKETHUB_CODE_ROOT") or script.parents[3]) / "runtime")
+    root = Path(os.getenv("MARKETHUB_RUNTIME_ROOT") or default_root).expanduser()
+    if not root.is_absolute():
+        raise ValueError("MARKETHUB_RUNTIME_ROOT must be absolute")
+    return root
+
+
+def _load_task_environment() -> None:
+    explicit = os.getenv("MARKETHUB_ENV_PATH")
+    env_path = Path(explicit or _runtime_root() / "env/markethub.env").expanduser()
+    if explicit or env_path.exists():
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+        requested_root = os.getenv("MARKETHUB_RUNTIME_ROOT")
+        if requested_root and any(line.startswith("MARKETHUB_RUNTIME_ROOT=") and line.split("=", 1)[1] != requested_root
+                                  for line in lines):
+            raise ValueError(f"Conflicting MARKETHUB_RUNTIME_ROOT in {env_path}")
+        for raw in lines:
+            key, _, value = raw.partition("=")
+            if key in {"MARKETHUB_RUNTIME_ROOT", "MARKETHUB_TASK_CENTER_URL"} and value:
+                os.environ.setdefault(key, value)
+
+
 def desired_task() -> dict[str, object]:
+    runtime = _runtime_root()
     return {
         "task_id": TASK_ID,
         "name": "MarketHub stock daily close readiness 1605",
@@ -22,8 +49,8 @@ def desired_task() -> dict[str, object]:
         "startup_delay_minutes": 0,
         "timezone": "Asia/Shanghai",
         "executor_type": "shell_file",
-        "script_path": "/data/markethub/scripts/global-data-update-with-health.sh",
-        "working_directory": "/data/markethub",
+        "script_path": str(runtime / "scripts/global-data-update-with-health.sh"),
+        "working_directory": str(runtime),
         "argument_text": "",
         "timeout_seconds": 21600,
         "description": (
@@ -34,6 +61,7 @@ def desired_task() -> dict[str, object]:
 
 
 def desired_intraday_task() -> dict[str, object]:
+    runtime = _runtime_root()
     return {
         "task_id": INTRADAY_TASK_ID,
         "name": "MarketHub stock 1m intraday capture",
@@ -44,8 +72,8 @@ def desired_intraday_task() -> dict[str, object]:
         "startup_delay_minutes": 0,
         "timezone": "Asia/Shanghai",
         "executor_type": "shell_file",
-        "script_path": "/data/markethub/scripts/stock-intraday-capture-with-health.sh",
-        "working_directory": "/data/markethub",
+        "script_path": str(runtime / "scripts/stock-intraday-capture-with-health.sh"),
+        "working_directory": str(runtime),
         "argument_text": "",
         "timeout_seconds": 21600,
         "description": (
@@ -56,6 +84,7 @@ def desired_intraday_task() -> dict[str, object]:
 
 
 def desired_suspension_task() -> dict[str, object]:
+    runtime = _runtime_root()
     return {
         "task_id": SUSPENSION_TASK_ID,
         "name": "MarketHub stock full-day suspension eligibility",
@@ -66,11 +95,11 @@ def desired_suspension_task() -> dict[str, object]:
         "startup_delay_minutes": 0,
         "timezone": "Asia/Shanghai",
         "executor_type": "shell_file",
-        "script_path": "/data/markethub/scripts/stock-suspension-eligibility-reconcile.sh",
-        "working_directory": "/data/markethub",
+        "script_path": str(runtime / "scripts/stock-suspension-eligibility-reconcile.sh"),
+        "working_directory": str(runtime),
         "argument_text": "",
         "timeout_seconds": 1800,
-        "description": "核对当日零成交日线与 Tushare 整日停牌原始记录；保留来源审计并刷新分钟缺口资格。",
+        "description": "核对当日零成交日线与 AKShare 东方财富整日停牌原始记录；保留来源审计并刷新分钟缺口资格。",
     }
 
 
@@ -112,11 +141,16 @@ def _reconcile_task(base_url: str, expected: dict[str, object]) -> dict[str, obj
 
 
 def main() -> int:
+    _load_task_environment()
     parser = argparse.ArgumentParser(description="Reconcile MarketHub Task Center schedules")
-    parser.add_argument("--base-url", default=os.getenv("MARKETHUB_TASK_CENTER_URL", "http://127.0.0.1:8810"))
+    parser.add_argument("--base-url", default=os.getenv("MARKETHUB_TASK_CENTER_URL", ""))
     parser.add_argument("--task", choices=("readiness", "intraday", "suspension"), default="readiness")
     parser.add_argument("--print", action="store_true", dest="print_only")
     args = parser.parse_args()
+    if not args.print_only and not args.base_url.strip():
+        if _runtime_root() != Path("/data/markethub"):
+            raise RuntimeError("Set MARKETHUB_TASK_CENTER_URL in markethub.env or pass --base-url for this runtime")
+        args.base_url = "http://127.0.0.1:8810"
     if args.task == "intraday":
         result = desired_intraday_task() if args.print_only else reconcile_intraday(args.base_url)
     elif args.task == "suspension":
