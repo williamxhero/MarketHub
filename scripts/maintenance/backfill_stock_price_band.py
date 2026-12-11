@@ -2,17 +2,28 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from contextlib import contextmanager
+from datetime import date
+from hashlib import sha256
 import json
+from math import isfinite
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
-import threading
+
+from backfill_contracts import (
+    MAX_WORKER_STATE_BYTES, MIN_ACTIVE_BACKFILL_STOCKS, load_backfill_source_handlers,
+    unique_json_keys, validate_completed_trade_dates, validate_source_handlers,
+)
 
 
-DEFAULT_START_DATE = "20200101"
-REQUIRED_FIELDS = ("limit_up", "limit_down")
+PACKAGE = "a_stock_data"
+CAPABILITY = "stocks.indicators.price_band_snapshot"
+HANDLER = "get_stock_price_band_snapshot"
+SOURCE = "a_stock_data.tdx_md1"
+MARKETS = {"SHSE": "sh", "SZSE": "sz", "BJSE": "bj"}
 
 
 def _load_env_file(path: Path) -> bool:
@@ -64,200 +75,350 @@ def _bootstrap_env() -> None:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="按交易日批量回填股票历史涨跌停边界")
-    parser.add_argument("--start-date", default=DEFAULT_START_DATE)
-    parser.add_argument("--end-date", default="")
+    parser.add_argument("--source-package", default=os.getenv("MARKETHUB_PRICE_BAND_SOURCE_PACKAGE", ""))
+    parser.add_argument("--start-date", required=True)
+    parser.add_argument("--end-date", required=True)
     parser.add_argument("--batch-days", type=int, default=5)
-    parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--state-path", default="")
-    return parser.parse_args()
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--state-path", type=Path, required=True)
+    args = parser.parse_args()
+    for day in (args.start_date, args.end_date):
+        if not re.fullmatch("[0-9]{8}", day):
+            raise ValueError("交易日必须为 YYYYMMDD")
+        date.fromisoformat(day)
+    if args.start_date > args.end_date or args.workers < 1 or args.batch_days < 1:
+        raise ValueError("交易日范围或批量参数无效")
+    return args
 
 
-def _state_path(value: str) -> Path:
-    if value != "":
-        return Path(value).expanduser()
-    return Path(os.environ["MARKETHUB_DATA_ROOT"]) / "backfill_state" / "stock_price_band.json"
+def _resolve_source(package: str):
+    if package != PACKAGE:
+        raise ValueError(f"历史涨跌停边界必须显式指定 {PACKAGE}")
+    from quotemux.capabilities import get_capability_config_root
+    from quotemux.config_runtime.models import build_runtime_snapshot
+    from quotemux.config_runtime.store import RuntimeConfigStore, _runtime_root
+    from quotemux.source_packages.loader import load_builtin_manifests, load_external_manifests
+
+    store = RuntimeConfigStore(_runtime_root())
+    active = store.read_state().active_profile_id
+    profiles = [p for p in store.read_profiles() if p.profile_id == active]
+    if not active or len(profiles) != 1:
+        raise RuntimeError("补数需要预先发布的 QuoteMux 活动配置")
+    # Validate raw IDs before RuntimeSnapshot filters unknown and disabled instances.
+    profile = profiles[0]
+    policies = [p for p in profile.contract_policy_overrides
+                if get_capability_config_root(p.contract_name) == get_capability_config_root(CAPABILITY)]
+    known = {instance.instance_id for instance in profile.source_instances}
+    if (len(policies) != 1 or len(known) != len(profile.source_instances)
+            or any(not key or key not in known for key in policies[0].source_order)):
+        raise RuntimeError(f"价格带来源顺序或实例无效: {CAPABILITY}")
+    instances = build_runtime_snapshot(profile).get_contract_source_instances(CAPABILITY, ())
+    if not instances or instances[0].package_id != PACKAGE:
+        raise RuntimeError(f"活动配置未首选启用 {PACKAGE} 的 {CAPABILITY}")
+    manifests = load_builtin_manifests() + load_external_manifests(store.read_import_roots())
+    manifest = {m.package_id: m for m in manifests}.get(PACKAGE)
+    if (manifest is None or not manifest.supports_capability(CAPABILITY)
+            or manifest.get_handler_name_for_capability(CAPABILITY) != HANDLER
+            or manifest.capability_support_level(CAPABILITY) != "native"
+            or manifest.get_handler_target(HANDLER) != f"quotemux_packages.{PACKAGE}.price_bands:{HANDLER}"):
+        raise RuntimeError(f"价格带来源未声明所需原生能力: {CAPABILITY}")
+    instance = instances[0]
+    handler, = load_backfill_source_handlers(instance, (HANDLER,))
+    validate_source_handlers(instance, (handler,), 2)
+    return instance, handler
 
 
-def _read_completed(path: Path) -> set[str]:
-    if not path.is_file():
-        return set()
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    values = payload.get("completed_trade_dates", [])
-    if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
-        raise ValueError(f"断点状态格式无效: {path}")
-    return set(values)
+def _read_completed(path: Path, start: str, end: str) -> dict[str, str]:
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError(f"需要独立绝对断点文件路径: {path}")
+    if not path.exists():
+        return {}
+    if not path.is_file() or path.stat().st_size > MAX_WORKER_STATE_BYTES:
+        raise ValueError(f"断点文件无效: {path}")
+    payload = json.loads(path.read_bytes(), object_pairs_hook=unique_json_keys)
+    if not isinstance(payload, dict) or payload.get("source_package_id") != PACKAGE:
+        raise ValueError(f"断点来源不匹配，请使用新 state 文件: {path}")
+    days = validate_completed_trade_dates(payload.get("completed_trade_dates"), start, end, path)
+    receipts = payload.get("completed_price_band_sha256")
+    if (not isinstance(receipts, dict) or receipts.keys() != set(days)
+            or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in receipts.values())):
+        raise ValueError(f"断点缺少逐日价格带凭据: {path}")
+    return receipts
 
 
-def _write_completed(path: Path, values: set[str]) -> None:
+def _write_completed(path: Path, completed: dict[str, str]) -> None:
+    payload = {"source_package_id": PACKAGE, "completed_trade_dates": sorted(completed),
+               "completed_price_band_sha256": completed}
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"completed_trade_dates": sorted(values)}
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-        temporary_path = Path(handle.name)
-    temporary_path.replace(path)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            pending = Path(handle.name)
+            json.dump(payload, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending.replace(path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
-def _ensure_table() -> None:
-    from quotemux.infra.db.client import execute_sql
+@contextmanager
+def _transaction(*, write: bool = False):
+    from quotemux.infra.db.client import _acquire_connection, _release_connection
+    from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 
-    statements = (
-        """
-        create table if not exists fact.stock_price_band_daily (
-            market text not null,
-            code text not null,
-            trade_date date not null,
-            upper_limit double precision,
-            lower_limit double precision,
-            source text not null,
-            loaded_at timestamp with time zone not null default now(),
-            primary key (market, code, trade_date)
-        )
-        """,
-        "create index if not exists stock_price_band_daily_date_idx on fact.stock_price_band_daily (trade_date)",
-    )
-    for statement in statements:
-        if not execute_sql(statement, ()):
-            raise RuntimeError("创建历史涨跌停事实表失败")
-
-
-def _trade_dates(start_date: str, end_date: str) -> tuple[str, ...]:
-    from quotemux.infra.db.client import query_dataframe
-
-    frame = query_dataframe(
-        """
-        select trade_date::text as trade_date
-        from fact.stock_daily_1d
-        where trade_date >= %s::date
-          and trade_date <= coalesce(nullif(%s, '')::date, current_date)
-        group by trade_date
-        having count(*) filter (where not coalesce(is_suspended, false)) >= 1000
-        order by trade_date
-        """,
-        (start_date, end_date),
-    )
-    return tuple(str(row["trade_date"]).replace("-", "") for row in frame.to_dict("records"))
+    connection = _acquire_connection()
+    try:
+        with connection.transaction(), connection.cursor() as cursor:
+            if write:
+                cursor.execute("set transaction isolation level read committed")
+                cursor.execute("set local lock_timeout = '2s'")
+                # Dated recovery inserts the receipt under this same publication lock.
+                # The runtime role only has SELECT and INSERT on the audit table.
+                acquire_stock_fact_publication_lock(cursor)
+                cursor.execute("""
+                    lock table ref.stock, ref.trade_calendar, fact.stock_suspension_history,
+                               fact.stock_daily_1d in share mode nowait
+                """)
+                cursor.execute("lock table fact.stock_price_band_daily in share row exclusive mode nowait")
+            else:
+                cursor.execute("set transaction isolation level repeatable read read only")
+            yield cursor
+    finally:
+        _release_connection(connection)
 
 
-def _market_by_code(trade_date: str) -> dict[str, str]:
-    from quotemux.infra.db.client import query_dataframe
-
-    frame = query_dataframe(
-        """
-        select market, code
-        from fact.stock_daily_1d
-        where trade_date = %s::date
-        order by code
-        """,
-        (trade_date,),
-    )
-    return {str(row["code"]).zfill(6): str(row["market"]) for row in frame.to_dict("records")}
+def _trade_dates(cursor, start: str, end: str) -> list[str]:
+    cursor.execute("""
+        select to_char(trade_date, 'YYYYMMDD') as day from (
+            select trade_date from ref.trade_calendar where exchange='SHSE' and is_open
+            union select trade_date from audit.stock_daily_recovery_scope
+            union select trade_date from fact.stock_daily_1d
+        ) dates where trade_date between %s::date and %s::date order by trade_date
+    """, (start, end))
+    return [row["day"] for row in cursor.fetchall()]
 
 
-_FETCH_LOCK = threading.Lock()
-_FETCH_INSTANCE = None
-_FETCH_HANDLER = None
+def _keys(rows: list[dict]) -> dict[str, str]:
+    from quotemux.infra.common import stock_market_name
+
+    markets = {}
+    for row in rows:
+        code, market = row["code"], row["market"]
+        if (not isinstance(code, str) or not re.fullmatch("[0-9]{6}", code) or code in markets
+                or market not in MARKETS or stock_market_name(code) != market):
+            raise RuntimeError(f"无效或重复的价格带证券: {market} {code}")
+        markets[code] = market
+    return markets
 
 
-def _fetch_snapshot(trade_date: str) -> list[dict[str, object]]:
-    global _FETCH_INSTANCE, _FETCH_HANDLER
-    from quotemux.runtime_core.registry import _default_source_instance
+def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
+    cursor.execute("select 1 from ref.trade_calendar where exchange='SHSE' and is_open and trade_date=%s", (day,))
+    if not cursor.fetchone():
+        raise RuntimeError(f"缺少开市交易日: {day}")
+    cursor.execute("""
+        select market, code, is_suspended, amount from fact.stock_daily_1d where trade_date = %s
+    """, (day,))
+    daily = cursor.fetchall()
+    markets = _keys(daily)
+    for row in daily:
+        amount = row["amount"]
+        if (row["is_suspended"] and amount not in (None, 0)) or (
+            not row["is_suspended"] and (amount is None or not isfinite(amount) or amount <= 0)
+        ):
+            raise RuntimeError(f"日线成交额与停牌状态不一致: {day} {row['code']}")
+    traded = _keys([r for r in daily if not r["is_suspended"]])
+    if len(traded) < MIN_ACTIVE_BACKFILL_STOCKS:
+        raise RuntimeError(f"日线股票池不足: {day}")
+    # Include suspended stocks without a daily bar and retain exchange-traded depositary receipts.
+    cursor.execute("""
+        select s.market, s.code, exists (
+            select 1 from fact.stock_suspension_history h
+            where h.market=s.market and h.code=s.code and h.status='suspended'
+              and %(day)s::date between h.suspend_start_date and h.suspend_end_date
+        ) as halted from ref.stock s
+        where s.identity_status='authoritative' and s.market in ('SHSE','SZSE','BJSE') and s.code <> '000000'
+          and s.listed_date <= %(day)s and (s.delisted_date is null or s.delisted_date > %(day)s)
+          and not (s.market='SHSE' and left(s.code,3)='900')
+          and not (s.market='SZSE' and left(s.code,3)='200')
+    """, {"day": day})
+    active = cursor.fetchall()
+    listed = _keys(active)
+    halted = _keys([r for r in active if r["halted"]])
+    cursor.execute("""
+        select baseline_active, baseline_halted, reviewed_changes, expected_priced,
+               sha256(convert_to(to_jsonb(receipt)::text, 'UTF8')) as receipt_digest
+        from audit.stock_daily_recovery_scope receipt where trade_date = %s
+    """, (day,))
+    scope = cursor.fetchone()
+    if scope is not None:
+        changes = scope["reviewed_changes"]
+        _keys(changes)
+        target = date.fromisoformat(day)
+        for change in changes:
+            value = change.get("effective_date")
+            if (not isinstance(value, str) or not re.fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
+                    or date.fromisoformat(value) > target):
+                raise RuntimeError(f"定日复核名册生效日无效: {day} {change['code']}")
+        added = _keys([r for r in changes if r["action"] == "listed"])
+        removed = _keys([r for r in changes if r["action"] == "delisted"])
+        if (listed != _keys(scope["baseline_active"]) or halted != _keys(scope["baseline_halted"])
+                or len(added) + len(removed) != len(changes) or listed.keys() & added.keys()
+                or not removed.items() <= listed.items() or removed.keys() & halted.keys()
+                or traded != _keys(scope["expected_priced"])):
+            raise RuntimeError(f"价格带与定日复核名册不符: {day}")
+        listed = {code: market for code, market in listed.items() if code not in removed} | added
+    # A suspended stock may have a placeholder bar or no bar. A traded bar must never be suspended.
+    if not markets.items() <= listed.items() or traded.items() != listed.items() - halted.items():
+        raise RuntimeError(f"日线、上市及停牌证券范围不一致: {day}")
+    return listed, scope["receipt_digest"] if scope is not None else None
+
+
+def _fetch_snapshot(day: str, markets: dict[str, str], resolved_source) -> list[dict]:
     from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux.source_packages.registry import get_default_source_package_registry
 
-    with _FETCH_LOCK:
-        if _FETCH_INSTANCE is None or _FETCH_HANDLER is None:
-            _FETCH_INSTANCE = _default_source_instance("tushare")
-            if _FETCH_INSTANCE is None:
-                raise RuntimeError("Tushare source instance is unavailable")
-            _FETCH_INSTANCE = replace(_FETCH_INSTANCE, timeout_seconds=max(_FETCH_INSTANCE.timeout_seconds or 0, 120))
-            _FETCH_HANDLER = get_default_source_package_registry().get_handler("tushare", "get_premarket")
-        instance = _FETCH_INSTANCE
-        handler = _FETCH_HANDLER
-    if instance is None:
-        raise RuntimeError("未找到启用的 Tushare source instance")
+    instance, handler = resolved_source
     with use_source_instance(instance):
-        items = handler("", trade_date, "", "")
-    if not isinstance(items, list):
-        raise RuntimeError(f"涨跌停边界返回结构无效: trade_date={trade_date}")
-    return [item.model_dump() for item in items]
+        return handler(day, {code: MARKETS[market] for code, market in markets.items()})
 
 
-def _write_rows(trade_date: str, markets: dict[str, str], items: list[dict[str, object]]) -> int:
-    from quotemux.infra.db.client import execute_many
-    from backfill_contracts import require_complete_rows
-
-    by_code = require_complete_rows(
-        trade_date=trade_date,
-        expected_codes=markets,
-        items=items,
-        required_fields=REQUIRED_FIELDS,
-        label="历史涨跌停边界",
-    )
-    rows = [
-        (markets[code], code, trade_date, by_code[code]["limit_up"], by_code[code]["limit_down"], "tushare.stk_limit")
-        for code in sorted(markets)
-    ]
-    if not execute_many(
-        """
-        insert into fact.stock_price_band_daily (market, code, trade_date, upper_limit, lower_limit, source)
-        values (%s, %s, %s::date, %s, %s, %s)
-        on conflict (market, code, trade_date) do update set
-            upper_limit = excluded.upper_limit,
-            lower_limit = excluded.lower_limit,
-            source = excluded.source,
-            loaded_at = now()
-        """,
-        rows,
-    ):
-        raise RuntimeError(f"历史涨跌停边界写入失败: trade_date={trade_date}")
-    return len({str(row[1]) for row in rows})
+def _valid_band(status: str, upper, lower) -> bool:
+    if status == "no_price_limit":
+        return upper is None and lower is None
+    return (status == "price_limits" and all(type(v) in (int, float) and isfinite(v) for v in (upper, lower))
+            and 0 < lower < upper)
 
 
-def _backfill_day(trade_date: str) -> int:
-    markets = _market_by_code(trade_date)
-    written = _write_rows(trade_date, markets, _fetch_snapshot(trade_date))
-    if written != len(markets):
-        raise RuntimeError(f"历史涨跌停边界覆盖不足: trade_date={trade_date} expected={len(markets)} actual={written}")
-    return written
+def _checked_rows(day: str, markets: dict[str, str], items: list[dict]) -> dict[tuple, tuple]:
+    if not isinstance(items, list) or not markets or len(items) != len(markets):
+        raise RuntimeError(f"涨跌停边界覆盖不足: {day}")
+    result = {}
+    evidence = None
+    iso_day = date.fromisoformat(day).isoformat()
+    for item in items:
+        if not isinstance(item, dict) or not {"limit_up", "limit_down"} <= item.keys():
+            raise RuntimeError(f"价格带字段缺失: {day}")
+        code = item.get("code")
+        market = markets.get(code)
+        key = (market, code)
+        digest = item.get("source_evidence_sha256")
+        if (market is None or key in result or item.get("market") != MARKETS[market]
+                or item.get("trade_date") != iso_day
+                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                or (evidence is not None and digest != evidence)):
+            raise RuntimeError(f"价格带证券、日期或来源证据不一致: {day} {code}")
+        evidence = digest
+        upper, lower = item["limit_up"], item["limit_down"]
+        status = {"limited": "price_limits", "no_limit": "no_price_limit"}.get(item.get("band_status"))
+        if not _valid_band(status, upper, lower):
+            raise RuntimeError(f"价格带数值或状态无效: {day} {code}")
+        result[key] = (upper, lower, status, digest, SOURCE)
+    return result
 
 
-def _fetch_batch(trade_dates: list[str], workers: int) -> list[tuple[str, list[dict[str, object]]]]:
-    # provider 读取并行，数据库写入仍由主线程按交易日顺序完成。
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        snapshots = executor.map(_fetch_snapshot, trade_dates)
-        return list(zip(trade_dates, snapshots, strict=True))
+def _read_facts(cursor, day: str) -> dict[tuple, tuple]:
+    cursor.execute("""
+        select market, code, upper_limit, lower_limit, price_band_status, source_evidence_sha256, source
+        from fact.stock_price_band_daily where trade_date = %s
+    """, (day,))
+    rows = cursor.fetchall()
+    _keys(rows)
+    result = {}
+    evidence = None
+    for row in rows:
+        key = row["market"], row["code"]
+        upper, lower, status = row["upper_limit"], row["lower_limit"], row["price_band_status"]
+        digest = row["source_evidence_sha256"]
+        if (row["source"] != SOURCE or not _valid_band(status, upper, lower)
+                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                or (evidence is not None and digest != evidence)):
+            raise RuntimeError(f"已存价格带状态或来源证据无效: {day} {key}")
+        evidence = digest
+        result[key] = (upper, lower, status, digest, row["source"])
+    return result
+
+
+def _digest(rows: dict[tuple, tuple]) -> str:
+    return sha256(json.dumps(sorted(rows.items()), separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _check_daily(cursor, day: str, expected: dict[tuple, tuple]) -> None:
+    cursor.execute("""
+        select market, code, low, high from fact.stock_daily_1d
+        where trade_date = %s and not coalesce(is_suspended, false)
+    """, (day,))
+    for row in cursor.fetchall():
+        key = row["market"], row["code"]
+        upper, lower, status, *_ = expected[key]
+        low, high = row["low"], row["high"]
+        if (not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (low, high))
+                or low > high or (status == "price_limits" and not lower <= low <= high <= upper)):
+            raise RuntimeError(f"价格带与日线行情不符: {day} {key}")
+
+
+def _write_rows(day: str, scope: tuple[dict[str, str], bytes | None], items: list[dict]) -> str:
+    expected = _checked_rows(day, scope[0], items)
+    with _transaction(write=True) as cursor:
+        if _day_scope(cursor, day) != scope:
+            raise RuntimeError(f"补数期间价格带证券范围已变化: {day}")
+        _check_daily(cursor, day, expected)
+        current = _read_facts(cursor, day)
+        if any(expected.get(key) != value for key, value in current.items()):
+            raise RuntimeError(f"已有价格带超出范围或与来源不符: {day}")
+        missing = sorted(expected.keys() - current.keys())
+        if missing:
+            cursor.executemany("""
+                insert into fact.stock_price_band_daily (
+                    market, code, trade_date, upper_limit, lower_limit, price_band_status, source_evidence_sha256, source
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s)
+            """, [(*key, day, *expected[key]) for key in missing])
+        stored = _read_facts(cursor, day)
+        if stored != expected:
+            raise RuntimeError(f"价格带写后核对失败: {day}")
+        return _digest(stored)
 
 
 def main() -> int:
     _bootstrap_env()
     args = _parse_args()
-    if args.batch_days < 1:
-        raise ValueError("batch_days 必须大于 0")
-    if args.workers < 1:
-        raise ValueError("workers must be greater than zero")
-    _ensure_table()
-    state_path = _state_path(args.state_path)
-    completed = _read_completed(state_path)
-    candidates = [day for day in _trade_dates(args.start_date, args.end_date) if day not in completed]
-    batch = candidates[: args.batch_days]
-    if batch == []:
-        print("stock_price_band_backfill=complete")
-        return 0
-    for offset in range(0, len(batch), args.workers):
-        trade_dates = batch[offset : offset + args.workers]
-        for trade_date, items in _fetch_batch(trade_dates, args.workers):
-            markets = _market_by_code(trade_date)
-            rows = _write_rows(trade_date, markets, items)
-            if rows != len(markets):
-                raise RuntimeError(f"coverage incomplete trade_date={trade_date} expected={len(markets)} actual={rows}")
-            completed.add(trade_date)
-            _write_completed(state_path, completed)
-            print(f"stock_price_band_backfill=success trade_date={trade_date} rows={rows}", flush=True)
-    print(
-        f"stock_price_band_backfill=batch_complete processed={len(batch)} remaining={len(candidates) - len(batch)}",
-        flush=True,
-    )
+    resolved = _resolve_source(args.source_package)
+    completed = _read_completed(args.state_path, args.start_date, args.end_date)
+    from quotemux.strict_read import reject_in_strict_public_read
+
+    reject_in_strict_public_read("stock_price_band_backfill")
+    with _transaction() as cursor:
+        days = _trade_dates(cursor, args.start_date, args.end_date)
+        if not days or completed.keys() - set(days):
+            raise RuntimeError("价格带交易日为空或与断点不符")
+        remaining = [day for day in days if day not in completed]
+        if not remaining:
+            # Recheck the accumulated state once at completion, not once per batch.
+            for day in days:
+                markets, _ = _day_scope(cursor, day)
+                rows = _read_facts(cursor, day)
+                if rows.keys() != {(market, code) for code, market in markets.items()} or _digest(rows) != completed[day]:
+                    raise RuntimeError(f"价格带断点与现存事实不符: {day}")
+                _check_daily(cursor, day, rows)
+            print("stock_price_band_backfill=complete")
+            return 0
+        batch = remaining[:args.batch_days]
+        scopes = {day: _day_scope(cursor, day) for day in batch}
+    # Never retain database locks during network requests. Writes are serialized by day.
+    with ThreadPoolExecutor(max_workers=args.workers) as executor:
+        for offset in range(0, len(batch), args.workers):
+            chunk = batch[offset:offset + args.workers]
+            snapshots = [executor.submit(_fetch_snapshot, day, scopes[day][0], resolved) for day in chunk]
+            for day, future in zip(chunk, snapshots, strict=True):
+                completed[day] = _write_rows(day, scopes[day], future.result())
+                _write_completed(args.state_path, completed)
+                print(f"stock_price_band_backfill=success trade_date={day} rows={len(scopes[day][0])}", flush=True)
+    print(f"stock_price_band_backfill=batch_complete processed={len(batch)} remaining={len(remaining) - len(batch)}")
     return 0
 
 
