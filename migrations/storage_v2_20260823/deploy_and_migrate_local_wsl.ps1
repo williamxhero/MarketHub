@@ -45,20 +45,45 @@ if ($Distribution) {
     }
 }
 
-$discoveryWindows = (Join-Path $packageRoot "discover_environment.py").Replace("\", "/")
-$drive = $discoveryWindows.Substring(0, 1).ToLowerInvariant()
-$discoveryLinux = "/mnt/$drive/" + $discoveryWindows.Substring(3)
+# Run exactly the bytes measured by the invoking workspace. Never source a
+# script from the installed release or an interpolated login shell.
+function Invoke-VerifiedWslScript {
+    param(
+        [string]$Distro, [string]$SourcePath, [string[]]$ScriptArguments,
+        [string[]]$EnvironmentVariables = @()
+    )
+    $source = [System.IO.Path]::GetFullPath($SourcePath).Replace("\", "/")
+    if ($source -notmatch '^[a-zA-Z]:/') { throw "WSL 脚本需要本机盘符路径: $source" }
+    $linux = "/mnt/" + $source.Substring(0, 1).ToLowerInvariant() + $source.Substring(2)
+    $expected = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+    $launcher = @'
+from hashlib import sha256
+from pathlib import Path
+import subprocess, sys, tempfile
+
+source, expected, *args = sys.argv[1:]
+data = Path(source).read_bytes()
+if sha256(data).hexdigest() != expected:
+    raise SystemExit('WSL installer input changed')
+with tempfile.TemporaryDirectory(dir='/tmp') as root:
+    script = Path(root) / Path(source).name
+    script.write_bytes(data.replace(b'\r\n', b'\n'))
+    cmd = [sys.executable, '-I', '-S'] if script.suffix == '.py' else ['/bin/bash', '-p']
+    raise SystemExit(subprocess.run([*cmd, str(script), *args], cwd='/').returncode)
+'@
+    & wsl.exe -d $Distro -u root --exec /usr/bin/env @EnvironmentVariables /usr/bin/python3 -I -S -c $launcher $linux $expected @ScriptArguments
+}
 
 function Invoke-WslDiscovery {
     param([Parameter(Mandatory = $true)][string]$Distro, [string]$OutputPath = "")
-    $arguments = @("-d", $Distro, "-u", "root", "--", "python3", $discoveryLinux)
+    $arguments = @()
     if ($AppRoot) { $arguments += @("--app-root", $AppRoot) }
     if ($RuntimeRoot) { $arguments += @("--runtime-root", $RuntimeRoot) }
     if ($EnvPath) { $arguments += @("--env-path", $EnvPath) }
     if ($ServiceName) { $arguments += @("--service-name", $ServiceName) }
     if ($HealthUrl) { $arguments += @("--health-url", $HealthUrl) }
     if ($OutputPath) { $arguments += @("--output", $OutputPath) }
-    $output = & wsl.exe @arguments
+    $output = Invoke-VerifiedWslScript -Distro $Distro -SourcePath (Join-Path $packageRoot "discover_environment.py") -ScriptArguments $arguments
     if ($LASTEXITCODE -ne 0) { return $null }
     try { return (($output -join "`n") -replace "`0", "") | ConvertFrom-Json } catch { return $null }
 }
@@ -105,10 +130,8 @@ $installedTimescale = [string]$environment.database.installed_timescaledb_versio
 if ($InstallOrUpgradePrerequisites -and $environment.database.local_cluster -and (
     -not $installedTimescale -or [version]$installedTimescale -lt [version]$manifest.minimum_timescaledb_version
 )) {
-    $prerequisiteWindows = (Join-Path $packageRoot "ensure_prerequisites_linux.sh").Replace("\", "/")
-    $drive = $prerequisiteWindows.Substring(0, 1).ToLowerInvariant()
-    $prerequisiteLinux = "/mnt/$drive/" + $prerequisiteWindows.Substring(3)
-    & wsl.exe -d $Distribution -u root -- bash $prerequisiteLinux --apply $environment.database.local_cluster.major $manifest.minimum_timescaledb_version
+    Invoke-VerifiedWslScript -Distro $Distribution -SourcePath (Join-Path $packageRoot "ensure_prerequisites_linux.sh") `
+        -ScriptArguments @("--apply", $environment.database.local_cluster.major, $manifest.minimum_timescaledb_version)
     if ($LASTEXITCODE -ne 0) { throw "PostgreSQL/TimescaleDB 前置依赖升级失败" }
     $environment = Invoke-WslDiscovery -Distro $Distribution
     if ($null -eq $environment) { throw "前置依赖升级后的环境复检失败" }
@@ -151,9 +174,9 @@ if ($null -eq $environment) { throw "无法保存本机迁移前环境证据；�
 Write-Output "迁移前环境已确认: distro=$Distribution, mode=$($environment.deployment.mode), storage=$detectedStorage, root=$AppRoot, runtime=$RuntimeRoot, service=$ServiceName, user=$ServiceUser"
 
 $releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')_storage_v2"
-$archiveWindows = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName.tgz"
+$archiveWindows = Join-Path ([System.IO.Path]::GetTempPath()) "$releaseName-$([guid]::NewGuid().ToString('N')).tgz"
 & tar.exe -czf $archiveWindows `
-    --exclude=.git --exclude=.pytest_cache --exclude=__pycache__ --exclude=.venv `
+    --exclude=.git --exclude=.pytest_cache --exclude=__pycache__ --exclude=.venv --exclude=.api-venv.* `
     --exclude=build --exclude=*.egg-info --exclude=runtime --exclude=.runtime `
     --exclude=.tmp --exclude=scratch --exclude=tests `
     -C $workspaceRoot MarketHub QuoteMux QuoteMux_Packages
@@ -163,9 +186,7 @@ if ($archiveFullPath -notmatch '^[A-Za-z]:\\') { throw "本机 release 必须位
 $archiveDrive = $archiveFullPath.Substring(0, 1).ToLowerInvariant()
 $archiveLinux = "/mnt/$archiveDrive/" + $archiveFullPath.Substring(3).Replace("\", "/")
 
-$installerWindows = (Join-Path $packageRoot "install_release_linux.sh").Replace("\", "/")
-$drive = $installerWindows.Substring(0, 1).ToLowerInvariant()
-$installerLinux = "/mnt/$drive/" + $installerWindows.Substring(3)
+$archiveHash = (Get-FileHash -LiteralPath $archiveFullPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $statusLinux = "$evidenceRoot/install-$releaseName.status"
 $installerEnvironment = @(
     "MARKETHUB_SERVICE_USER=$ServiceUser",
@@ -173,18 +194,22 @@ $installerEnvironment = @(
 )
 if ($environment.database.postgresql_major) { $installerEnvironment += "MARKETHUB_POSTGRES_MAJOR=$($environment.database.postgresql_major)" }
 if ($environment.database.data_directory) { $installerEnvironment += "MARKETHUB_POSTGRES_DATA=$($environment.database.data_directory)" }
-& wsl.exe -d $Distribution -u root -- env @installerEnvironment bash $installerLinux `
-    $archiveLinux $releaseName $AppRoot $RuntimeRoot $EnvPath $ServiceName $HealthUrl
+Invoke-VerifiedWslScript -Distro $Distribution -SourcePath (Join-Path $packageRoot "install_release_linux.sh") `
+    -EnvironmentVariables $installerEnvironment `
+    -ScriptArguments @($archiveLinux, $releaseName, $AppRoot, $RuntimeRoot, $EnvPath, $ServiceName, $HealthUrl, $archiveHash)
 $installerExit = $LASTEXITCODE
+# The installer is synchronous. A prior receipt must never mask a failed invocation.
 $status = ""
-for ($attempt = 0; $attempt -lt 720; $attempt++) {
-    $status = (& wsl.exe -d $Distribution -u root -- bash -lc "test -f '$statusLinux' && cat '$statusLinux' || true") -replace "`0", ""
-    $status = $status.Trim()
-    if ($status -eq "success" -or $status.StartsWith("failed:")) { break }
-    Start-Sleep -Seconds 10
+if ($installerExit -eq 0) {
+    $readback = & wsl.exe -d $Distribution -u root --exec /usr/bin/cat '--' $statusLinux
+    if ($LASTEXITCODE -eq 0) { $status = (($readback -join "`n") -replace "`0", "").Trim() }
 }
-if ($status -ne "success") {
+if ($installerExit -ne 0 -or $status -cne "success") {
     throw "本机 WSL 发布或迁移失败（wsl=$installerExit, status=$status）；必须修复版本化脚本后从本入口重跑"
+}
+if ((Test-Path -LiteralPath $archiveFullPath -PathType Leaf) -and
+    (Get-FileHash -LiteralPath $archiveFullPath -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $archiveHash) {
+    Remove-Item -LiteralPath $archiveFullPath
 }
 
 try { Enable-ScheduledTask -TaskName "MarketHub WSL KeepAlive" -ErrorAction Stop | Out-Null } catch { }

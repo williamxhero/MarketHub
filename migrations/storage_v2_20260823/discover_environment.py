@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 from typing import Iterable
 
 
@@ -165,7 +166,7 @@ def _default_service_user(properties: dict[str, str], app_root: Path) -> str:
         return configured
     if pwd is not None and os.getuid() != 0:
         return pwd.getpwuid(os.getuid()).pw_name
-    if pwd is not None and app_root.exists():
+    if pwd is not None and app_root.exists() and app_root.stat().st_uid != 0:
         try:
             return pwd.getpwuid(app_root.stat().st_uid).pw_name
         except KeyError:
@@ -389,9 +390,15 @@ def main() -> int:
     encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        temporary = args.output.with_suffix(args.output.suffix + ".tmp")
-        temporary.write_text(encoded, encoding="utf-8")
-        os.replace(temporary, args.output)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=args.output.parent, prefix=".preflight-", delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+        try:
+            os.replace(temporary, args.output)
+        finally:
+            temporary.unlink(missing_ok=True)
     print(encoded, end="")
     return 0
 

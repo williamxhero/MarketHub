@@ -3,8 +3,8 @@ set -Eeuo pipefail
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export PIP_PROGRESS_BAR=off
 
-if [[ $# -ne 7 ]]; then
-  echo "用法: $0 <archive> <release-name> <app-root> <runtime-root> <env-path> <service-name> <health-url>" >&2
+if [[ $# -ne 8 ]]; then
+  echo "用法: $0 <archive> <release-name> <app-root> <runtime-root> <env-path> <service-name> <health-url> <archive-sha256>" >&2
   exit 2
 fi
 
@@ -15,6 +15,25 @@ runtime_root="$4"
 env_path="$5"
 service_name="$6"
 health_url="$7"
+archive_sha256="$8"
+[[ "$archive_sha256" =~ ^[0-9a-f]{64}$ && "$release_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || exit 64
+unset PYTHONHOME PYTHONUSERBASE PYTHONPATH VIRTUAL_ENV PIP_TARGET PIP_PREFIX PIP_ROOT PIP_USER PIP_PYTHON
+unset MARKETHUB_PYTHON MARKETHUB_VENV_ROOT
+# Keep caller credentials out of runuser, pip and builds. Never combine the
+# caller's password with an admin endpoint supplied by the service file.
+declare -A caller_admin=()
+for key in MARKETHUB_DB_ADMIN_{HOST,PORT,NAME,USER,PASSWORD}; do
+  if [[ -v "$key" ]]; then caller_admin[$key]="${!key}"; fi
+  unset "$key"
+done
+if (( ${#caller_admin[@]} )); then
+  caller_admin[MARKETHUB_DB_ADMIN_HOST]="${caller_admin[MARKETHUB_DB_ADMIN_HOST]:-${MARKETHUB_DB_HOST:-127.0.0.1}}"
+  caller_admin[MARKETHUB_DB_ADMIN_PORT]="${caller_admin[MARKETHUB_DB_ADMIN_PORT]:-${MARKETHUB_DB_PORT:-5432}}"
+fi
+[[ "$service_name" =~ ^[a-zA-Z0-9_.@-]+$ && "$service_name" != -* ]] || exit 64
+for path in "$app_root" "$runtime_root" "$env_path"; do
+  [[ "$path" == /* && "$path" != / && "$path" != *[[:cntrl:]]* ]] || exit 64
+done
 release_root="$app_root/releases/$release_name"
 candidate_root="$app_root/releases/.incoming-${release_name}.$$"
 service_user="${MARKETHUB_SERVICE_USER:-}"
@@ -44,16 +63,14 @@ api_switch_started=0
 rollback_authorized=0
 env_existed=0
 unit_path="/etc/systemd/system/$service_name.service"
-candidate_manifest_path="$candidate_root/release-manifest.json"
 
-# systemd resolves WorkingDirectory as the service user.  Grant traversal only
-# to that user; never make a release searchable by all
-# users.  setfacl is required when an ancestor is not owned by the service
-# account, because chmod u+X would grant the wrong principal.
+# systemd resolves WorkingDirectory as the service user. Leave accessible
+# paths alone. Grant missing traversal only to that user.
 ensure_service_path_traversable() {
   local path="$1"
   while [[ "$path" != "/" && "$path" != "." ]]; do
     [[ -d "$path" ]] || { echo "service path is not a directory: $path" >&2; return 1; }
+    if runuser -u "$service_user" -- test -x "$path"; then return 0; fi
     if command -v setfacl >/dev/null 2>&1; then
       setfacl -m "u:${service_user}:x" "$path"
     else
@@ -70,20 +87,76 @@ ensure_service_path_traversable() {
   done
 }
 
-sha256_file() { sha256sum "$1" | awk '{print $1}'; }
+# Do not import admin code from the service-owned checkout, even before pip runs.
+# Bind a single private copy to the digest supplied by the Windows caller.
+stage_admin_inputs() {
+  python3 -I -S - "$archive" "$archive_sha256" "$backup_root" <<'PY'
+from hashlib import sha256
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import sys
+import tarfile
+
+source, expected, destination = sys.argv[1:]
+base = Path(destination)
+snapshot = base / "release.tgz"
+with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+    if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+        raise SystemExit("release archive must be a regular file")
+    with snapshot.open("xb") as output:
+        shutil.copyfileobj(src, output)
+with snapshot.open("rb") as file:
+    digest = sha256()
+    for block in iter(lambda: file.read(1024 * 1024), b""):
+        digest.update(block)
+if digest.hexdigest() != expected:
+    raise SystemExit("release archive digest mismatch")
+
+required = {
+    "MarketHub/scripts/deploy/api_venv.py",
+    "MarketHub/scripts/deploy/bootstrap_database.py",
+    "MarketHub/scripts/deploy/dataset-version-vector.sql",
+    "MarketHub/scripts/deploy/remove-cache-version-triggers.sql",
+    "MarketHub/migrations/storage_v2_20260823/sync_runtime_env.py",
+    "MarketHub/requirements.txt",
+}
+seen = set()
+with tarfile.open(snapshot, "r:gz") as package:
+    for member in package:
+        path = PurePosixPath(member.name)
+        if (path.is_absolute() or ".." in path.parts or not (member.isdir() or member.isfile())
+                or path in seen or (not path.parts and not member.isdir())):
+            raise SystemExit(f"unsafe or duplicate archive member: {member.name}")
+        seen.add(path)
+        if str(path) in required and member.isfile():
+            with package.extractfile(member) as src, (base / path.name).open("xb") as output:
+                shutil.copyfileobj(src, output)
+            required.remove(str(path))
+if required:
+    raise SystemExit(f"missing trusted installer inputs: {sorted(required)}")
+pins = [s.strip() for s in (base / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if re.match(r"psycopg\b", s.strip(), re.I)]
+if len(pins) != 1 or not re.fullmatch(r"psycopg\[binary\]==\d+\.\d+\.\d+", pins[0]):
+    raise SystemExit("expected one exact psycopg binary version")
+(base / "db-requirement.txt").write_text(pins[0] + "\n", encoding="ascii")
+PY
+}
 
 write_release_manifest() {
   local source_manifest="$1"
   local archive_hash="$2"
   local file_inventory_hash="$3"
-  python3 - "$source_manifest" "$candidate_manifest_path" "$archive_hash" "$file_inventory_hash" \
-    "$archive" "$release_name" "$app_root" "$runtime_root" "$env_path" "$service_name" "$health_url" <<'PY'
+  python3 -I -S - "$source_manifest" "$candidate_manifest_path" "$archive_hash" "$file_inventory_hash" \
+    "$archive" "$release_name" "$app_root" "$runtime_root" "$env_path" "$service_name" "$health_url" "$backup_root/release.tgz" <<'PY'
 import hashlib
 import json
 import pathlib
 import sys
 
-source_path, output_path, archive_hash, inventory_hash, archive, release_name, app_root, runtime_root, env_path, service_name, health_url = sys.argv[1:]
+source_path, output_path, archive_hash, inventory_hash, archive, release_name, app_root, runtime_root, env_path, service_name, health_url, snapshot = sys.argv[1:]
 source = json.loads(pathlib.Path(source_path).read_text(encoding="utf-8"))
 required = ("migration_id", "package_version", "target_storage_version")
 if any(not str(source.get(key, "")) for key in required):
@@ -118,7 +191,7 @@ if release_inputs_present:
     commit_inputs = {key: release_inputs[key] for key in required_commit_inputs}
 else:
     commit_inputs = expected_commit_inputs
-actual_archive_hash = hashlib.sha256(pathlib.Path(archive).read_bytes()).hexdigest()
+actual_archive_hash = hashlib.sha256(pathlib.Path(snapshot).read_bytes()).hexdigest()
 if actual_archive_hash != archive_hash:
     raise SystemExit("archive hash changed while writing release manifest")
 actual_inventory_hash = tree_hash(candidate_root)
@@ -146,7 +219,7 @@ PY
 }
 
 readback_release_manifest() {
-  python3 - "$candidate_manifest_path" "$release_name" <<'PY'
+  python3 -I -S - "$candidate_manifest_path" "$release_name" <<'PY'
 import json
 import pathlib
 import sys
@@ -177,7 +250,7 @@ PY
 }
 
 inventory_hash() {
-  python3 - "$1" <<'PY'
+  python3 -I -S - "$1" <<'PY'
 import hashlib
 import pathlib
 import sys
@@ -193,7 +266,7 @@ health_readback() {
   local expected_release="${1:-}"
   local payload
   payload="$(curl -fsS --retry 30 --retry-delay 2 --retry-connrefused "$health_url")" || return 1
-  printf '%s' "$payload" | python3 -c '
+  printf '%s' "$payload" | python3 -I -S -c '
 import json, sys
 value = json.load(sys.stdin)
 if not isinstance(value, dict) or value.get("status") != "ok":
@@ -237,7 +310,7 @@ for path in locks + owners + [env]:
         value = resolve(path)
         if value.startswith(os.path.join(resolve(runtime), ".api-venv.")):
             refuse(f"cutover path overlaps an API environment: {path}")
-        if (path in locks + owners and value == resolve(env)) or any(value == resolve(d) or value.startswith(resolve(d) + "/") for d in mutable):
+        if (path in locks + owners and value in (resolve(env), resolve(env + ".initial-password"))) or any(value == resolve(d) or value.startswith(resolve(d) + "/") for d in mutable):
             refuse(f"cutover path may be replaced during deployment: {path}")
 for path in owners:
     try:
@@ -265,7 +338,14 @@ load_deployment_env() {
     for key in "${keys[@]}"; do
       IFS= read -r -d '' present
       IFS= read -r -d '' value
-      if [[ "$present" == x ]]; then export "$key=$value"; else unset "$key"; fi
+      if [[ "$present" != x ]]; then
+        unset "$key"
+      elif [[ "$key" == MARKETHUB_DB_ADMIN_* ]]; then
+        printf -v "$key" '%s' "$value"
+        export -n "$key"
+      else
+        export "$key=$value"
+      fi
     done
   } < <(runuser -u "$service_user" -- /bin/bash --noprofile --norc -euc '
     (( EUID != 0 )) || { echo "service account must not be root" >&2; exit 64; }
@@ -412,7 +492,7 @@ capture_owner_quiescence_gate() {
     echo "active capture state cannot be read before cutover" >&2
     return 1
   }
-  RUNNING_PAYLOAD="$running" python3 - <<'PY'
+  RUNNING_PAYLOAD="$running" python3 -I -S - <<'PY'
 import json
 import os
 value = json.loads(os.environ["RUNNING_PAYLOAD"])
@@ -427,7 +507,7 @@ PY
 }
 
 verify_saved_gate() {
-  python3 - "$backup_root/gate.json" <<'PY'
+  python3 -I -S - "$backup_root/gate.json" <<'PY'
 import json
 import pathlib
 import sys
@@ -449,7 +529,7 @@ rollback_quiescence_gate() {
 
 [[ "$(id -u)" -eq 0 ]] || { echo "本脚本必须由 root 执行" >&2; exit 3; }
 test -f "$archive"
-id "$service_user" >/dev/null
+[[ "$(id -u "$service_user")" =~ ^[1-9][0-9]*$ ]] || { echo "service account must be unprivileged" >&2; exit 64; }
 service_group="$(id -gn "$service_user")"
 test -x "/usr/lib/postgresql/$postgres_major/bin/initdb"
 test -f "/usr/share/postgresql/$postgres_major/extension/timescaledb.control"
@@ -457,6 +537,9 @@ acquire_cutover_locks
 backup_root="$(mktemp -d /tmp/markethub-install.XXXXXXXXXX)"
 readonly backup_root
 trap 'rm -rf -- "$backup_root"' EXIT
+stage_admin_inputs
+candidate_manifest_path="$backup_root/release-manifest.json"
+readonly candidate_manifest_path
 # The parent holds both locks through EXIT rollback. Do not pass either
 # descriptor to installers, services or their descendants.
 (
@@ -500,7 +583,7 @@ finish() {
       return
     fi
     if [[ "$api_switch_started" -eq 1 ]]; then
-      if ! python3 -I "$backup_root/api_venv.py" restore "$runtime_root" "$api_venv"; then
+      if ! python3 -I -S "$backup_root/api_venv.py" restore "$runtime_root" "$api_venv"; then
         echo "API environment rollback failed; refusing to restart MarketHub" >&2
         record_status "failed:$exit_code"
         return
@@ -562,23 +645,56 @@ pg_ctlcluster "$postgres_major" "$postgres_cluster" start || {
 }
 
 install -d -o "$service_user" -g "$service_group" "$app_root/releases" "$runtime_root" "$(dirname "$env_path")"
-mkdir -- "$candidate_root"
+ensure_service_path_traversable "$app_root/releases"
+runuser -u "$service_user" -- mkdir -- "$candidate_root"
 created_candidate="$(stat -c '%d:%i' -- "$candidate_root")"
-tar --no-same-owner -xzf "$archive" -C "$candidate_root"
-install -m 0600 "$candidate_root/MarketHub/scripts/deploy/api_venv.py" "$backup_root/api_venv.py"
+runuser -u "$service_user" -- tar --no-same-owner -xzf - -C "$candidate_root" <"$backup_root/release.tgz"
 test -f "$candidate_root/MarketHub/migrations/storage_v2_20260823/manifest.json"
-find "$candidate_root/MarketHub" -type f -name '*.sh' -exec chmod 0755 {} +
-chown -R "$service_user:$service_group" "$candidate_root"
+runuser -u "$service_user" -- find "$candidate_root/MarketHub" -type f -name '*.sh' -exec chmod 0755 {} +
 ensure_service_path_traversable "$candidate_root/MarketHub/services/markethub_api"
-archive_hash="$(sha256_file "$archive")"
+archive_hash="$archive_sha256"
 candidate_inventory_hash="$(inventory_hash "$candidate_root")"
 write_release_manifest "$candidate_root/MarketHub/migrations/storage_v2_20260823/manifest.json" "$archive_hash" "$candidate_inventory_hash"
 release_version="$(readback_release_manifest)"
+runuser -u "$service_user" -- tee "$candidate_root/release-manifest.json" <"$candidate_manifest_path" >/dev/null
 mkdir -p "$status_root"
 publish_receipt "$candidate_manifest_path" "$release_manifest_path"
 
+initial_password_id=""
 if [[ ! -f "$env_path" ]]; then
-  db_password="$(openssl rand -base64 32 | tr -d '=+/\n' | head -c 32)"
+  # Creating a PostgreSQL login commits before application setup can fail.
+  # Rollback removes the release-specific env, so preserve the original
+  # credential privately across retries instead of resetting an existing role.
+  db_password="$(python3 -I -S - "$env_path.initial-password" <<'PY'
+import os
+import re
+import secrets
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+except FileExistsError:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise SystemExit("unsafe initial password file")
+        password = file.read(49).decode("ascii")
+        if not re.fullmatch("[0-9a-f]{48}", password):
+            raise SystemExit("invalid initial password file")
+else:
+    password = secrets.token_hex(24)
+    with os.fdopen(fd, "w", encoding="ascii") as file:
+        file.write(password)
+        file.flush()
+        os.fsync(fd)
+print(password)
+PY
+)"
+  initial_password_id="$(file_identity "$env_path.initial-password")"
   (umask 077; set -o noclobber; cat >"$env_path") <<ENV
 MARKETHUB_HOST=127.0.0.1
 MARKETHUB_PORT=8803
@@ -608,7 +724,7 @@ fi
 # but every release-scoped path must move atomically to the release being
 # installed.  Otherwise maintenance processes that source this file can
 # recreate a retired provider environment even when the systemd unit is new.
-python3 "$candidate_root/MarketHub/migrations/storage_v2_20260823/sync_runtime_env.py" \
+python3 -I -S "$backup_root/sync_runtime_env.py" \
   --env-file "$env_path" \
   --app-root "$app_root" \
   --runtime-root "$runtime_root" \
@@ -631,11 +747,11 @@ if [[ "$cutover_state" == "active" ]]; then
 fi
 verify_cutover_locks
 
-mv -- "$candidate_root" "$release_root"
+mv -T -- "$candidate_root" "$release_root"
 candidate_root=""
 release_root="$app_root/releases/$release_name"
 ensure_service_path_traversable "$release_root/MarketHub/services/markethub_api"
-python3 "$release_root/MarketHub/migrations/storage_v2_20260823/sync_runtime_env.py" \
+python3 -I -S "$backup_root/sync_runtime_env.py" \
   --env-file "$env_path" \
   --app-root "$app_root" \
   --runtime-root "$runtime_root" \
@@ -645,58 +761,62 @@ if [[ -n "$created_env" ]]; then created_env="$(file_identity "$env_path")"; fi
 chmod 0600 "$env_path"
 chown "$service_user:$service_group" "$env_path"
 
+# Build only the pinned database client in the private admin environment.
+# Never import application packages or service-provided .pth files as root.
+python3 -I -m venv "$backup_root/db-venv"
+admin_python="$backup_root/db-venv/bin/python"
+"$admin_python" -I -m pip install --only-binary=:all: -r "$backup_root/db-requirement.txt"
+"$admin_python" -I -m pip check
+
 # Keep the active interpreter untouched, including its editable QuoteMux path.
-api_venv="$(python3 -I "$backup_root/api_venv.py" prepare "$runtime_root")"
+api_venv="$(python3 -I -S "$backup_root/api_venv.py" prepare "$runtime_root")"
 readonly api_venv
-bind_api_venv() {
-  unset PYTHONHOME PYTHONUSERBASE PIP_TARGET PIP_PREFIX PIP_ROOT PIP_USER PIP_PYTHON
-  export MARKETHUB_VENV_ROOT="$api_venv" MARKETHUB_PYTHON="$api_venv/bin/python"
-  export VIRTUAL_ENV="$api_venv"
+chown -h "$service_user:$service_group" "$api_venv"
+ensure_service_path_traversable "$api_venv"
+as_service() {
+  runuser -u "$service_user" -- env \
+    MARKETHUB_PYTHON="$api_venv/bin/python" MARKETHUB_VENV_ROOT="$api_venv" VIRTUAL_ENV="$api_venv" \
+    MARKETHUB_RUNTIME_ROOT="$runtime_root" MARKETHUB_ENV_PATH="$env_path" \
+    QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages" \
+    QUOTEMUX_PACKAGE_VENV_ROOT="$package_venv_root" QUOTEMUX_ALLOW_LOCAL_PACKAGE_REPO=true \
+    QUOTEMUX_RUNTIME_ROOT="$runtime_root/runtime" \
+    PYTHONPATH="$release_root/MarketHub/services/markethub_api:$release_root/QuoteMux/src:$release_root/MarketHub/services/markethub_api/src" \
+    "$@"
 }
-bind_api_venv
-unset PYTHONPATH
-export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
-(
-  # Peer migrations and the service must be able to read the installed modules.
-  umask 022
-  python3 -I -m venv "$api_venv"
-  "$api_venv/bin/python" -I -m pip install --upgrade pip
-  "$api_venv/bin/python" -I -m pip install -e "$release_root/QuoteMux"
-  "$api_venv/bin/python" -I -m pip install -r "$release_root/MarketHub/requirements.txt"
-  "$api_venv/bin/python" -I -m pip check
-)
+as_service python3 -I -m venv "$api_venv"
+api_python="$api_venv/bin/python"
+as_service "$api_python" -I -m pip install --upgrade pip
+as_service "$api_python" -I -m pip install -e "$release_root/QuoteMux"
+as_service "$api_python" -I -m pip install -r "$release_root/MarketHub/requirements.txt"
+as_service "$api_python" -I -m pip check
 load_deployment_env
 verify_deployment_env
-export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
-export QUOTEMUX_PACKAGE_VENV_ROOT="$package_venv_root"
-bind_api_venv
-export PYTHONPATH="$release_root/MarketHub/services/markethub_api:$release_root/QuoteMux/src:$release_root/MarketHub/services/markethub_api/src"
 install -d -o "$service_user" -g "$service_group" \
   "$runtime_root"/{runtime,cache_payloads,package_venvs,store,logs,data-update,migrations,scripts} \
   "$package_venv_root" "$app_root/exports"
-chown -R "$service_user:$service_group" "$release_root" "$api_venv"
-ensure_service_path_traversable "$api_venv/bin"
-runuser -u "$service_user" -- test -x "$api_venv/bin/python"
-runuser -u "$service_user" -- env \
-  QUOTEMUX_PACKAGE_REPO_SPEC="$QUOTEMUX_PACKAGE_REPO_SPEC" \
-  QUOTEMUX_PACKAGE_VENV_ROOT="$QUOTEMUX_PACKAGE_VENV_ROOT" \
-  QUOTEMUX_ALLOW_LOCAL_PACKAGE_REPO=true \
-  QUOTEMUX_RUNTIME_ROOT="$runtime_root/runtime" \
-  MARKETHUB_VENV_ROOT="$api_venv" \
-  MARKETHUB_PYTHON="$api_venv/bin/python" \
-  MARKETHUB_RUNTIME_ROOT="$runtime_root" \
-  PYTHONPATH="$PYTHONPATH" \
-  "$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
-runuser -u "$service_user" -- "$api_venv/bin/python" -I -m pip check
-"$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py"
-chown -R "$service_user:$service_group" "$release_root"
+as_service "$api_python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
+as_service "$api_python" -I -m pip check
+verify_saved_gate
+verify_cutover_locks
+[[ "$(read_service_state)" == inactive ]] || { echo "service no longer stopped before bootstrap" >&2; exit 11; }
+bootstrap_admin() (
+  if (( ${#caller_admin[@]} )); then
+    unset MARKETHUB_DB_ADMIN_{HOST,PORT,NAME,USER,PASSWORD}
+    for key in "${!caller_admin[@]}"; do export "$key=${caller_admin[$key]}"; done
+  fi
+  export MARKETHUB_DB_ADMIN_{HOST,PORT,NAME,USER,PASSWORD}
+  exec "$admin_python" -I "$backup_root/bootstrap_database.py" --phase "$1"
+)
+bootstrap_admin prepare
+as_service "$api_python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py" --phase application
+bootstrap_admin finalize
 
 verify_saved_gate
 verify_cutover_locks
 [[ "$(read_service_state)" == inactive ]] || { echo "service no longer stopped before current switch" >&2; exit 11; }
 api_switch_started=1
-python3 -I "$backup_root/api_venv.py" activate "$runtime_root" "$api_venv"
-python3 -I "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
+python3 -I -S "$backup_root/api_venv.py" activate "$runtime_root" "$api_venv"
+python3 -I -S "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
 verify_cutover_locks
 [[ "$(read_service_state)" == inactive ]] || { echo "service no longer stopped after API switch" >&2; exit 11; }
 ln -sT "$release_root" "$app_root/current.next"
@@ -747,20 +867,21 @@ systemctl daemon-reload
 if [[ -n "$previous_current" ]]; then systemctl enable "$service_name.service"; fi
 
 evidence_root="$runtime_root/migrations/markethub-storage-v2-20260823"
-mkdir -p "$evidence_root"
-"$api_venv/bin/python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
+install -d -o "$service_user" -g "$service_group" "$evidence_root"
+as_service "$api_python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
   --env-file "$env_path" --output "$evidence_root/apply.json" \
   apply --writers-paused
-"$api_venv/bin/python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
+as_service "$api_python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
   --env-file "$env_path" --output "$evidence_root/verify.json" verify
 
-python3 -I "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
+python3 -I -S "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
 verify_saved_gate
 verify_cutover_locks
 [[ "$(read_service_state)" == inactive ]] || { echo "service state changed before start" >&2; exit 11; }
 systemctl start "$service_name.service"
 health_readback "$release_name"
 if [[ -z "$previous_current" ]]; then systemctl enable "$service_name.service"; fi
-rm -f -- "$archive"
+remove_created_file "$env_path.initial-password" "$initial_password_id"
+# The caller owns the upload path. Only the private snapshot is ours to remove.
 echo "本机发布与迁移完成: $release_name"
 ) 8>&- 9>&-
