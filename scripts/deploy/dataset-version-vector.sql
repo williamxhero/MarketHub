@@ -5,6 +5,45 @@ set local lock_timeout = '5s';
 create schema if not exists audit;
 create schema if not exists readmodel;
 
+-- A restricted bootstrap must retry as admin (SQLSTATE 42501) instead of
+-- installing a definer that cannot lock the trigger-backed generation.
+do $$
+begin
+    if to_regclass('audit.market_data_version_state') is not null then
+        perform 1 from audit.market_data_version_state where false for share;
+    end if;
+end;
+$$;
+
+-- The publisher can pin the singleton until commit without UPDATE on audit.
+-- Bootstrap may run before either market state or the catalog exists.
+create or replace function audit.lock_stock_catalog_market_data_version()
+returns boolean
+language plpgsql
+security definer
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+    caller name := case when current_setting('role') = 'none'
+                        then session_user else current_setting('role')::name end;
+begin
+    if to_regclass('readmodel.stock_catalog_current') is null
+       or not has_schema_privilege(caller, 'readmodel', 'USAGE')
+       or not has_table_privilege(caller, 'readmodel.stock_catalog_current', 'INSERT')
+       or not has_table_privilege(caller, 'readmodel.stock_catalog_current', 'UPDATE') then
+        raise insufficient_privilege using message = 'stock catalog publisher rights required';
+    end if;
+    if to_regclass('audit.market_data_version_state') is null then
+        return false;
+    end if;
+    perform 1 from audit.market_data_version_state where singleton for share;
+    return found;
+end;
+$$;
+-- CREATE OR REPLACE alone would preserve a previous, underprivileged owner.
+alter function audit.lock_stock_catalog_market_data_version() owner to current_user;
+grant execute on function audit.lock_stock_catalog_market_data_version() to public;
+
 -- Create the writer's ledger before resolving the version dependencies below.
 create table if not exists audit.stock_bar_1m_write_event (
     event_id bigserial primary key,

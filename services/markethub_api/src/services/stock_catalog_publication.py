@@ -209,6 +209,14 @@ def current_stock_catalog_version(
     return CatalogCurrentVersion(str(row["catalog_version"]), str(row["activated_at_utc"]))
 
 
+def _prepare_publication(connection: psycopg.Connection[Any]) -> None:
+    # Serialize even the first registry creation, including rejected attempts.
+    connection.execute(
+        "select pg_advisory_xact_lock(hashtext('markethub:stock-catalog-publication'))"
+    )
+    connection.execute(_DDL)
+
+
 def _record_candidate_rejection(
     reason: str,
     *,
@@ -221,7 +229,7 @@ def _record_candidate_rejection(
     successfully built candidate that was later rejected by publication.
     """
     with connection_factory() as connection:
-        connection.execute(_DDL)
+        _prepare_publication(connection)
         current = connection.execute(
             "select catalog_version from readmodel.stock_catalog_current where singleton=true"
         ).fetchone()
@@ -254,16 +262,26 @@ def refresh_stock_catalog_publication(
     except CatalogCandidateRejected as error:
         _record_candidate_rejection(str(error), connection_factory=publication_factory)
         raise
-    from services.market_data_version import market_data_version_for_stock_catalog
-
-    data_version = market_data_version_for_stock_catalog(candidate.version)
-    if data_version == "":
-        raise CatalogCandidateRejected("current market facts cannot mint a catalog data_version")
     return publish_stock_catalog_candidate(
         candidate,
-        data_version=data_version,
         connection_factory=publication_factory,
     )
+
+
+def _retain_healthy_mapping(
+    connection: psycopg.Connection[Any], data_version: str, catalog_version: str
+) -> bool:
+    # Check at conflict time: a concurrent quarantine wins even after a reader's lookup.
+    row = connection.execute(
+        "insert into readmodel.stock_catalog_data_version as mapping("
+        "data_version,catalog_version,status,serve_until_utc) "
+        "values(%s,%s,'healthy',clock_timestamp() + interval '24 hours') "
+        "on conflict(data_version) do update set serve_until_utc=excluded.serve_until_utc "
+        "where mapping.status='healthy' and mapping.catalog_version=excluded.catalog_version "
+        "returning data_version",
+        (data_version, catalog_version),
+    ).fetchone()
+    return row is not None
 
 
 def resolve_stock_catalog_data_version(
@@ -322,7 +340,9 @@ def resolve_stock_catalog_data_version(
             version_factory = current_data_version_factory
         with _catalog_read_connection(connection_factory) as connection:
             current = connection.execute(
-                "select current.catalog_version "
+                "select current.catalog_version,"
+                "has_any_column_privilege('readmodel.stock_catalog_version','UPDATE') "
+                "as can_lock_version "
                 "from readmodel.stock_catalog_current current "
                 "join readmodel.stock_catalog_version version "
                 "on version.catalog_version=current.catalog_version "
@@ -331,17 +351,30 @@ def resolve_stock_catalog_data_version(
             ).fetchone()
             if current is not None and requested == version_factory():
                 catalog_version = str(current["catalog_version"])
-                connection.execute(
-                    "insert into readmodel.stock_catalog_data_version("
-                    "data_version,catalog_version,status,serve_until_utc,reason) "
-                    "values(%s,%s,'healthy',clock_timestamp() + interval '24 hours','') "
-                    "on conflict(data_version) do update set "
-                    "catalog_version=excluded.catalog_version,status='healthy',"
-                    "serve_until_utc=excluded.serve_until_utc,reason=''",
-                    (requested, catalog_version),
+                # Follow the publisher's lock order: current, version, then mapping.
+                # FOR SHARE needs UPDATE rights. A restricted reader instead checks
+                # the version after the upsert, rolling back if quarantine won.
+                healthy_query = (
+                    "select 1 from readmodel.stock_catalog_version "
+                    "where catalog_version=%s and status='healthy'"
                 )
-                return ResolvedCatalogVersion(requested, catalog_version)
-    raise HTTPException(
+                if current["can_lock_version"]:
+                    healthy = connection.execute(
+                        healthy_query + " for share", (catalog_version,)
+                    ).fetchone()
+                    if healthy is not None and _retain_healthy_mapping(
+                        connection, requested, catalog_version
+                    ):
+                        return ResolvedCatalogVersion(requested, catalog_version)
+                elif _retain_healthy_mapping(connection, requested, catalog_version):
+                    if connection.execute(healthy_query, (catalog_version,)).fetchone() is None:
+                        raise _stale_catalog_version(requested)
+                    return ResolvedCatalogVersion(requested, catalog_version)
+    raise _stale_catalog_version(requested)
+
+
+def _stale_catalog_version(requested: str) -> HTTPException:
+    return HTTPException(
         status_code=409,
         detail={
             "code": "CATALOG_DATA_VERSION_STALE",
@@ -429,10 +462,34 @@ def _catalog_item_values(candidate: StockCatalogCandidate) -> list[tuple[object,
     ]
 
 
+def _lock_publication_generation(connection: psycopg.Connection[Any]) -> None:
+    """Pin trigger-backed facts through commit, preserving pre-trigger bootstrap."""
+    try:
+        state = connection.execute(
+            "select to_regclass('audit.market_data_version_state') as relation"
+        ).fetchone()
+        if not state or not state["relation"]:
+            return
+        singleton = connection.execute(
+            "select 1 from audit.market_data_version_state where singleton"
+        ).fetchone()
+        if singleton is None:
+            return
+        result = connection.execute(
+            "select audit.lock_stock_catalog_market_data_version() as locked"
+        ).fetchone()
+    except (psycopg.errors.InsufficientPrivilege, psycopg.errors.UndefinedFunction) as exc:
+        raise CatalogCandidateRejected(
+            "market generation lock unavailable; run the dataset version bootstrap"
+        ) from exc
+    if not result or result["locked"] is not True:
+        raise CatalogCandidateRejected("market generation could not be locked")
+
+
 def publish_stock_catalog_candidate(
     candidate: StockCatalogCandidate,
     *,
-    data_version: str,
+    data_version: str | None = None,
     known_dirty_data_versions: Iterable[str] = (KNOWN_DIRTY_DATA_VERSION,),
     connection_factory: Callable[[], Any] = _connect,
 ) -> CatalogPublicationResult:
@@ -442,21 +499,23 @@ def publish_stock_catalog_candidate(
     written before the only current-pointer mutation, so a failure never makes a
     partial or unaudited candidate serviceable.
     """
-    normalized_data_version = data_version.strip()
-    if normalized_data_version == "":
-        raise CatalogCandidateRejected("published market data_version is required")
+    from services.market_data_version import market_data_version_for_stock_catalog
+
     dirty_versions = tuple(
         sorted({version.strip() for version in known_dirty_data_versions if version.strip()})
     )
-    if normalized_data_version in dirty_versions:
-        raise CatalogCandidateRejected("a quarantined data_version cannot become current")
+    automatic = data_version is None
+    if data_version is not None:
+        # Explicit legacy pins can predate the canonical health-token format.
+        if not isinstance(data_version, str) or not data_version.strip():
+            raise CatalogCandidateRejected("published market data_version is required")
+        data_version = data_version.strip()
+        if data_version in dirty_versions or data_version == KNOWN_DIRTY_DATA_VERSION:
+            raise CatalogCandidateRejected("a quarantined data_version cannot become current")
     if candidate.source.conflict_count != 0 or not candidate.items:
         raise CatalogCandidateRejected("only a complete, conflict-free candidate can be published")
     with connection_factory() as connection:
-        connection.execute(_DDL)
-        connection.execute(
-            "select pg_advisory_xact_lock(hashtext('markethub:stock-catalog-publication'))"
-        )
+        _prepare_publication(connection)
         current = connection.execute(
             "select catalog_version from readmodel.stock_catalog_current "
             "where singleton=true for update"
@@ -483,6 +542,13 @@ def publish_stock_catalog_candidate(
                 len(candidate.items),
             ),
         )
+        catalog = connection.execute(
+            "select status from readmodel.stock_catalog_version "
+            "where catalog_version=%s for update",
+            (candidate.version,),
+        ).fetchone()
+        if catalog is None or catalog["status"] != "healthy":
+            raise CatalogCandidateRejected("a quarantined catalog cannot become current")
         with connection.cursor() as cursor:
             cursor.executemany(
                 "insert into readmodel.stock_catalog_item("
@@ -492,16 +558,32 @@ def publish_stock_catalog_candidate(
                 "on conflict(catalog_version,code) do nothing",
                 _catalog_item_values(candidate),
             )
-        count_row = connection.execute(
-            "select count(*)::int as row_count from readmodel.stock_catalog_item "
-            "where catalog_version=%s",
+        stored_items = connection.execute(
+            "select code,name,exchange,market,list_status,"
+            "coalesce(list_date::text,'') as list_date,coalesce(delist_date::text,'') as delist_date,"
+            "industry,listing_board,area from readmodel.stock_catalog_item "
+            "where catalog_version=%s order by code,exchange for share",
             (candidate.version,),
-        ).fetchone()
-        if count_row is None or int(count_row["row_count"]) != len(candidate.items):
-            raise RuntimeError(
+        ).fetchall()
+        if len(stored_items) != len(candidate.items):
+            raise CatalogCandidateRejected(
                 "published catalog item count does not match its immutable candidate"
             )
+        if any(
+            stored != item.public_payload()
+            for stored, item in zip(stored_items, candidate.items, strict=True)
+        ):
+            raise CatalogCandidateRejected("published catalog items differ from immutable candidate")
         publish_stock_name_history_snapshot(connection, candidate.version)
+        if data_version is None:
+            # Registry DDL can advance the health generation in this transaction.
+            data_version = market_data_version_for_stock_catalog(
+                candidate.version, connection=connection
+            )
+            if not isinstance(data_version, str) or not _DATA_VERSION.fullmatch(data_version):
+                raise CatalogCandidateRejected("current market facts cannot mint a valid data_version")
+            if data_version in dirty_versions or data_version == KNOWN_DIRTY_DATA_VERSION:
+                raise CatalogCandidateRejected("a quarantined data_version cannot become current")
         connection.execute(
             "insert into audit.stock_catalog_publication_attempt("
             "catalog_version,content_sha256,authority_input_id,authority_content_sha256,fresh_through,"
@@ -521,15 +603,8 @@ def publish_stock_catalog_candidate(
                 previous_version,
             ),
         )
-        connection.execute(
-            "insert into readmodel.stock_catalog_data_version("
-            "data_version,catalog_version,status,serve_until_utc) "
-            "values(%s,%s,'healthy',clock_timestamp() + interval '24 hours') "
-            "on conflict(data_version) do update set "
-            "catalog_version=excluded.catalog_version,status='healthy',"
-            "serve_until_utc=excluded.serve_until_utc,reason=''",
-            (normalized_data_version, candidate.version),
-        )
+        if not _retain_healthy_mapping(connection, data_version, candidate.version):
+            raise CatalogCandidateRejected("data_version is quarantined or bound to another catalog")
         for dirty_version in dirty_versions:
             connection.execute(
                 "insert into readmodel.stock_catalog_data_version("
@@ -548,6 +623,12 @@ def publish_stock_catalog_candidate(
             "catalog_version=excluded.catalog_version,activated_at_utc=clock_timestamp()",
             (candidate.version,),
         )
+        if automatic:
+            _lock_publication_generation(connection)
+            if data_version != market_data_version_for_stock_catalog(
+                candidate.version, connection=connection
+            ):
+                raise CatalogCandidateRejected("market facts changed during catalog publication")
     return CatalogPublicationResult(
-        candidate.version, previous_version, normalized_data_version, len(candidate.items)
+        candidate.version, previous_version, data_version, len(candidate.items)
     )

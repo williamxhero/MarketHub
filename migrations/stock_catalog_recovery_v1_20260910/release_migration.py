@@ -543,6 +543,14 @@ def _verify_database(
             "left join readmodel.stock_catalog_version version using(catalog_version) "
             "order by mapping.data_version"
         ).fetchall()
+        if expected_data_version:
+            from services.market_data_version import market_data_version_for_stock_catalog
+
+            current_token = market_data_version_for_stock_catalog(
+                current["catalog_version"], connection=connection
+            )
+            if current_token != expected_data_version:
+                raise NoGo("stock catalog publication receipt no longer matches market facts")
         connection.rollback()
     if quality is None or int(quality["row_count"]) != int(current["row_count"]):
         raise NoGo("published stock catalog row count mismatch")
@@ -606,46 +614,61 @@ def _apply(
     authority = _prepare_authority(bundle)
     dirty = _dirty_versions(bundle, args.known_dirty_data_version)
     from quotemux.stock_reference_authority import (
+        StockAuthorityInputError,
         apply_stock_reference_authority_migration,
         freeze_stock_authority_input,
         reconcile_stock_authority_input,
     )
-    from services.market_data_version import market_data_version_for_stock_catalog
-    from services.stock_catalog_candidate import build_current_stock_catalog_candidate
+    from services.stock_catalog_candidate import (
+        CatalogCandidateRejected,
+        build_current_stock_catalog_candidate,
+    )
     from services.stock_catalog_publication import publish_stock_catalog_candidate
+    from services.stock_name_history_publication import StockNameHistoryPublicationRejected
 
     args.mutation_started = True
     apply_stock_reference_authority_migration()
-    frozen = freeze_stock_authority_input(
-        _authority_shards(bundle),
-        source_refreshed_at_utc=authority.source_refreshed_at_utc,
-        fresh_through=authority.fresh_through,
-    )
-    if frozen.input_id != authority.input_id or frozen.content_sha256 != authority.content_sha256:
-        raise RuntimeError("persisted authority input differs from the validated bundle")
-    first = reconcile_stock_authority_input(frozen, run_key=args.run_key)
-    replay = reconcile_stock_authority_input(frozen, run_key=args.run_key)
+    try:
+        frozen = freeze_stock_authority_input(
+            _authority_shards(bundle),
+            source_refreshed_at_utc=authority.source_refreshed_at_utc,
+            fresh_through=authority.fresh_through,
+        )
+        if frozen.input_id != authority.input_id or frozen.content_sha256 != authority.content_sha256:
+            raise NoGo("persisted authority input differs from the validated bundle")
+        first = reconcile_stock_authority_input(frozen, run_key=args.run_key)
+        replay = reconcile_stock_authority_input(frozen, run_key=args.run_key)
+    except StockAuthorityInputError as exc:
+        raise NoGo(exc.reason, shard_counts=exc.shard_counts) from exc
     first_payload = _result_payload(first)
     replay_payload = _result_payload(replay)
     for field in ("input_id", "normalized_output_sha256", "audit_content_sha256"):
         if first_payload[field] != replay_payload[field]:
             raise NoGo("same-run-key reconciliation replay changed evidence", field=field)
-    candidate = build_current_stock_catalog_candidate()
-    data_version = market_data_version_for_stock_catalog(candidate.version)
-    if not DATA_VERSION.fullmatch(data_version):
-        raise NoGo("catalog candidate could not mint a valid data_version")
-    publication = publish_stock_catalog_candidate(
-        candidate,
-        data_version=data_version,
-        known_dirty_data_versions=dirty,
-    )
+    try:
+        candidate = build_current_stock_catalog_candidate()
+        publication = publish_stock_catalog_candidate(
+            candidate,
+            known_dirty_data_versions=dirty,
+        )
+    except (CatalogCandidateRejected, StockNameHistoryPublicationRejected) as exc:
+        raise NoGo("catalog candidate could not be published", error=str(exc)) from exc
+    if (
+        not isinstance(publication.data_version, str)
+        or not DATA_VERSION.fullmatch(publication.data_version)
+        or publication.data_version in dirty
+        or publication.catalog_version != candidate.version
+    ):
+        raise NoGo("invalid stock catalog publication receipt")
     verification = _verify_database(
         run_key=args.run_key,
         dirty_versions=dirty,
-        expected_data_version=data_version,
+        expected_data_version=publication.data_version,
         expected_input_id=authority.input_id,
         expected_input_sha256=authority.content_sha256,
     )
+    if verification.get("catalog_version") != publication.catalog_version:
+        raise NoGo("current stock catalog differs from the publication receipt")
     return {
         "decision": "go",
         "mode": "rehearse" if rehearsal else "apply",
