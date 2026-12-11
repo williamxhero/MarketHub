@@ -17,7 +17,7 @@ import tarfile
 import unicodedata
 
 
-MARKETS = ("SHSE", "SZSE", "BJSE")
+MARKETS = ("SHSE", "SZSE")
 STATUSES = ("L", "P", "D")
 SCOPE = "cn-a-share-listing-status"
 APPROVAL_FORMAT = "markethub-catalog-authority-approval-v2"
@@ -680,7 +680,18 @@ def validate_ordinary_facts(review: object, target: date, membership: list[dict]
         raise EvidenceError("ordinary facts receipt has an invalid depositary receipt exclusion")
     _digest(exclusion["sha256"], "depositary receipt notice")
     _text(exclusion["source"], "depositary receipt notice source")
-    listed = {(item["market"], item["code"]) for item in membership if item["status"] == "L"}
+    # Dated exports also call this with a stored membership. Its L digest
+    # alone cannot rule out an older approval containing another market in P/D.
+    listed = set()
+    for item in membership:
+        if not isinstance(item, dict) or item.get("market") not in MARKETS:
+            raise EvidenceError("ordinary facts catalog contains an unsupported market")
+        market = item["market"]
+        code = _code(item.get("code"), market)
+        if item["status"] == "L":
+            listed.add((market, code))
+    if {market for market, _ in listed} != set(MARKETS):
+        raise EvidenceError("ordinary facts require listed securities in both SHSE and SZSE")
     if pins["roster_sha256"] != _canonical_sha256(sorted(listed)):
         raise EvidenceError("ordinary facts roster differs from the reviewed catalog L partition")
 
