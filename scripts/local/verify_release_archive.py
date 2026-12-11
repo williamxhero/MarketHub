@@ -7,9 +7,12 @@ import json
 from pathlib import Path, PurePosixPath
 import runpy
 import tarfile
+import zlib
 
 
 ALLOWED_PAX_HEADERS = {"path", "mtime", "atime", "ctime"}
+BLOCK = tarfile.BLOCKSIZE
+MAX_EXTENSION = 1024 * 1024
 CATALOG_CONTROLLER = "MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py"
 
 
@@ -18,10 +21,120 @@ def archive_inventory(path: Path) -> dict[str, tuple[bytes, int, str]]:
         return inventory_members(archive)
 
 
+def _check_extension(archive: tarfile.TarFile, member: tarfile.TarInfo, raw: bytes) -> None:
+    # tarfile folds chains of GNU/PAX overrides into one logical member. GNU tar
+    # can resolve the same chain differently, so allow exactly one local header.
+    header = tarfile.TarInfo.frombuf(raw[:BLOCK], archive.encoding, archive.errors)
+    padded = header.size + (-header.size % BLOCK)
+    if (header.type not in {tarfile.GNUTYPE_LONGNAME, tarfile.XHDTYPE}
+            or not 0 < header.size <= MAX_EXTENSION or len(raw) != BLOCK + padded):
+        raise ValueError(f"ambiguous archive extension for {member.name!r}")
+    data = raw[BLOCK:]
+    if any(data[header.size:]):
+        raise ValueError("invalid archive extension padding")
+    data = data[:header.size]
+    if header.type == tarfile.GNUTYPE_LONGNAME:
+        if not data.endswith(b"\0") or b"\0" in data[:-1]:
+            raise ValueError("invalid GNU long name")
+        return
+
+    # A dict of parsed PAX fields would hide repeated path overrides.
+    seen = set()
+    pos = 0
+    while pos < len(data):
+        space = data.find(b" ", pos, pos + 9)
+        if space < 0 or not data[pos:space].isdigit():
+            raise ValueError("invalid PAX record length")
+        end = pos + int(data[pos:space])
+        if end <= space + 2 or end > len(data) or data[end - 1] != 10:
+            raise ValueError("invalid PAX record")
+        key, sep, value = data[space + 1:end - 1].partition(b"=")
+        if not sep or key in seen or b"\0" in value or key.decode("ascii") not in ALLOWED_PAX_HEADERS:
+            raise ValueError("ambiguous or unsupported PAX field")
+        if key == b"path":
+            # tarfile strips trailing slashes even from files. GNU tar treats
+            # such a path as a directory, changing the member type.
+            path = value.decode("utf-8")
+            if path != member.name and not (member.isdir() and path == member.name + "/"):
+                raise ValueError(f"ambiguous PAX path: {path!r}")
+        seen.add(key)
+        pos = end
+
+
+def _gzip_chunks(source):
+    # Unlike gzip.GzipFile, zlib's gzip wrapper verifies FHCRC and reserved
+    # flags. GNU gzip stops at padding, so only adjacent streams may follow.
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunks = iter(lambda: source.read(64 * 1024), b"")
+    for chunk in chunks:
+        while chunk:
+            if decoder is None:
+                if chunk.startswith(b"\0"):
+                    if chunk.strip(b"\0") or any(rest.strip(b"\0") for rest in chunks):
+                        raise ValueError("nonzero data after gzip padding")
+                    return
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            yield decoder.decompress(chunk, 1024 * 1024)
+            if decoder.eof:
+                chunk = decoder.unused_data
+                decoder = None
+            else:
+                chunk = decoder.unconsumed_tail
+    if decoder is not None:
+        raise ValueError("truncated gzip stream")
+
+
+def _check_stream(archive: tarfile.TarFile, end: int) -> None:
+    # Recheck the same compressed handle in one forward pass, preserving the
+    # gzip reader's position for subsequent pinned member and dependency reads.
+    source = archive.fileobj.fileobj
+    saved = source.tell()
+    members = iter(archive.getmembers())
+    member = next(members, None)
+    pos = 0
+    data = bytearray()
+    try:
+        source.seek(0)
+        for chunk in _gzip_chunks(source):
+            data.extend(chunk)
+            stop = pos + len(data)
+            while member is not None and member.offset_data <= stop:
+                start = member.offset_data - BLOCK - pos
+                if member.offset < pos + start:
+                    _check_extension(archive, member, bytes(data[member.offset - pos:start]))
+                # GNU and old tar headers do not define a POSIX path prefix.
+                if data[start + 257:start + 265] != tarfile.POSIX_MAGIC and any(data[start + 345:start + 500]):
+                    raise ValueError(f"ambiguous tar path prefix for {member.name!r}")
+                member = next(members, None)
+            if stop > end and data[max(0, end - pos):].strip(b"\0"):
+                raise ValueError("invalid data after tar end markers")
+            # Discard file contents, retaining at most one incomplete header.
+            keep_from = min(stop, member.offset) if member is not None else stop
+            del data[:keep_from - pos]
+            pos = keep_from
+        if member is not None or pos % BLOCK or pos < end + 2 * BLOCK:
+            raise ValueError("missing or incomplete tar end markers")
+    finally:
+        source.seek(saved)
+
+
 def inventory_members(archive: tarfile.TarFile) -> dict[str, tuple[bytes, int, str]]:
+    try:
+        return _inventory_members(archive)
+    except zlib.error as exc:
+        raise ValueError("invalid compressed archive stream") from exc
+
+
+def _inventory_members(archive: tarfile.TarFile) -> dict[str, tuple[bytes, int, str]]:
     inventory: dict[str, tuple[bytes, int, str]] = {}
     folded = set()
+    offset = 0
     for member in archive:
+        if member.offset != offset or member.size < 0 or (member.isdir() and member.size):
+            raise ValueError(f"invalid physical archive member at offset {offset}")
+        if not BLOCK <= member.offset_data - offset <= MAX_EXTENSION + 2 * BLOCK:
+            raise ValueError(f"invalid archive header span at offset {offset}")
+        offset = member.offset_data + member.size + (-member.size % BLOCK)
         name = member.name
         case_key = name.casefold()
         if (
@@ -47,6 +160,7 @@ def inventory_members(archive: tarfile.TarFile) -> dict[str, tuple[bytes, int, s
             raise ValueError(f"unsupported archive member: {name!r}")
         folded.add(case_key)
         inventory[name] = (kind, member.mode, digest)
+    _check_stream(archive, offset)
     files = {name.casefold() for name, (kind, _, _) in inventory.items() if kind == tarfile.REGTYPE}
     for name in inventory:
         if any(parent.as_posix().casefold() in files for parent in PurePosixPath(name).parents):
@@ -137,6 +251,7 @@ def check_stock_backfill_dependencies(archive: tarfile.TarFile) -> None:
 
 def require_stock_backfill_dependencies(path: Path) -> None:
     with tarfile.open(path, "r:gz") as archive:
+        inventory_members(archive)
         check_stock_backfill_dependencies(archive)
 
 
@@ -204,7 +319,7 @@ def main() -> None:
         for name in sorted(reference.keys() | prepared.keys()):
             if reference.get(name) != prepared.get(name):
                 raise ValueError(f"archive member differs from the three pinned Git inputs: {name!r}")
-    except (OSError, EOFError, KeyError, ValueError, SyntaxError, tarfile.TarError) as exc:
+    except (OSError, EOFError, KeyError, ValueError, SyntaxError, tarfile.TarError, zlib.error) as exc:
         parser.exit(1, f"Prepared release archive rejected: {exc}\n")
 
 
