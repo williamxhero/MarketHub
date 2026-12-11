@@ -220,7 +220,9 @@ def _read_worker_checkpoint_bytes(path: Path) -> bytes:
     descriptor = os.open(path, flags)
     with os.fdopen(descriptor, "rb") as stream:
         opened = os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or (before is not None and not os.path.samestat(before, opened)):
+        if not stat.S_ISREG(opened.st_mode) or (
+            before is not None and not os.path.samestat(before, opened)
+        ):
             raise ValueError(f"worker state is not a regular file: {path}")
         data = stream.read(MAX_WORKER_STATE_BYTES + 1)
     if len(data) > MAX_WORKER_STATE_BYTES:
@@ -253,7 +255,10 @@ def read_paired_worker_checkpoint(
 def _standalone_identity(stage: str | None, source_package_id: str | None) -> dict[str, str]:
     if stage not in ("money_flow", "market_indicators") or source_package_id is None:
         raise ValueError("独立补数断点必须指定任务和来源")
-    return {"stage": stage, "source_package_id": require_non_tushare_source_package(source_package_id)}
+    return {
+        "stage": stage,
+        "source_package_id": require_non_tushare_source_package(source_package_id),
+    }
 
 
 def read_backfill_checkpoint(
@@ -287,7 +292,9 @@ def read_backfill_checkpoint(
         data = _read_worker_checkpoint_bytes(path)
     except FileNotFoundError:
         return (), {}
-    payload = json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant)
+    payload = json.loads(
+        data, object_pairs_hook=unique_json_keys, parse_constant=_reject_json_constant,
+    )
     if not isinstance(payload, dict) or "completed_trade_dates" not in payload:
         raise ValueError(f"断点状态格式无效: {path}")
     completed = payload.pop("completed_trade_dates")
@@ -295,9 +302,9 @@ def read_backfill_checkpoint(
     if completed == [] and payload in ({}, {"source_package_id": source_package_id}):
         return (), {}
     if payload.get("source_package_id") != source_package_id:
-        raise ValueError(f"断点来源与当前 source package 不一致，请保留原文件并核对: {path}")
+        raise ValueError(f"断点来源与当前 source package 不一致。请保留原文件并核对: {path}")
     if payload != identity:
-        raise ValueError(f"独立补数断点无法确认属于 {stage}，请保留原文件并核对: {path}")
+        raise ValueError(f"独立补数断点无法确认属于 {stage}。请保留原文件并核对: {path}")
     if completed == []:
         return (), {}
     # Unlike a named batch, a standalone job can reuse dates across different windows.
