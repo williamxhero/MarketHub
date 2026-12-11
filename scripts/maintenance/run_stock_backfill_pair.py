@@ -22,6 +22,7 @@ from uuid import uuid4
 # The wrapper uses isolated Python. Load only the helper installed next to this entry point.
 sys.path.append(str(Path(__file__).resolve().parent))
 from backfill_contracts import (
+    EXCLUDE_BEIJING_SQL,
     EXPECTED_CHECKPOINT_ENV,
     FILE_DISPATCH_FD_ENV,
     FILE_INPUT_ENV,
@@ -30,6 +31,7 @@ from backfill_contracts import (
     FILE_INTENT_SHA256_ENV,
     FUNDED_SCOPE_RECEIPT_ENV,
     FUNDED_SCOPE_RECEIPT_SHA256_ENV,
+    MARKET_SCOPE,
     WORKER_RUN_ID_ENV,
     active_stock_universe,
     backfill_file_rows,
@@ -263,8 +265,11 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
         valid_exit = False
     if not valid_exit:
         raise ValueError(f"invalid phase or exit code in batch receipt: {path}")
-    if value["identity"] != identity:
-        raise ValueError(f"different batch identity in receipt: {path}")
+    legacy_scope = value["identity"] != identity
+    if legacy_scope:
+        prior = {key: item for key, item in identity.items() if key != "market_scope"}
+        if value["identity"] != prior:
+            raise ValueError(f"different batch identity in receipt: {path}")
     if version == 1 and phase != PENDING:
         raise ValueError(f"receipt predates fresh worker-state validation; reconcile it: {path}")
     if version == 6 and phase in FUNDED_PHASES:
@@ -285,6 +290,20 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
     scope = validate_stock_universes(scope, dates)
     if version == RECEIPT_VERSION:
         fact_digests = validate_money_flow_fact_digests(fact_digests, dates)
+    if legacy_scope:
+        # Completed batches otherwise return success without launching a worker.
+        # Reuse an older receipt only when every funded day proves the same scope.
+        with _read_only_snapshot() as cursor:
+            eligible = eligible_active_trade_dates(
+                identity["start_date"], identity["end_date"], cursor=cursor,
+            )
+            if set(eligible) != set(scope):
+                raise ValueError(f"legacy batch dates differ from SHSE/SZSE; reconcile it: {path}")
+            for day, digest in scope.items():
+                if stock_universe_digest(active_stock_universe(day, cursor=cursor)) != digest:
+                    raise ValueError(
+                        f"legacy batch stock scope differs from SHSE/SZSE; reconcile it: {path}"
+                    )
     return BatchProgress(phase, scope, fact_digests)
 
 
@@ -532,8 +551,12 @@ def _inspect_facts(
         rows = []
     else:
         cursor.execute(
-            sql.SQL("select market, code, source, {} from {} where trade_date = %s::date").format(
-                sql.SQL(", ").join(map(sql.Identifier, fields)), sql.Identifier("fact", table),
+            sql.SQL(
+                "select market, code, source, {} from {} where trade_date = %s::date and {}"
+            ).format(
+                sql.SQL(", ").join(map(sql.Identifier, fields)),
+                sql.Identifier("fact", table),
+                sql.SQL(EXCLUDE_BEIJING_SQL),
             ),
             (trade_date,),
         )
@@ -650,7 +673,8 @@ def _check_input_stage(
         # Paired funding must end with exactly the active keys, even on unreviewed
         # days. An upsert can supply missing rows but cannot remove extra keys.
         cursor.execute(
-            "select market, code from fact.stock_money_flow_daily where trade_date = %s::date",
+            "select market, code from fact.stock_money_flow_daily "
+            f"where trade_date = %s::date and {EXCLUDE_BEIJING_SQL}",
             (day,),
         )
         stored = cursor.fetchall()
@@ -770,6 +794,7 @@ def main() -> int:
 
         identity = {
             "batch_id": args.batch_id,
+            "market_scope": MARKET_SCOPE,
             "start_date": args.start_date,
             "end_date": args.end_date,
             "money_flow_state": str(money),

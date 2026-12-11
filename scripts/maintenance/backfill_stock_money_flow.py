@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from backfill_contracts import (
+    BEIJING_CODE,
     MONEY_FLOW_FIELDS as REQUIRED_FIELDS,
     WORKER_RUN_ID_ENV,
     FileMoneyFlowRow,
@@ -154,13 +155,17 @@ def _fetch_snapshot(
         items = handler(trade_date, view)
     if not isinstance(items, list):
         raise RuntimeError(f"资金流返回结构无效: trade_date={trade_date}")
-    rows = [item.model_dump() for item in items]
-    for row in rows:
+    rows = []
+    for item in items:
+        row = item.model_dump()
+        if BEIJING_CODE.fullmatch(str(row.get("code", "")).strip()):
+            continue
         if row.get("view") != view:
             raise RuntimeError(
                 f"资金流返回口径不符: trade_date={trade_date} code={row.get('code')} "
                 f"expected={view} actual={row.get('view')!r}"
             )
+        rows.append(row)
     return rows
 
 
