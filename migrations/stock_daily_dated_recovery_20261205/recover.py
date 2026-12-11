@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from fractions import Fraction
 import json
 
 import psycopg
@@ -11,7 +12,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from preflight import (
-    ScopeError, add_evidence_arguments, check_quote_values, compare_keys, prepare_recovery, require, rows_by_key,
+    ScopeError, add_evidence_arguments, check_quote_values, compare_keys, prepare_recovery,
+    real_value, require, rows_by_key,
 )
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db import config
@@ -19,6 +21,8 @@ from quotemux.infra.db.locks import STOCK_FACT_PUBLICATION_LOCK
 from quotemux.strict_read import reject_in_strict_public_read
 
 
+HALF_CENT = Fraction("0.005")
+HALF_FACTOR_UNIT = Fraction("0.00005")
 DAILY_COLUMNS = (
     "open", "high", "low", "close", "volume", "amount", "is_suspended", "is_st",
     "pre_close", "change", "pct_chg", "adj_factor",
@@ -106,6 +110,65 @@ def check_existing(actual: dict, expected: dict, label: str, *, allow_null_facto
         require(wanted == values, f"existing {label} disagrees with the reviewed facts: {key}")
 
 
+def adjusted_interval(price, factor) -> tuple[Fraction, Fraction]:
+    # Use the reported decimal values, not their binary floating-point approximations.
+    price, factor = Fraction(str(price)), Fraction(str(factor))
+    return (max(0, price - HALF_CENT) * max(0, factor - HALF_FACTOR_UNIT),
+            (price + HALF_CENT) * (factor + HALF_FACTOR_UNIT))
+
+
+def factor_continuity(cursor, day: str, daily: dict) -> dict:
+    """Compare only observed pairs. Overlap does not certify the absolute factor basis."""
+    # Select by calendar, never by the closest available price. Every intervening
+    # calendar date must be explicitly closed, including weekends and holidays.
+    neighbors = cursor.execute("""
+        with adjacent(side, neighbor) as (
+            select 'previous', max(trade_date) from ref.trade_calendar
+            where exchange = 'SHSE' and is_open and trade_date < %(day)s
+            union all
+            select 'next', min(trade_date) from ref.trade_calendar
+            where exchange = 'SHSE' and is_open and trade_date > %(day)s
+        )
+        select side, case when abs(neighbor - %(day)s::date) - 1 = (
+            select count(distinct trade_date) from ref.trade_calendar
+            where exchange = 'SHSE' and is_open is false
+              and trade_date > least(neighbor, %(day)s::date)
+              and trade_date < greatest(neighbor, %(day)s::date)
+        ) then to_char(neighbor, 'YYYY-MM-DD') end as trade_date
+        from adjacent
+    """, {"day": day}).fetchall()
+    result = {}
+    unpaired = set(daily)
+    for neighbor in neighbors:
+        side, date = neighbor["side"], neighbor["trade_date"]
+        previous = side == "previous"
+        target_index = DAILY_COLUMNS.index("pre_close" if previous else "close")
+        compared = 0
+        disjoint = []
+        if date is not None:
+            rows = cursor.execute("""
+                select market, code, close, pre_close, adj_factor from fact.stock_daily_1d
+                where trade_date = %s and is_suspended is false
+            """, (date,)).fetchall()
+            for row in rows:
+                key = row["market"], row["code"]
+                price, factor = row["close" if previous else "pre_close"], row["adj_factor"]
+                if key not in daily or not all(real_value(x) and x > 0 for x in (price, factor)):
+                    continue
+                compared += 1
+                unpaired.discard(key)
+                lo, hi = adjusted_interval(price, factor)
+                target_lo, target_hi = adjusted_interval(daily[key][target_index], daily[key][-1])
+                if hi < target_lo or target_hi < lo:
+                    disjoint.append(list(key))
+        result[side] = {"trade_date": date, "compared": compared, "missing": len(daily) - compared,
+                        "disjoint_keys": sorted(disjoint)}
+    status = "incomplete" if unpaired or not daily else "consistent"
+    if result["previous"]["disjoint_keys"] or result["next"]["disjoint_keys"]:
+        status = "disjoint"
+    return {**result, "status": status, "unpaired_keys": [list(key) for key in sorted(unpaired)]}
+
+
 def insert_missing(cursor, table: str, cols: tuple[str, ...], day: str, expected: dict, existing: dict) -> int:
     missing = sorted(expected.keys() - existing.keys())
     if missing:
@@ -155,7 +218,8 @@ def write_coverage_scope(cursor, day: str, scope: dict) -> None:
           Jsonb(scope["expected_priced"]), Jsonb(scope["provisional_keys"])))
 
 
-def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expected_database: str, apply: bool) -> dict:
+def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expected_database: str, apply: bool,
+            *, require_factor_continuity: bool = False) -> dict:
     day = report["target_trade_date"]
     with conn.transaction(), conn.cursor() as cursor:
         if apply:
@@ -188,6 +252,9 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
         current_bands = read_target(cursor, "stock_price_band_daily", BAND_COLUMNS, day)
         check_existing(current_daily, daily, "daily", allow_null_factor=True)
         check_existing(current_bands, bands, "price band")
+        continuity = factor_continuity(cursor, day, daily)
+        if require_factor_continuity and continuity["status"] != "consistent":
+            raise ScopeError("factor continuity required: " + json.dumps(continuity, sort_keys=True))
         factor_gaps = sorted(key for key, row in current_daily.items() if row[-1] is None)
         counts = {"new_provisional_references": len(missing_references),
                   "new_daily_rows": len(daily.keys() - current_daily.keys()),
@@ -221,6 +288,7 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
         "database": database,
         "mode": "applied" if apply else "checked",
         "changes" if apply else "would_change": counts,
+        "factor_continuity": continuity,
         "totals": {"daily": len(daily), "price_bands": len(bands), "adjustment_factors": len(daily)},
         "reference_sha256": report["reference_sha256"],
         "notice_receipt_sha256": report["notice_receipt_sha256"],
@@ -238,6 +306,8 @@ def main() -> int:
     add_evidence_arguments(parser)
     parser.add_argument("--expect-database", required=True)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--require-factor-continuity", action="store_true",
+                        help="Reject disjoint adjusted prices or target keys with no comparable adjacent session.")
     args = parser.parse_args()
     try:
         report, snapshot, facts = prepare_recovery(args)
@@ -245,7 +315,8 @@ def main() -> int:
         with psycopg.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
                              user=config.DB_USER, password=config.DB_PASSWORD,
                              connect_timeout=config.DB_CONNECT_TIMEOUT, row_factory=dict_row) as conn:
-            result = recover(conn, report, snapshot, daily, bands, args.expect_database, args.apply)
+            result = recover(conn, report, snapshot, daily, bands, args.expect_database, args.apply,
+                             require_factor_continuity=args.require_factor_continuity)
         print(json.dumps(result, sort_keys=True))
     except (ScopeError, OSError, KeyError, TypeError, ValueError, OverflowError, psycopg.Error) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
