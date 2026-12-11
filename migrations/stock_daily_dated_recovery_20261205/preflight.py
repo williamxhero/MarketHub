@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import date
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from hashlib import sha256
 import json
 import math
@@ -29,6 +31,9 @@ SHA256 = re.compile(r"[a-f0-9]{64}")
 ARTIFACTS = ("daily", "price_bands", "adjustment_factors")
 ORDINARY_DRAFT_FORMAT = "markethub-dated-ordinary-ashare-facts-draft-v1"
 MAX_BYTES = 40 * 1024 * 1024
+# TDX change and percentage change are rounded to four decimal places.
+QUOTE_UNIT = Fraction("0.0001")
+HALF_QUOTE_UNIT = QUOTE_UNIT / 2
 
 
 class ScopeError(ValueError):
@@ -81,8 +86,21 @@ def read_verified(path: Path, expected: str, *, size: int | None = None) -> byte
     return data
 
 
-def read_json(path: Path, expected: str, *, size: int | None = None) -> dict:
-    result = json.loads(read_verified(path, expected, size=size), object_pairs_hook=unique_object)
+def fact_number(token: str) -> float:
+    # A fractional share or a value just outside a rounding boundary can
+    # otherwise become valid during JSON decoding, before any checks run.
+    value = float(token)
+    try:
+        require(math.isfinite(value) and Decimal(token) == Decimal(str(value)),
+                "fact number loses precision on decoding")
+    except InvalidOperation as error:
+        raise ScopeError("invalid fact number") from error
+    return value
+
+
+def read_json(path: Path, expected: str, *, size: int | None = None, parse_float=float) -> dict:
+    result = json.loads(read_verified(path, expected, size=size), object_pairs_hook=unique_object,
+                        parse_float=parse_float)
     require(isinstance(result, dict), f"expected a JSON object: {path.name}")
     return result
 
@@ -173,6 +191,38 @@ def real_value(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def check_quote_values(daily: dict, bands: dict) -> None:
+    for key, band in bands.items():
+        upper, lower, status = band["upper_limit"], band["lower_limit"], band["price_band_status"]
+        valid = (
+            status == "price_limits" and all(real_value(value) for value in (upper, lower)) and 0 < lower < upper
+        ) or (status == "no_price_limit" and upper is None and lower is None)
+        require(valid and band["source"] == "a_stock_data.tdx_md1", f"invalid price band values: {key}")
+
+    for key, row in daily.items():
+        require(row["is_suspended"] is False and type(row["is_st"]) is bool
+                and all(real_value(row[col]) and row[col] > 0 for col in
+                        ("open", "high", "low", "close", "pre_close", "volume", "amount"))
+                and int(row["volume"]) == row["volume"]
+                and all(real_value(row[col]) for col in ("change", "pct_chg"))
+                and row["low"] <= min(row["open"], row["close"])
+                and max(row["open"], row["close"]) <= row["high"], f"invalid daily values: {key}")
+        change, pct_chg = Fraction(str(row["change"])), Fraction(str(row["pct_chg"]))
+        require(change % QUOTE_UNIT == 0 and pct_chg % QUOTE_UNIT == 0,
+                f"daily change or percentage exceeds four decimal places: {key}")
+        # Compare against the unrounded price difference, including exact half-unit ties.
+        previous = Fraction(str(row["pre_close"]))
+        delta = Fraction(str(row["close"])) - previous
+        require(abs(change - delta) <= HALF_QUOTE_UNIT
+                and abs(pct_chg - delta * 100 / previous) <= HALF_QUOTE_UNIT,
+                f"daily change disagrees with closing prices: {key}")
+        require(key in bands, f"missing price band: {key}")
+        band = bands[key]
+        if band["price_band_status"] == "price_limits":
+            require(band["lower_limit"] <= row["low"] and row["high"] <= band["upper_limit"],
+                    f"daily prices outside price band: {key}")
+
+
 def checked_facts(target: date, manifest: dict, directory: Path) -> dict:
     artifacts = manifest["facts"]["input_artifacts"]
     require(set(artifacts) == set(ARTIFACTS), "rehearsal must contain all three fact files")
@@ -182,14 +232,14 @@ def checked_facts(target: date, manifest: dict, directory: Path) -> dict:
         require(type(item["bytes"]) is int and type(item["row_count"]) is int,
                 f"invalid {kind} file receipt")
         file = child(directory, item["file"])
-        data = read_json(file, item["sha256"], size=item["bytes"])
+        data = read_json(file, item["sha256"], size=item["bytes"], parse_float=fact_number)
         require(data["trade_date"] == target.isoformat(), f"wrong trade date for {kind}")
         rows = rows_by_key(data["rows"], kind)
         require(len(rows) == item["row_count"] and rows, f"wrong row count for {kind}")
+        require(all(row.get("trade_date", data["trade_date"]) == data["trade_date"] for row in rows.values()),
+                f"wrong row trade date for {kind}")
         facts[kind] = rows
-    for row in facts["daily"].values():
-        require(row["is_suspended"] is False and all(real_value(row[field]) and row[field] > 0 for field in
-                ("open", "high", "low", "close", "volume", "amount")), "daily contains an incomplete traded row")
+    check_quote_values(facts["daily"], facts["price_bands"])
     for row in facts["adjustment_factors"].values():
         require(real_value(row["adj_factor"]) and row["adj_factor"] > 0, "invalid adjustment factor")
     tdx_hash = manifest["source_inputs"]["tdx_daily_and_price_band_sha256"]

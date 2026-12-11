@@ -11,7 +11,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from preflight import (
-    ScopeError, add_evidence_arguments, compare_keys, prepare_recovery, real_value, require, rows_by_key,
+    ScopeError, add_evidence_arguments, check_quote_values, compare_keys, prepare_recovery, require, rows_by_key,
 )
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db import config
@@ -40,24 +40,16 @@ ACTIVE_SQL = """
 
 
 def checked_payload(facts: dict) -> tuple[dict, dict]:
+    check_quote_values(facts["daily"], facts["price_bands"])
     daily, bands = {}, {}
     for key, row in facts["daily"].items():
         market, code = key
         require(stock_market_name(code) == market, f"market does not match stock code: {key}")
-        require(type(row["is_st"]) is bool and row["is_suspended"] is False
-                and all(real_value(row[col]) for col in ("pre_close", "change", "pct_chg"))
-                and row["pre_close"] > 0 and row["low"] <= min(row["open"], row["close"])
-                and max(row["open"], row["close"]) <= row["high"], f"invalid daily values: {key}")
         combined = {**row, "adj_factor": facts["adjustment_factors"][key]["adj_factor"]}
         daily[key] = tuple(combined[col] for col in DAILY_COLUMNS)
     for key, row in facts["price_bands"].items():
         market, code = key
         require(stock_market_name(code) == market, f"market does not match stock code: {key}")
-        upper, lower, status = row["upper_limit"], row["lower_limit"], row["price_band_status"]
-        valid = (
-            status == "price_limits" and all(real_value(value) for value in (upper, lower)) and 0 < lower < upper
-        ) or (status == "no_price_limit" and upper is None and lower is None)
-        require(valid and row["source"] == "a_stock_data.tdx_md1", f"invalid price band values: {key}")
         bands[key] = tuple(row[col] for col in BAND_COLUMNS)
     return daily, bands
 
