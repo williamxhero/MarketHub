@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Context, Decimal, Inexact
+from fractions import Fraction
 from hashlib import sha256
 import json
-from math import isclose, isfinite
+from math import isfinite
 import os
 from pathlib import Path
 from typing import Callable
@@ -11,6 +13,7 @@ from typing import Callable
 from backfill_contracts import (
     FUNDED_SCOPE_RECEIPT_ENV,
     FUNDED_SCOPE_RECEIPT_SHA256_ENV,
+    FileFloat,
     WORKER_RUN_ID_ENV,
     active_stock_universe,
     backfill_file_rows,
@@ -37,6 +40,8 @@ DEFAULT_BATCH_DAYS = 5
 REQUIRED_BASIC_FIELDS = ("turnover_rate", "total_share", "float_share", "free_share")
 REQUIRED_VALUATION_FIELDS = ("dv_ratio", "dv_ttm")
 REQUIRED_MARKET_VALUE_FIELDS = ("total_mv", "float_mv")
+QUOTE_ABS_TOLERANCE = Fraction("0.00005")
+QUOTE_REL_TOLERANCE = Fraction("1e-12")
 
 
 def _parse_args() -> argparse.Namespace:
@@ -232,9 +237,46 @@ def _write_fact_rows(
                 actual_digest = stock_money_flow_fact_digest(trade_date, markets, cursor=cursor)
                 if actual_digest != funded_money_flow_digest:
                     raise RuntimeError(f"配对资金流事实在指标写入前发生变化: trade_date={trade_date}")
+            if funded_file is not None:
+                # Preserve the original JSON-to-double binding after the optional exact check.
+                rows = [tuple(float(value) if isinstance(value, FileFloat) else value for value in row) for row in rows]
             cursor.executemany(statement, rows)
     finally:
         _release_connection(connection)
+
+
+def _quote_fraction(value) -> Fraction:
+    if isinstance(value, FileFloat):
+        if not value:
+            # Zero can carry an arbitrarily large exponent. A nonzero mantissa
+            # that underflowed on conversion to binary64 must not pass as zero.
+            if value.literal.lower().partition("e")[0].strip("-0."):
+                raise RuntimeError("市场指标定日核对数值下溢")
+            return Fraction(0)
+        value = Decimal(value.literal)
+    if isinstance(value, Decimal):
+        if not value:
+            return Fraction(0)
+        if not -324 <= value.adjusted() <= 308 or not float(value):
+            raise RuntimeError("市场指标定日核对数值超出支持精度")
+        # Bound the denominator, ignoring insignificant zeros but never rounding
+        # away a significant digit. Use a private context, independent of callers.
+        try:
+            return Fraction(value.normalize(Context(prec=4096, traps=[Inexact])))
+        except Inexact as exc:
+            raise RuntimeError("市场指标定日核对数值超出支持精度") from exc
+    return Fraction(str(value))
+
+
+def _matches_quote(reported, calculated: Fraction) -> bool:
+    try:
+        if not isfinite(reported) or not isfinite(calculated):
+            return False
+    except (OverflowError, TypeError, ValueError):
+        return False
+    actual = _quote_fraction(reported)
+    tolerance = max(QUOTE_ABS_TOLERANCE, QUOTE_REL_TOLERANCE * max(abs(actual), abs(calculated)))
+    return abs(actual - calculated) <= tolerance
 
 
 def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> None:
@@ -254,17 +296,22 @@ def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> 
         close, volume = quote["close"], quote["volume"]
         if any(value is None or not isfinite(value) or value <= 0 for value in (close, volume)):
             raise RuntimeError(f"市场指标定日行情无有效收盘价或成交量: trade_date={trade_date} market={market} code={code}")
-        if float_share <= 0:
+        if not isfinite(float_share) or float_share <= 0:
             raise RuntimeError(f"市场指标流通股本必须为正: trade_date={trade_date} market={market} code={code}")
+        if not isfinite(total_share):
+            raise RuntimeError(f"市场指标与定日行情不一致: trade_date={trade_date} market={market} code={code} field=total_mv")
+        # Use the decimal inputs before multiplication or division so half a unit
+        # in the fourth decimal place is accepted exactly in either direction.
+        price = _quote_fraction(close)
+        floating = _quote_fraction(float_share)
         # Shares are in ten thousands, market values in ten thousand yuan, and turnover is a percent.
         expected = {
-            "turnover_rate": (turnover_rate, volume / float(float_share) / 100),
-            "total_mv": (total_mv, close * float(total_share)),
-            "float_mv": (float_mv, close * float(float_share)),
+            "turnover_rate": (turnover_rate, _quote_fraction(volume) / floating / 100),
+            "total_mv": (total_mv, price * _quote_fraction(total_share)),
+            "float_mv": (float_mv, price * floating),
         }
         for field, (reported, calculated) in expected.items():
-            # Allow rounding to four decimal places in the file and binary64 precision at scale.
-            if not isfinite(calculated) or not isclose(reported, calculated, rel_tol=1e-12, abs_tol=0.00005):
+            if not _matches_quote(reported, calculated):
                 raise RuntimeError(
                     f"市场指标与定日行情不一致: trade_date={trade_date} market={market} code={code} field={field}"
                 )
