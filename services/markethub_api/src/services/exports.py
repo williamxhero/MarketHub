@@ -10,6 +10,7 @@ from typing import Iterator
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from quotemux.infra.db.client import query_dataframe
+from services.dataset_versions import dataset_version_from_state, has_current_stock_daily_scope
 from services.market_data_version import current_market_data_version
 
 
@@ -57,16 +58,7 @@ def _current_dataset_version() -> str:
         return ""
     baseline_id = str(frame.iloc[0].get("baseline_id", "") or "")
     generation = int(frame.iloc[0].get("generation", 0) or 0)
-    if baseline_id == "" or generation < 1:
-        return ""
-    payload = {
-        "contract": "markethub-dataset-v1",
-        "dataset_id": DATASET_ID,
-        "baseline_id": baseline_id,
-        "generation": generation,
-    }
-    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
-    return f"mhd-v1-{hashlib.sha256(encoded).hexdigest()}"
+    return dataset_version_from_state(DATASET_ID, baseline_id, generation)
 
 
 def _current_published_mapping(market_data_version: str) -> dict[str, str] | None:
@@ -77,7 +69,9 @@ def _current_published_mapping(market_data_version: str) -> dict[str, str] | Non
         return None
     try:
         manifest_path = _manifest_path(dataset_version, market_data_version)
-        read_manifest(dataset_version, expected_market_data_version=market_data_version)
+        manifest = read_manifest(dataset_version, expected_market_data_version=market_data_version)
+        if not has_current_stock_daily_scope(manifest):
+            return None
         manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     except HTTPException:
         return None
@@ -110,7 +104,13 @@ def resolve_market_version(market_data_version: str) -> dict[str, str]:
     row = frame.iloc[0]
     dataset_version = str(row["dataset_version"])
     manifest_path = _manifest_path(dataset_version, market_data_version)
-    read_manifest(dataset_version, expected_market_data_version=market_data_version)
+    manifest = read_manifest(dataset_version, expected_market_data_version=market_data_version)
+    # Historical manifests remain accessible by immutable dataset id. Never promote
+    # a pre-scope mapping to the current daily export on an unchanged market token.
+    if current_market_data_version() == market_data_version and (
+        not has_current_stock_daily_scope(manifest) or dataset_version != _current_dataset_version()
+    ):
+        raise HTTPException(status_code=503, detail={"code": "EXPORT_SCOPE_STALE", "message": "沪深日线尚未发布"})
     actual_manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
     if actual_manifest_sha256 != str(row["manifest_sha256"]):
         raise HTTPException(

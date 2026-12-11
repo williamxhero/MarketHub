@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from quotemux.infra.db.client import query_dataframe
 from quotemux.source_packages.registry import get_default_source_package_registry
 from routers.stock_quote_models import CurrentStockQuoteItem, CurrentStockQuotesMeta, CurrentStockQuotesQueryResult
-from services.common import require_adjust, require_codes, require_quote_freq
+from services.common import is_beijing_stock, require_adjust, require_codes, require_quote_freq
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -532,7 +532,9 @@ def build_current_bar_request(
     if len(normalized_codes) > 20:
         raise ValueError("datetime=now accepts at most 20 unique codes")
     allowlist_text = os.getenv("MHK_LIVE_ALLOWED_CODES", "600519,000001")
-    allowlist = set(require_codes("", allowlist_text))
+    # An old mixed configuration must not block an otherwise allowed SH/SZ request.
+    allowed_codes = ",".join(item for item in allowlist_text.split(",") if not is_beijing_stock(item))
+    allowlist = set(require_codes("", allowed_codes)) if allowed_codes.strip(", ") else set()
     disallowed = [item for item in normalized_codes if item not in allowlist]
     if disallowed:
         raise ValueError(f"datetime=now code is outside the live allowlist: {','.join(disallowed)}")

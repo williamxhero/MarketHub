@@ -6,6 +6,7 @@ from datetime import date
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from quotemux.models import StockQuoteItem, StockQuotesMeta
+from services.common import is_beijing_stock
 
 
 class StockQuotesQueryPayload(BaseModel):
@@ -13,7 +14,7 @@ class StockQuotesQueryPayload(BaseModel):
         json_schema_extra={
             "examples": [
                 {
-                    "codes": ["600000", "000001", "920000"],
+                    "codes": ["600000", "000001", "300001"],
                     "freq": "1m",
                     "trade_date": "2026-07-15",
                     "adjust": "none",
@@ -115,7 +116,7 @@ class StockDailyWindowQueryPayload(BaseModel):
     data_version: str = Field(default="", description="兼容字段：/api/health 返回的全局市场事实版本。")
     dataset_version: str = Field(default="", description="推荐字段：/api/health.dataset_versions.stock_daily_1d。")
     freq: Literal["1d"] = Field(default="1d", description="固定为 1d。")
-    universe: Literal["codes", "all_a"] = Field(description="精确代码集合或正式全 A universe。")
+    universe: Literal["codes", "all_a"] = Field(description="沪深精确代码集合或沪深全 A。")
     codes: list[str] = Field(default_factory=list, description="universe=codes 时提交六位裸代码集合；不设代码数量上限。")
     start_date: str = Field(description="起始交易日，YYYY-MM-DD，闭区间。")
     end_date: str = Field(description="结束交易日，YYYY-MM-DD，闭区间。")
@@ -131,8 +132,8 @@ class StockDailyWindowQueryPayload(BaseModel):
         seen: set[str] = set()
         for value in values:
             code = value.strip()
-            if len(code) != 6 or not code.isdigit():
-                raise ValueError("codes 只接受六位裸股票代码")
+            if len(code) != 6 or not code.isascii() or not code.isdigit() or is_beijing_stock(code):
+                raise ValueError("codes 只接受沪深六位裸股票代码")
             if code not in seen:
                 normalized.append(code)
                 seen.add(code)

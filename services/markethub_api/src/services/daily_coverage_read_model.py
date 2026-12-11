@@ -60,9 +60,7 @@ with recovery_provisional as materialized (
     from audit.stock_daily_recovery_scope scope
     cross join lateral jsonb_to_recordset(scope.provisional_keys) as stock(market text, code text)
 ), catalog as materialized (
-    select distinct on (code) market,code,
-           case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
-           delisted_date
+    select distinct on (code) market,code,listed_date,delisted_date
     from ref.stock
     where code<>'000000'
       and not (identity_status='provisional' and exists (
@@ -71,16 +69,7 @@ with recovery_provisional as materialized (
       ))
       and ((market='SHSE' and left(code,1)='6')
         or (market='SZSE' and left(code,1) in ('0','3'))
-        or (
-            market='BJSE'
-            and (
-                (left(code,3)='920' and listed_date >= date '2024-04-22')
-                or exists (
-                    select 1 from ref.stock_code_migration migration
-                    where migration.old_market='BJSE' and migration.old_code=ref.stock.code
-                )
-            )
-        ))
+      )
     order by code,(delisted_date is null) desc,listed_date desc,market
 ), open_dates as materialized (
     select trade_date from ref.trade_calendar
@@ -89,6 +78,7 @@ with recovery_provisional as materialized (
     select scope.trade_date, decision.market, decision.code, decision.action
     from audit.stock_daily_recovery_scope scope join open_dates using (trade_date)
     cross join lateral jsonb_to_recordset(scope.reviewed_changes) as decision(market text, code text, action text)
+    where decision.market in ('SHSE','SZSE')
 ), dated_catalog as (
     select catalog.market,catalog.code,open_dates.trade_date
     from catalog cross join open_dates
@@ -148,15 +138,17 @@ with scopes as materialized (
 ), reviewed_sets as materialized (
     select scope.trade_date, stock.market, stock.code, 'active' as kind from scopes scope
     cross join lateral jsonb_to_recordset(scope.baseline_active) as stock(market text, code text)
+    where stock.market not in ('BJSE','BSE','BJ') or stock.market is null
     union all
     select scope.trade_date, stock.market, stock.code, 'halted' as kind from scopes scope
     cross join lateral jsonb_to_recordset(scope.baseline_halted) as stock(market text, code text)
+    where stock.market not in ('BJSE','BSE','BJ') or stock.market is null
 ), live_active as materialized (
     select scope.trade_date, stock.market, stock.code
     from scopes scope join ref.stock stock
       on stock.listed_date <= scope.trade_date
      and (stock.delisted_date is null or stock.delisted_date > scope.trade_date)
-    where stock.market in ('SHSE','SZSE','BJSE') and stock.code <> '000000'
+    where stock.market in ('SHSE','SZSE') and stock.code <> '000000'
       and stock.identity_status = 'authoritative'
       and not (stock.market = 'SHSE' and left(stock.code,3) = '900')
       and not (stock.market = 'SZSE' and left(stock.code,3) = '200')
@@ -176,6 +168,7 @@ with scopes as materialized (
 ), approved_priced as materialized (
     select scope.trade_date, stock.market, stock.code from scopes scope
     cross join lateral jsonb_to_recordset(scope.expected_priced) as stock(market text, code text)
+    where stock.market not in ('BJSE','BSE','BJ') or stock.market is null
 ), calculated_priced as (
     select state.trade_date,state.market,state.code
     from query_read_daily_state state join scopes using (trade_date)
@@ -202,7 +195,7 @@ from (
     union all
     select daily.trade_date,daily.market,daily.code,'unexpected_fact',4
     from scopes scope join fact.stock_daily_1d daily using (trade_date)
-    where daily.market in ('SHSE','SZSE','BJSE')
+    where daily.market in ('SHSE','SZSE')
       and not exists (
         select 1 from permitted_facts permitted
         where (permitted.trade_date,permitted.market,permitted.code)=(daily.trade_date,daily.market,daily.code)
@@ -371,7 +364,7 @@ def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> 
         bounds = probe.execute(
             "select max(first) first,max(last) last from ("
             "select market,min(trade_date) first,max(trade_date) last from fact.stock_daily_1d "
-            "where market in ('SHSE','SZSE','BJSE') group by market) market_bounds"
+            "where market in ('SHSE','SZSE') group by market) market_bounds"
         ).fetchone()
     if bounds is None or bounds["first"] is None or bounds["last"] is None:
         raise RuntimeError("stock_daily_1d is empty")
@@ -413,7 +406,7 @@ def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> 
             digest = hashlib.sha256()
             for row in (*day_rows, *gap_rows):
                 digest.update(json.dumps(dict(row), sort_keys=True, default=str, separators=(",", ":")).encode())
-            complete = not gap_rows and all(bool(row["complete"]) for row in day_rows)
+            complete = bool(day_rows) and not gap_rows and all(bool(row["complete"]) for row in day_rows)
             status = "parquet_pending" if complete else "failed"
             error = "" if complete else f"daily coverage gaps={len(gap_rows)}"
             connection.execute(
@@ -559,7 +552,7 @@ def load_stock_daily_coverage_summary(
             "coalesce(sum(missing_rows),0)::bigint missing_total,"
             "coalesce(sum(duplicate_rows),0)::bigint duplicate_total "
             "from readmodel.stock_daily_coverage_day "
-            "where dataset_version=%s and trade_date between %s::date and %s::date",
+            "where dataset_version=%s and market in ('SHSE','SZSE') and trade_date between %s::date and %s::date",
             (dataset_version, start_date, end_date),
         )
         row = day.iloc[0].to_dict() if len(day.index) == 1 else {}
@@ -571,7 +564,7 @@ def load_stock_daily_coverage_summary(
     gaps = query_dataframe(
         "select market,code,trade_date,reason,expected_rows,actual_rows "
         "from readmodel.stock_daily_coverage_gap "
-        "where dataset_version=%s and trade_date between %s::date and %s::date" + gap_filter +
+        "where dataset_version=%s and market in ('SHSE','SZSE') and trade_date between %s::date and %s::date" + gap_filter +
         " order by trade_date,market,code limit 100",
         gap_params,
     )
