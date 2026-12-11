@@ -3,12 +3,34 @@ set -Eeuo pipefail
 
 # 04:00 全局数据更新入口：数据更新成功结束后，再执行数据健康检查。
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RUNTIME_ROOT="${MARKETHUB_RUNTIME_ROOT:-/data/markethub}"
+requested_root="${MARKETHUB_RUNTIME_ROOT:-}"
+requested_task_url="${MARKETHUB_TASK_CENTER_URL:-}"
+RUNTIME_ROOT="${requested_root:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 ENV_PATH="${MARKETHUB_ENV_PATH:-$RUNTIME_ROOT/env/markethub.env}"
 if [ -f "$ENV_PATH" ]; then
     set -a
     . "$ENV_PATH"
     set +a
+elif [[ -n "${MARKETHUB_ENV_PATH:-}" ]]; then
+    echo "MARKETHUB_ENV_PATH does not name a file: $ENV_PATH" >&2
+    exit 64
+fi
+if [[ -n "$requested_root" && "${MARKETHUB_RUNTIME_ROOT:-}" != "$requested_root" ]]; then
+    echo "Conflicting MARKETHUB_RUNTIME_ROOT in $ENV_PATH" >&2
+    exit 64
+fi
+RUNTIME_ROOT="${MARKETHUB_RUNTIME_ROOT:-$RUNTIME_ROOT}"
+if [[ "$RUNTIME_ROOT" != /* ]]; then
+    echo "MARKETHUB_RUNTIME_ROOT must be absolute" >&2
+    exit 64
+fi
+if [[ -n "$requested_task_url" ]]; then
+    export MARKETHUB_TASK_CENTER_URL="$requested_task_url"
+fi
+# Installed wrappers may be launched from another release. Use one runtime
+# for the worker scripts, pending owner, audit trail and global lock.
+if [[ "${SCRIPT_DIR##*/}" == scripts ]]; then
+    SCRIPT_DIR="$RUNTIME_ROOT/scripts"
 fi
 GLOBAL_DATA_UPDATE_SCRIPT="${MARKETHUB_GLOBAL_DATA_UPDATE_SCRIPT:-$SCRIPT_DIR/global-data-update.sh}"
 DATA_HEALTH_SCRIPT="${MARKETHUB_DATA_HEALTH_SCRIPT:-$SCRIPT_DIR/data-health-check.sh}"

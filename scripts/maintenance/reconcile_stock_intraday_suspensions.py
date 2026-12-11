@@ -1,9 +1,8 @@
 """Confirm zero-turnover daily rows against source-native full-day suspensions.
 
 Only source-native full-day suspension evidence can exclude a code-day from the
-240-minute capture obligation. Tushare suspend_d=S remains preferred; when it
-is unavailable, AKShare's Eastmoney suspension interval is used. Ambiguous
-rows remain visible and fail the job.
+240-minute capture obligation. Only the configured AKShare/Eastmoney interval
+is eligible. Ambiguous rows remain visible and fail the job.
 """
 
 from __future__ import annotations
@@ -12,45 +11,60 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-import pandas as pd
 import psycopg
 
 
-Candidate = tuple[str, str, str, int, str]
+Candidate = tuple[str, str, str, int, str] | tuple[str, str, str, int, str, str]
+EXCHANGE_TIMEZONE = timezone(timedelta(hours=8))
 
 
-TUSHARE_SOURCE = "Tushare.suspend_d"
-TUSHARE_SOURCE_MARKER = "suspend_type_S_full_day_no_daily"
 EASTMONEY_SOURCE = "Eastmoney.RPT_CUSTOM_SUSPEND_DATA_INTERFACE"
 EASTMONEY_SOURCE_MARKER = "suspend_tfp_em_active_on_trade_date"
-# Keep the historical names for callers that imported this maintenance script.
-SOURCE = TUSHARE_SOURCE
-SOURCE_MARKER = TUSHARE_SOURCE_MARKER
-API = "http://127.0.0.1:8803"
-TASK_CENTER = "http://127.0.0.1:8810"
-# Some historical daily imports contain the smallest positive float instead of
-# numeric zero for an absent turnover value.  Only source-confirmed full-day
-# suspension can turn one of these candidates into a non-trading day.
 
 
 def service_environment() -> None:
-    for raw in Path("/data/markethub/env/markethub.env").read_text(encoding="utf-8").splitlines():
+    script = Path(__file__).resolve()
+    # Installed scripts live under <runtime>/scripts. A checkout instead lives
+    # under <workspace>/MarketHub/scripts/maintenance.
+    default_root = (script.parents[1] if script.parent.name == "scripts" else
+                    Path(os.getenv("MARKETHUB_CODE_ROOT") or script.parents[3]) / "runtime")
+    runtime = Path(os.getenv("MARKETHUB_RUNTIME_ROOT") or default_root).expanduser()
+    env_path = Path(os.getenv("MARKETHUB_ENV_PATH") or runtime / "env/markethub.env").expanduser()
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    requested_root = os.getenv("MARKETHUB_RUNTIME_ROOT")
+    if requested_root and any(line.startswith("MARKETHUB_RUNTIME_ROOT=") and line.split("=", 1)[1] != requested_root
+                              for line in lines):
+        raise ValueError(f"Conflicting MARKETHUB_RUNTIME_ROOT in {env_path}")
+    for raw in lines:
         if raw and not raw.startswith("#") and "=" in raw:
             key, value = raw.split("=", 1)
             os.environ.setdefault(key, value)
-    os.environ.setdefault("MARKETHUB_RUNTIME_ROOT", "/data/markethub")
-    os.environ.setdefault("MARKETHUB_DATA_ROOT", "/data/markethub/store")
-    os.environ.setdefault("QUOTEMUX_RUNTIME_ROOT", "/data/markethub/runtime")
-    os.environ.setdefault("QUOTEMUX_PACKAGE_REPO_SPEC", "/data/MarketHub2/current/QuoteMux_Packages")
-    os.environ.setdefault("QUOTEMUX_PACKAGE_VENV_ROOT", f"/data/markethub/package_venvs/{os.getenv('MARKETHUB_RELEASE', '')}")
-    for path in ("/data/MarketHub2/current/QuoteMux/src", "/data/MarketHub2/current/MarketHub/services/markethub_api/src"):
-        if path not in sys.path:
-            sys.path.insert(0, path)
+    runtime = Path(os.getenv("MARKETHUB_RUNTIME_ROOT") or runtime).expanduser()
+    if not runtime.is_absolute():
+        raise ValueError("MARKETHUB_RUNTIME_ROOT must be absolute")
+    os.environ["MARKETHUB_RUNTIME_ROOT"] = str(runtime)
+    workspace = Path(os.getenv("MARKETHUB_CODE_ROOT") or (
+        "/data/MarketHub2/current" if runtime == Path("/data/markethub") else runtime.parent
+    )).expanduser()
+    if not workspace.is_absolute():
+        raise ValueError("MARKETHUB_CODE_ROOT must be absolute")
+    os.environ["MARKETHUB_CODE_ROOT"] = str(workspace)
+    os.environ.setdefault("MARKETHUB_DATA_ROOT", str(runtime / "store"))
+    os.environ.setdefault("QUOTEMUX_RUNTIME_ROOT", str(runtime / "runtime"))
+    os.environ.setdefault("QUOTEMUX_CACHE_PAYLOAD_ROOT", str(runtime / "cache_payloads"))
+    os.environ.setdefault("QUOTEMUX_PACKAGE_REPO_SPEC", str(workspace / "QuoteMux_Packages"))
+    os.environ.setdefault("QUOTEMUX_PACKAGE_VENV_ROOT", str(runtime / "package_venvs" / os.getenv("MARKETHUB_RELEASE", "")))
+    for directory in (workspace / "QuoteMux/src", workspace / "MarketHub/services/markethub_api/src"):
+        path = str(directory)
+        if path in sys.path:
+            sys.path.remove(path)
+        sys.path.insert(0, path)
 
 
 def api_json(base: str, path: str, *, post: bool = False) -> object:
@@ -84,105 +98,108 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def records(frame: object) -> list[dict[str, object]]:
-    output: list[dict[str, object]] = []
-    for raw in frame.to_dict(orient="records"):
-        output.append({str(key): None if pd.isna(value) else value.item() if hasattr(value, "item") else value
-                       for key, value in raw.items()})
-    return output
-
-
-def _snapshot_shortfall_codes_tushare(target_date: str) -> tuple[str, ...]:
-    from quotemux.infra.db.reference_reads import load_stock_active_codes_frame
-    from quotemux.settings import QuoteMuxSettings
-    from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux.source_packages.registry import get_default_source_package_registry
-    from quotemux.stocks import _snapshot_complete_codes
-
-    active_frame = load_stock_active_codes_frame(target_date)
-    if active_frame.empty:
-        return ()
-    instance = next((item for item in QuoteMuxSettings().get_contract_source_instances(
-        "stocks.quotes.daily_snapshot", ("tushare",)) if item.package_id == "tushare"), None)
-    if instance is None:
-        raise RuntimeError("Tushare snapshot source instance unavailable")
-    with use_source_instance(instance):
-        items = get_default_source_package_registry().get_handler(
-            "tushare", "get_stock_daily_snapshot_full"
-        )(target_date)
-    active_codes, complete_codes = _snapshot_complete_codes(active_frame, items, target_date)
-    return tuple(code for code in dict.fromkeys(active_codes) if code not in complete_codes)
-
-
-def _date_text(value: object) -> str:
-    """Normalize provider date values without inventing a timestamp."""
-    if value is None:
-        return ""
+def _session_boundary(value: object) -> tuple[date | None, time | None]:
+    if value is None or value == "":
+        return None, None
     text = str(value).strip().replace("/", "-")
-    return text[:10] if len(text) >= 10 else text
+    timestamp = datetime.fromisoformat(text)
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.astimezone(EXCHANGE_TIMEZONE)
+    return timestamp.date(), timestamp.time() if len(text) > 10 else None
 
 
 def _eastmoney_active_codes(records: list[dict[str, object]], target_date: str) -> tuple[str, ...]:
-    """Return codes covered by an Eastmoney full-day suspension interval."""
+    """Only an interval covering the full exchange session qualifies."""
+    target = date.fromisoformat(target_date)
     active: set[str] = set()
     for row in records:
-        code = str(row.get("代码", "")).strip().zfill(6)
-        start = _date_text(row.get("停牌时间"))
-        end = _date_text(row.get("停牌截止时间"))
-        if code and start and start <= target_date and (not end or target_date <= end):
-            active.add(code)
+        code = str(row.get("代码", "")).strip()
+        if not re.fullmatch(r"[0-9]{6}", code):
+            continue
+        try:
+            start, starts_at = _session_boundary(row.get("停牌时间"))
+            end, ends_at = _session_boundary(row.get("停牌截止时间"))
+            resume, _ = _session_boundary(row.get("预计复牌时间"))
+        except (ValueError, OverflowError):
+            continue
+        if not start or start > target or (resume and resume <= target) or (end and end < target):
+            continue
+        if start == target and starts_at is not None and starts_at > time(9, 30):
+            continue
+        if end == target and ends_at is not None and ends_at < time(15):
+            continue
+        duration = row.get("停牌期限")
+        if duration == "停牌一天":
+            if start != target or end != target or starts_at is None or ends_at is None:
+                continue
+        elif duration == "连续停牌":
+            if (start == target and starts_at is None) or (end == target and ends_at is None):
+                continue
+        elif duration or "native_record" in row:
+            # Only legacy date-only observations omit the duration entirely.
+            continue
+        active.add(code)
     return tuple(sorted(active))
 
 
 def _eastmoney_identity_matches(row: dict[str, object], market: str, code: str) -> bool:
-    expected_suffix = {"SHSE": "SH", "SZSE": "SZ", "BJSE": "BJ"}.get(market, "")
-    if not expected_suffix or str(row.get("代码", "")).strip().zfill(6) != code:
+    expected = {"SHSE": "SH", "SZSE": "SZ", "BJSE": "BJ"}.get(market)
+    if not expected or str(row.get("代码", "")).strip() != code:
         return False
-    secucode = str(row.get("SECUCODE", "")).strip().upper()
-    if secucode in {"", "NONE", "NAN", "NAT"}:
-        secucode = ""
-    if secucode:
-        return secucode == f"{code}.{expected_suffix}"
-    market_text = str(row.get("所属市场", ""))
-    if "上交所" in market_text:
-        provider_suffix = "SH"
-    elif "深交所" in market_text:
-        provider_suffix = "SZ"
-    elif "北交所" in market_text or "北京" in market_text:
-        provider_suffix = "BJ"
-    else:
-        provider_suffix = ""
-    return provider_suffix == expected_suffix
+    secucode = str(row.get("SECUCODE") or "").strip().upper()
+    if secucode and secucode != f"{code}.{expected}":
+        return False
+    market_text = str(row.get("所属市场") or "").strip()
+    if not market_text:
+        return bool(secucode)
+    suffixes = {suffix for name, suffix in (("上交所", "SH"), ("深交所", "SZ"), ("北交所", "BJ"), ("北京", "BJ"))
+                if name in market_text}
+    return suffixes == {expected}
 
 
-def _snapshot_shortfall_codes_eastmoney(target_date: str) -> tuple[str, ...]:
-    from quotemux.settings import QuoteMuxSettings
+def _eastmoney_rows(target_date: str) -> list[dict[str, object]]:
+    # Read the published snapshot directly. Config runtime initialization can
+    # synthesize a default profile and import packages outside this contract.
+    from quotemux.capabilities import get_capability_config_root
+    from quotemux.config_runtime.models import build_runtime_snapshot
+    from quotemux.config_runtime.store import RuntimeConfigStore
     from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux_packages.akshare import source as ak_source
+    from quotemux.source_packages.registry import _activate_import_roots
 
-    instance = next((item for item in QuoteMuxSettings().get_contract_source_instances(
-        "stocks.quotes.daily_snapshot", ("akshare",)
-    ) if item.package_id == "akshare"), None)
+    store = RuntimeConfigStore(Path(os.environ["QUOTEMUX_RUNTIME_ROOT"]))
+    active = store.read_state().active_profile_id
+    profiles = [item for item in store.read_profiles() if item.profile_id == active]
+    if not active or len(profiles) != 1:
+        raise RuntimeError("Expected exactly one active QuoteMux profile for suspension reconciliation")
+    profile = profiles[0]
+    contract = "stocks.quotes.daily_snapshot"
+    ids = {item.instance_id for item in profile.source_instances}
+    policies = [item for item in profile.contract_policy_overrides
+                if get_capability_config_root(item.contract_name) == contract]
+    if "" in ids or len(ids) != len(profile.source_instances) or len(policies) != 1:
+        raise RuntimeError("Invalid QuoteMux snapshot instances or policy")
+    order = policies[0].source_order
+    if len(set(order)) != len(order) or not set(order) <= ids:
+        raise RuntimeError("Ambiguous or unknown QuoteMux snapshot source")
+    instances = build_runtime_snapshot(profile).get_contract_source_instances(contract, ())
+    instance = next((item for item in instances if item.package_id == "akshare" and item.enabled), None)
     if instance is None:
         raise RuntimeError("AKShare snapshot source instance unavailable")
-    date_arg = target_date.replace("-", "")
+    _activate_import_roots(store.read_import_roots())
     with use_source_instance(instance):
-        frame = ak_source._call_ak("stock_tfp_em", ak_source.ak.stock_tfp_em, date=date_arg)
-    return _eastmoney_active_codes(records(frame), target_date)
+        from quotemux_packages.akshare.suspensions import get_stock_suspension_records
+
+        return [
+            {"代码": row.get("SECURITY_CODE"), "停牌时间": row.get("SUSPEND_START_TIME"),
+             "停牌截止时间": row.get("SUSPEND_END_TIME"), "停牌期限": row.get("SUSPEND_EXPIRE"),
+             "预计复牌时间": row.get("PREDICT_RESUME_DATE"), "所属市场": row.get("TRADE_MARKET"),
+             "SECUCODE": row.get("SECUCODE"), "native_record": row}
+            for row in get_stock_suspension_records(target_date)
+        ]
 
 
 def _snapshot_shortfall_codes(target_date: str) -> tuple[str, ...]:
-    try:
-        return _snapshot_shortfall_codes_tushare(target_date)
-    except Exception as tushare_error:
-        try:
-            return _snapshot_shortfall_codes_eastmoney(target_date)
-        except Exception as eastmoney_error:
-            raise RuntimeError(
-                "Tushare snapshot unavailable and Eastmoney suspension fallback failed: "
-                f"tushare={type(tushare_error).__name__}:{tushare_error}; "
-                f"eastmoney={type(eastmoney_error).__name__}:{eastmoney_error}"
-            ) from eastmoney_error
+    return _eastmoney_active_codes(_eastmoney_rows(target_date), target_date)
 
 
 def candidates(
@@ -193,10 +210,17 @@ def candidates(
 ) -> list[Candidate]:
     if include_snapshot_shortfall and not target_date:
         raise ValueError("--target-date is required with --include-snapshot-shortfall")
+    # bar_time is an exchange-local timestamp without time zone. Coverage can
+    # lag ingestion, so positive evidence from either source must block a write.
     with connection.cursor() as cursor:
         cursor.execute(
             """select daily.market, btrim(daily.code), daily.trade_date::text,
-                      coalesce(coverage.row_count, 0)
+                      greatest(coalesce(coverage.row_count, 0), (
+                          select count(*) from fact.stock_bar_1m minute
+                          where minute.market=daily.market and minute.code=daily.code
+                            and minute.bar_time >= daily.trade_date
+                            and minute.bar_time < daily.trade_date + interval '1 day'
+                      )), daily.xmin::text
                from fact.stock_daily_1d daily
                left join readmodel.stock_bar_1m_daily_coverage coverage
                  on coverage.market=daily.market and coverage.code=daily.code
@@ -209,15 +233,24 @@ def candidates(
             (target_date or None,),
         )
         result = [
-            (str(market), str(code), str(day), int(bars), "daily_row")
-            for market, code, day, bars in cursor.fetchall()
+            (str(market), str(code), str(day), int(bars), "daily_row", str(revision))
+            for market, code, day, bars, revision in cursor.fetchall()
         ]
         if include_snapshot_shortfall:
             shortfall_codes = _snapshot_shortfall_codes(target_date)
             if shortfall_codes:
                 cursor.execute(
-                    """select stock.market, btrim(stock.code), %s::date
+                    """select stock.market, btrim(stock.code), %s::date,
+                              greatest(coalesce(coverage.row_count, 0), (
+                                  select count(*) from fact.stock_bar_1m minute
+                                  where minute.market=stock.market and minute.code=stock.code
+                                    and minute.bar_time >= %s::date
+                                    and minute.bar_time < %s::date + interval '1 day'
+                              ))
                        from ref.stock stock
+                       left join readmodel.stock_bar_1m_daily_coverage coverage
+                         on coverage.market=stock.market and coverage.code=stock.code
+                        and coverage.trade_date=%s::date
                        where stock.code = any(%s::text[])
                          and stock.listed_date <= %s::date
                          and (stock.delisted_date is null or stock.delisted_date > %s::date)
@@ -230,141 +263,95 @@ def candidates(
                                and daily.trade_date=%s::date
                          )
                        order by stock.market, stock.code""",
-                    (target_date, list(shortfall_codes), target_date, target_date, target_date),
+                    (target_date, target_date, target_date, target_date, list(shortfall_codes),
+                     target_date, target_date, target_date),
                 )
                 result.extend(
-                    (str(market), str(code), str(day), 0, "snapshot_shortfall_no_daily")
-                    for market, code, day in cursor.fetchall()
+                    (str(market), str(code), str(day), int(bars), "snapshot_shortfall_no_daily")
+                    for market, code, day, bars in cursor.fetchall()
                 )
     if len(result) > 100:
         raise RuntimeError(f"suspension candidate count {len(result)} exceeds safety bound 100")
     return result
 
 
-def _source_probe_tushare(targets: list[Candidate]) -> tuple[list[dict], list[dict], list[dict]]:
-    from quotemux.settings import QuoteMuxSettings
-    from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux_packages.tushare.rate_limit import call_tushare_api
-    from quotemux_packages.tushare.source import get_ts_pro
-
-    instance = next((item for item in QuoteMuxSettings().get_contract_source_instances(
-        "stocks.factors.adj", ("tushare",)) if item.package_id == "tushare"), None)
-    if instance is None:
-        raise RuntimeError("Tushare source instance unavailable")
-    raw, qualified, residual = [], [], []
-    suffix = {"SHSE": "SH", "SZSE": "SZ", "BJSE": "BJ"}
-    with use_source_instance(instance):
-        provider = get_ts_pro()
-        if provider is None:
-            raise RuntimeError("Tushare provider unavailable")
-        for market, code, day, existing_bars, candidate_kind in targets:
-            key = {"market": market, "code": code, "trade_date": day, "candidate_kind": candidate_kind}
-            if market not in suffix:
-                residual.append({**key, "reason": "unsupported_market"})
-                continue
-            source_code = f"{code}.{suffix[market]}"
-            request = {"ts_code": source_code, "start_date": day.replace("-", ""),
-                       "end_date": day.replace("-", "")}
-            try:
-                daily = records(call_tushare_api("daily", provider.daily, **request))
-                suspension = records(call_tushare_api("suspend_d", provider.suspend_d, **request))
-            except Exception as exc:
-                residual.append({**key, "reason": f"source_error:{type(exc).__name__}:{exc}"[:300]})
-                continue
-            raw.append({**key, "request": request, "daily": daily, "suspend_d": suspension})
-            verified = [row for row in suspension if str(row.get("ts_code", "")) == source_code
-                        and str(row.get("trade_date", "")) == day.replace("-", "")
-                        and str(row.get("suspend_type", "")).upper() == "S"
-                        and row.get("suspend_timing") in (None, "")]
-            if not daily and len(verified) == 1 and existing_bars == 0:
-                qualified.append({**key, "source": TUSHARE_SOURCE, "source_marker": TUSHARE_SOURCE_MARKER,
-                                  "source_code": source_code, "source_record": verified[0]})
-            elif not daily and len(verified) == 1 and existing_bars > 0:
-                residual.append({**key, "reason": "source_confirmed_suspension_conflicts_with_existing_1m",
-                                 "existing_1m_bars": existing_bars})
-            else:
-                residual.append({**key, "reason": "full_day_suspension_not_confirmed",
-                                 "daily_rows": len(daily), "suspension_rows": len(verified)})
-    if len(qualified) + len(residual) != len(targets):
-        raise RuntimeError("source probe target accounting mismatch")
-    return raw, qualified, residual
-
-
-def _source_probe_eastmoney(targets: list[Candidate]) -> tuple[list[dict], list[dict], list[dict]]:
-    from quotemux.settings import QuoteMuxSettings
-    from quotemux.source_packages.instance_context import use_source_instance
-    from quotemux_packages.akshare import source as ak_source
-
-    instance = next((item for item in QuoteMuxSettings().get_contract_source_instances(
-        "stocks.quotes.daily_snapshot", ("akshare",)
-    ) if item.package_id == "akshare"), None)
-    if instance is None:
-        raise RuntimeError("AKShare snapshot source instance unavailable")
+def source_probe(targets: list[Candidate]) -> tuple[list[dict], list[dict], list[dict]]:
     dates = sorted({str(row[2]) for row in targets})
     raw: list[dict] = []
     qualified: list[dict] = []
     residual: list[dict] = []
-    with use_source_instance(instance):
-        for target_date in dates:
-            date_arg = target_date.replace("-", "")
-            frame = ak_source._call_ak("stock_tfp_em", ak_source.ak.stock_tfp_em, date=date_arg)
-            source_rows = records(frame)
-            raw.append({"source": EASTMONEY_SOURCE, "target_date": target_date,
-                        "request": {"date": date_arg}, "rows": source_rows})
-            active_by_code: dict[str, list[dict[str, object]]] = {}
-            for source_row in source_rows:
-                for code in _eastmoney_active_codes([source_row], target_date):
-                    active_by_code.setdefault(code, []).append(source_row)
-            for market, code, day, existing_bars, candidate_kind in targets:
-                if day != target_date:
-                    continue
-                key = {"market": market, "code": code, "trade_date": day,
-                       "candidate_kind": candidate_kind}
-                verified = [row for row in active_by_code.get(code, [])
-                            if _eastmoney_identity_matches(row, market, code)]
-                if existing_bars == 0 and len(verified) == 1:
-                    qualified.append({**key, "source": EASTMONEY_SOURCE,
-                                      "source_marker": EASTMONEY_SOURCE_MARKER,
-                                      "source_code": verified[0].get("SECUCODE", code),
-                                      "source_record": verified[0]})
-                else:
-                    residual.append({**key, "reason": "eastmoney_full_day_suspension_not_confirmed",
-                                     "suspension_rows": len(verified),
-                                     "existing_1m_bars": existing_bars})
+    for target_date in dates:
+        date_arg = target_date.replace("-", "")
+        source_rows = _eastmoney_rows(target_date)
+        raw.append({"source": EASTMONEY_SOURCE, "target_date": target_date,
+                    "request": {"date": date_arg}, "rows": source_rows})
+        active_by_code: dict[str, list[dict[str, object]]] = {}
+        for source_row in source_rows:
+            for code in _eastmoney_active_codes([source_row], target_date):
+                active_by_code.setdefault(code, []).append(source_row)
+        for market, code, day, existing_bars, candidate_kind, *revision in targets:
+            if day != target_date:
+                continue
+            key = {"market": market, "code": code, "trade_date": day,
+                   "candidate_kind": candidate_kind}
+            if revision:
+                key["daily_revision"] = revision[0]
+            verified = [row for row in active_by_code.get(code, [])
+                        if _eastmoney_identity_matches(row, market, code)]
+            if existing_bars == 0 and len(verified) == 1:
+                qualified.append({**key, "source": EASTMONEY_SOURCE,
+                                  "source_marker": EASTMONEY_SOURCE_MARKER,
+                                  "source_code": verified[0].get("SECUCODE", code),
+                                  "source_record": verified[0]})
+            else:
+                residual.append({**key, "reason": "eastmoney_full_day_suspension_not_confirmed",
+                                 "suspension_rows": len(verified),
+                                 "existing_1m_bars": existing_bars})
     if len(qualified) + len(residual) != len(targets):
         raise RuntimeError("Eastmoney source probe target accounting mismatch")
     return raw, qualified, residual
 
 
-def source_probe(targets: list[Candidate]) -> tuple[list[dict], list[dict], list[dict]]:
-    try:
-        tushare_raw, tushare_qualified, tushare_residual = _source_probe_tushare(targets)
-    except Exception as tushare_error:
-        raw, qualified, residual = _source_probe_eastmoney(targets)
-        raw.insert(0, {"source": TUSHARE_SOURCE, "error": f"{type(tushare_error).__name__}: {tushare_error}",
-                       "fallback": EASTMONEY_SOURCE})
-        return raw, qualified, residual
-    source_errors = [row for row in tushare_residual
-                     if str(row.get("reason", "")).startswith("source_error:")]
-    if not source_errors:
-        return tushare_raw, tushare_qualified, tushare_residual
-    eastmoney_raw, eastmoney_qualified, eastmoney_residual = _source_probe_eastmoney(targets)
-    fallback_record = {
-        "source": TUSHARE_SOURCE,
-        "fallback": EASTMONEY_SOURCE,
-        "errors": source_errors,
-    }
-    return [fallback_record, *tushare_raw, *eastmoney_raw], eastmoney_qualified, eastmoney_residual
-
-
 def apply_qualified(connection: psycopg.Connection, qualified: list[dict], data_version: str,
                     captured_at: str) -> tuple[int, int, int]:
+    if any(row.get("source") != EASTMONEY_SOURCE or row.get("source_marker") != EASTMONEY_SOURCE_MARKER
+           for row in qualified):
+        raise ValueError("Missing or unexpected suspension source lineage")
+    if any(row["candidate_kind"] not in ("daily_row", "snapshot_shortfall_no_daily") or
+           (row["candidate_kind"] == "daily_row" and not row.get("daily_revision")) for row in qualified):
+        raise ValueError("Missing suspension candidate type or daily row revision")
     inserted = updated = ineligible = 0
     with connection.transaction():
         with connection.cursor() as cursor:
             cursor.execute(
                 "select pg_advisory_xact_lock(hashtext('markethub:stock-fact-publication'))"
             )
+            # Validate the whole batch before any DML. xmin is only a transient
+            # row revision during this probe, never a dataset version.
+            for row in qualified:
+                market, code, day = row["market"], row["code"], row["trade_date"]
+                cursor.execute(
+                    """select not exists (
+                           select 1 from fact.stock_bar_1m minute
+                           where minute.market=%s and minute.code=%s and minute.bar_time >= %s::date
+                             and minute.bar_time < %s::date + interval '1 day'
+                       ) and not exists (
+                           select 1 from readmodel.stock_bar_1m_daily_coverage coverage
+                           where coverage.market=%s and coverage.code=%s and coverage.trade_date=%s::date
+                             and coverage.row_count > 0
+                       ) and coalesce((
+                           select daily.xmin::text=%s::text and daily.volume=0
+                              and daily.amount is not null and abs(daily.amount) <= 1e-12
+                              and daily.is_suspended is false
+                           from fact.stock_daily_1d daily
+                           where daily.market=%s and daily.code=%s and daily.trade_date=%s::date
+                           for update
+                       ), %s)""",
+                    (market, code, day, day, market, code, day, row.get("daily_revision", ""),
+                     market, code, day, row["candidate_kind"] == "snapshot_shortfall_no_daily"),
+                )
+                if cursor.fetchone() != (True,):
+                    raise RuntimeError(f"Suspension candidate changed before write: {market}:{code}:{day}")
             for row in qualified:
                 market, code, day = row["market"], row["code"], row["trade_date"]
                 cursor.execute(
@@ -378,7 +365,7 @@ def apply_qualified(connection: psycopg.Connection, qualified: list[dict], data_
                            where existing.market=%s and existing.code=%s and existing.status='suspended'
                              and %s::date between existing.suspend_start_date and existing.suspend_end_date
                        )""",
-                    (market, code, day, day, row.get("source", SOURCE), row.get("source_marker", SOURCE_MARKER), captured_at, data_version,
+                    (market, code, day, day, row["source"], row["source_marker"], captured_at, data_version,
                      market, code, day),
                 )
                 inserted += cursor.rowcount
@@ -399,6 +386,8 @@ def apply_qualified(connection: psycopg.Connection, qualified: list[dict], data_
                              )""",
                         (market, code, day, day, day),
                     )
+                    if cursor.rowcount != 1:
+                        raise RuntimeError(f"Suspension daily row changed during write: {market}:{code}:{day}")
                     updated += cursor.rowcount
                     cursor.execute(
                         """update market_data_capture_gaps gaps
@@ -456,22 +445,34 @@ def main() -> int:
     parser.add_argument(
         "--include-snapshot-shortfall",
         action="store_true",
-        help="include active codes absent from the daily fact and QuoteMux snapshot",
+        help="include suspended active codes absent from daily facts",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="probe providers and write evidence artifacts without database writes",
     )
-    parser.add_argument("--audit-root", type=Path, default=Path("/data/markethub/audit/stock-intraday-suspension-reconcile"))
+    parser.add_argument("--audit-root", type=Path)
     args = parser.parse_args()
     service_environment()
-    tasks = api_json(TASK_CENTER, "/api/tasks")
+    if args.audit_root is None:
+        args.audit_root = Path(os.environ["MARKETHUB_RUNTIME_ROOT"]) / "audit/stock-intraday-suspension-reconcile"
+    host = os.getenv("MARKETHUB_HOST") or "127.0.0.1"
+    if host == "0.0.0.0":
+        host = "127.0.0.1"
+    port = os.getenv("MARKETHUB_PORT") or "8803"
+    api = (os.getenv("MARKETHUB_BASE_URL") or f"http://{host}:{port}").rstrip("/")
+    task_center = os.getenv("MARKETHUB_TASK_CENTER_URL", "").strip().rstrip("/")
+    if not task_center:
+        if Path(os.environ["MARKETHUB_RUNTIME_ROOT"]) != Path("/data/markethub"):
+            raise RuntimeError("Set MARKETHUB_TASK_CENTER_URL in markethub.env for this runtime")
+        task_center = "http://127.0.0.1:8810"
+    tasks = api_json(task_center, "/api/tasks")
     if not isinstance(tasks, list) or any(item.get("task_id") == "markethub_stock_intraday_capture"
                                       and item.get("status") == "running" for item in tasks):
         print("deferred: stock intraday capture is running", file=sys.stderr)
         return 75
-    before = api_json(API, "/api/health")
+    before = api_json(api, "/api/health")
     if not isinstance(before, dict) or before.get("status") != "ok":
         raise RuntimeError("MarketHub health is not ok")
     args.audit_root.mkdir(parents=True, exist_ok=True)
@@ -485,7 +486,7 @@ def main() -> int:
         )
         connection.commit()
         raw, qualified, residual = source_probe(targets) if targets else ([], [], [])
-        after_probe = api_json(API, "/api/health")
+        after_probe = api_json(api, "/api/health")
         require_stable_daily_snapshot(before, after_probe)
         captured_at = datetime.now(timezone.utc).isoformat()
         raw_path = run_dir / "source_raw.json"
@@ -527,7 +528,7 @@ def main() -> int:
         manifest["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if not args.dry_run:
-        audit = api_json(API, "/api/admin/capture-gaps/audit?window_count=90", post=True)
+        audit = api_json(api, "/api/admin/capture-gaps/audit?window_count=90", post=True)
         (run_dir / "capture_gap_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if qualified and not args.dry_run:
         with db_connection() as connection, connection.cursor() as cursor:
