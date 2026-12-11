@@ -26,9 +26,11 @@ def main() -> None:
     _preflight_environment()
     python_executable = _ensure_venv()
     _install_core_projects(python_executable)
+    _check_dependencies(python_executable)
     _prepare_workspace()
     _ensure_workspace_directories()
     _install_all_packages(python_executable)
+    _check_dependencies(python_executable)
     _verify_install(python_executable)
     _ensure_database_service(python_executable)
     _bootstrap_database(python_executable)
@@ -44,7 +46,19 @@ def _assert_layout() -> None:
 
 def _ensure_venv() -> Path:
     python_executable = _venv_python_executable()
-    if python_executable.is_file():
+    if os.path.lexists(VENV_ROOT):
+        if not (VENV_ROOT / "pyvenv.cfg").is_file() or not python_executable.is_file():
+            raise RuntimeError(f"虚拟环境不完整，请先备份并移走 {VENV_ROOT}，再重新安装。")
+        # A previously valid mootdx/httpx pair becomes inconsistent when
+        # the API pins are applied. Detect it before the first pip write.
+        subprocess.run(
+            [str(python_executable), "-IB", "-c",
+             "from importlib.util import find_spec; from importlib.metadata import distributions; import sys; "
+             "sys.exit('旧 API 环境含 mootdx，请备份并移走 .venv 后重新安装。' "
+             "if find_spec('mootdx') is not None or any(distributions(name='mootdx')) else 0)"],
+            check=True,
+        )
+        _check_dependencies(python_executable)
         return python_executable
     subprocess.run([sys.executable, "-m", "venv", str(VENV_ROOT)], check=True)
     return _venv_python_executable()
@@ -56,10 +70,25 @@ def _venv_python_executable() -> Path:
     return VENV_ROOT / "bin" / "python"
 
 
+def _check_dependencies(python_executable: Path) -> None:
+    subprocess.run([str(python_executable), "-IB", "-m", "pip", "check"],
+                   env=_install_env(python_executable), check=True)
+
+
+def _install_env(python_executable: Path) -> dict[str, str]:
+    root = str(python_executable.parent.parent)
+    env = dict(os.environ, MARKETHUB_PYTHON=str(python_executable), MARKETHUB_VENV_ROOT=root, VIRTUAL_ENV=root)
+    for key in ("PYTHONHOME", "PYTHONUSERBASE", "PYTHONPATH", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_USER", "PIP_PYTHON"):
+        env.pop(key, None)
+    return env
+
+
 def _install_core_projects(python_executable: Path) -> None:
-    subprocess.run([str(python_executable), "-m", "pip", "install", "--upgrade", "pip"], check=True)
-    subprocess.run([str(python_executable), "-m", "pip", "install", "-e", str(QUOTEMUX_ROOT)], check=True)
-    subprocess.run([str(python_executable), "-m", "pip", "install", "-r", str(MARKETHUB_ROOT / "requirements.txt")], check=True)
+    pip = [str(python_executable), "-I", "-m", "pip", "install"]
+    env = _install_env(python_executable)
+    subprocess.run([*pip, "--upgrade", "pip"], env=env, check=True)
+    subprocess.run([*pip, "-e", str(QUOTEMUX_ROOT)], env=env, check=True)
+    subprocess.run([*pip, "-r", str(MARKETHUB_ROOT / "requirements.txt")], env=env, check=True)
 
 
 def _prepare_workspace() -> None:
@@ -267,11 +296,15 @@ def _build_console() -> None:
 
 
 def _verify_install(python_executable: Path) -> None:
-    subprocess.run([str(python_executable), "-c", "import quotemux; import fastapi"], check=True)
+    subprocess.run([str(python_executable), "-I", "-c", "import quotemux; import fastapi"],
+                   env=_install_env(python_executable), check=True)
 
 
 def _install_all_packages(python_executable: Path) -> None:
-    subprocess.run([str(python_executable), str(MARKETHUB_ROOT / "scripts" / "deploy" / "install_all_packages.py")], cwd=str(WORKSPACE_ROOT), check=True)
+    subprocess.run(
+        [str(python_executable), str(MARKETHUB_ROOT / "scripts" / "deploy" / "install_all_packages.py")],
+        cwd=str(WORKSPACE_ROOT), env=_install_env(python_executable), check=True,
+    )
 
 
 def _bootstrap_database(python_executable: Path) -> None:
