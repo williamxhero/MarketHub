@@ -319,6 +319,108 @@ if [ -n "$reuse_package_venv_root" ]; then
   fi
   package_venv_root="$reuse_package_venv_root"
 fi
+check_due_owner() {
+  # Only ENOENT means absent. Shell -e also returns false for EACCES/ELOOP.
+  python3 -I -S - "$runtime_root" "$remote_root" "$env_path" "$global_lock_path" "$maintenance_lock_path" \
+    "${owner_paths[@]}" "${MARKETHUB_OWNER_STATE_PATH:-}" <<'PY'
+import os
+import sys
+
+runtime, app, env, *paths = sys.argv[1:]
+locks, owners = paths[:2], list(filter(None, paths[2:]))
+def refuse(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(75)
+
+# A rollback must never remove the evidence or replace the locked inode.
+mutable = [os.path.join(runtime, d) for d in ("scripts", "publisher", ".venv", "package_venvs", "migrations")]
+mutable += [os.path.join(app, d) for d in ("current", "current.next", "releases")]
+for path in locks + owners + [env]:
+    if not os.path.isabs(path) or path.endswith("/"):
+        refuse(f"invalid cutover path: {path}")
+    for resolve in (os.path.normpath, os.path.realpath):
+        value = resolve(path)
+        if (path in locks + owners and value == resolve(env)) or any(value == resolve(d) or value.startswith(resolve(d) + "/") for d in mutable):
+            refuse(f"cutover path may be replaced during deployment: {path}")
+for path in owners:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        continue
+    except OSError as exc:
+        refuse(f"cannot verify owner marker: {exc}")
+    refuse(f"active owner marker: {path}")
+if {os.path.realpath(p) for p in locks} & {os.path.realpath(p) for p in owners}:
+    refuse("cutover lock collides with owner path")
+PY
+}
+
+# Source in isolation so deployment arguments, PATH and release settings are
+# unchanged. The daily wrapper resolves RUNTIME_ROOT before reading this file.
+read_cutover_paths() {
+  if [[ -e "$env_path" || -L "$env_path" ]]; then
+    [[ -f "$env_path" && -r "$env_path" ]] || { echo "unreadable deployment environment" >&2; exit 64; }
+    . "$env_path" >&2
+    : "${MARKETHUB_RUNTIME_ROOT:?MARKETHUB_RUNTIME_ROOT must be set in the deployment environment}"
+  fi
+  printf '%s\0' "${MARKETHUB_RUNTIME_ROOT:-$runtime_root}" \
+    "${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$runtime_root/locks/global-data-update.lock}" \
+    "${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-$runtime_root/audit/stock-bar-maintenance.lock}" \
+    "${MARKETHUB_OWNER_STATE_PATH:-}"
+}
+
+verify_cutover_locks() {
+  if [[ ! "$global_lock_path" -ef /proc/$$/fd/9 || ! "$maintenance_lock_path" -ef /proc/$$/fd/8 ]]; then
+    echo "cutover lock file changed" >&2
+    return 75
+  fi
+  check_due_owner
+}
+
+acquire_cutover_locks() {
+  local configured_runtime configured_owner path
+  readonly runtime_root env_path RUNTIME_ROOT="$runtime_root"
+  [[ ! -L "$env_path" ]] || { echo "refusing symlink deployment environment: $env_path" >&2; exit 64; }
+  {
+    IFS= read -r -d '' configured_runtime
+    IFS= read -r -d '' global_lock_path
+    IFS= read -r -d '' maintenance_lock_path
+    IFS= read -r -d '' configured_owner
+  } < <(read_cutover_paths)
+  wait "$!"  # A successful read alone does not prove the env loader succeeded.
+  readonly global_lock_path maintenance_lock_path
+  readonly -a owner_paths=("$runtime_root/data-update/pending-due-owner" "$runtime_root/audit/pending-due-owner"
+    "${MARKETHUB_OWNER_STATE_PATH:-}" "$configured_owner")
+  if [[ "$runtime_root" != /* || "$runtime_root" == */ || "$configured_runtime" != "$runtime_root" ]]; then
+    echo "MARKETHUB_RUNTIME_ROOT must match the absolute deployment runtime root" >&2
+    exit 64
+  fi
+  check_due_owner
+  for path in "$global_lock_path" "$maintenance_lock_path"; do
+    if [[ "$path" != /* || "$path" == */ || -L "$path" || "$path" -ef "$env_path" ||
+          ( -e "$path" && ! -f "$path" ) ]]; then
+      echo "invalid cutover lock path: $path" >&2
+      exit 64
+    fi
+    # Open without truncating either lock.
+    mkdir -p -- "$(dirname "$path")"
+  done
+  exec 9>>"$global_lock_path"
+  flock -nx 9 || { echo "unable to acquire global update lock" >&2; exit 75; }
+  exec 8>>"$maintenance_lock_path"
+  flock -nx 8 || { echo "unable to acquire stock-bar maintenance writer lock" >&2; exit 75; }
+  verify_cutover_locks
+}
+
+test -f "$env_path"
+acquire_cutover_locks
+backup_root="$(mktemp -d /tmp/markethub-deploy.XXXXXXXXXX)"
+readonly backup_root
+trap 'rm -rf -- "$backup_root"' EXIT
+# The parent holds both locks through EXIT rollback. Do not pass either
+# descriptor to installers, services or their descendants.
+(
+trap 'cleanup_upload_files || true' EXIT
 previous_current="$(readlink -f "$remote_root/current" 2>/dev/null || true)"
 current_switched=0
 service_stopped=0
@@ -330,12 +432,13 @@ peer_runtime_original_group=""
 peer_runtime_original_mode=""
 catalog_recovery_started=0
 catalog_data_version=""
-env_backup="/tmp/${service_name}-${release_name}.env.bak"
+env_backup="$backup_root/env"
 unit_path="/etc/systemd/system/$service_name.service"
-unit_backup="/tmp/${service_name}-${release_name}.service.bak"
-shared_backup="/tmp/${service_name}-${release_name}.shared.bak"
+unit_backup="$backup_root/unit"
+shared_backup="$backup_root/shared"
+[[ ! -L "$unit_path" && ! -L "$env_path" ]] || { echo "refusing symlink deployment target" >&2; exit 64; }
 scripts_existed=0; publisher_existed=0; governance_existed=0
-cp "$env_path" "$env_backup"
+cp -p -- "$env_path" "$env_backup"
 if sudo -n test -f "$unit_path"; then sudo -n cp "$unit_path" "$unit_backup"; fi
 mkdir -p "$shared_backup"
 if test -d "$runtime_root/scripts"; then cp -a "$runtime_root/scripts" "$shared_backup/scripts"; scripts_existed=1; fi
@@ -368,6 +471,7 @@ restart_on_exit() {
   if [ -n "$publisher_target_stage" ]; then sudo -n rm -f "$publisher_target_stage" || true; fi
   if [ -n "$reader_target_stage" ]; then sudo -n rm -f "$reader_target_stage" || true; fi
   if [ "$catalog_recovery_started" = 1 ]; then
+    verify_cutover_locks || { echo "unsafe catalog rollback; manual intervention required" >&2; return; }
     sudo -n systemctl stop "$service_name.service" >/dev/null 2>&1 || true
     echo "stock catalog recovery started; refusing incompatible legacy rollback and keeping MarketHub stopped" >&2
     return
@@ -376,14 +480,16 @@ restart_on_exit() {
     ln -sfn "$previous_current" "$remote_root/current.next"
     mv -Tf "$remote_root/current.next" "$remote_root/current"
   fi
-  cp "$env_backup" "$env_path" || true
-  if sudo -n test -f "$unit_backup"; then sudo -n cp "$unit_backup" "$unit_path"; fi
+  cp -pT --remove-destination -- "$env_backup" "$env_path"
+  if sudo -n test -f "$unit_backup"; then sudo -n cp -pT --remove-destination -- "$unit_backup" "$unit_path"; fi
+  verify_cutover_locks || { echo "unsafe rollback; preserving shared scripts and publisher" >&2; return; }
   rm -rf "$runtime_root/scripts" "$runtime_root/publisher"
   if [ "$scripts_existed" = 1 ]; then cp -a "$shared_backup/scripts" "$runtime_root/scripts"; fi
   if [ "$publisher_existed" = 1 ]; then cp -a "$shared_backup/publisher" "$runtime_root/publisher"; fi
   if [ "$governance_existed" = 1 ]; then sudo -n cp "$shared_backup/governance" /usr/local/sbin/markethub-storage-governance; else sudo -n rm -f /usr/local/sbin/markethub-storage-governance; fi
   if [ "$service_stopped" = 1 ] || [ "$current_switched" = 1 ]; then
     sudo -n systemctl daemon-reload || true
+    verify_cutover_locks || { echo "unsafe rollback; refusing service restart" >&2; return; }
     sudo -n systemctl restart "$service_name.service" >/dev/null 2>&1 || true
     if ! health_readback "$(basename "$previous_current")" >/dev/null 2>&1; then
       echo "rollback failed: previous release health check also failed" >&2
@@ -466,38 +572,13 @@ sudo -n chown "$service_user:$service_group" "$env_path"
 set -a
 . "$env_path"
 set +a
-resolve_maintenance_lock() {
-  local configured_runtime configured_lock
-  configured_runtime="${MARKETHUB_RUNTIME_ROOT:-}"
-  case "$configured_runtime" in
-    /*) ;;
-    *) echo "MARKETHUB_RUNTIME_ROOT must be an explicit absolute directory" >&2; exit 64 ;;
-  esac
-  case "$configured_runtime" in
-    */) echo "MARKETHUB_RUNTIME_ROOT must not end with a slash" >&2; exit 64 ;;
-  esac
-  if [ "$configured_runtime" != "$runtime_root" ]; then
-    echo "MARKETHUB_RUNTIME_ROOT does not match the deployment runtime root" >&2
-    exit 64
-  fi
-  configured_lock="${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-}"
-  if [ -n "$configured_lock" ]; then
-    case "$configured_lock" in
-      /*) ;;
-      *) echo "MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK must be an absolute file path" >&2; exit 64 ;;
-    esac
-    case "$configured_lock" in
-      */) echo "MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK must not end with a slash" >&2; exit 64 ;;
-    esac
-    maintenance_lock_path="$configured_lock"
-  else
-    maintenance_lock_path="$configured_runtime/audit/stock-bar-maintenance.lock"
-  fi
-}
-resolve_maintenance_lock
-mkdir -p -- "$(dirname "$maintenance_lock_path")"
-exec 8>>"$maintenance_lock_path"
-flock -x 8 || { echo "unable to acquire stock-bar maintenance writer lock" >&2; exit 75; }
+if [[ "$MARKETHUB_RUNTIME_ROOT" != "$runtime_root" ||
+      "${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$runtime_root/locks/global-data-update.lock}" != "$global_lock_path" ||
+      "${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-$runtime_root/audit/stock-bar-maintenance.lock}" != "$maintenance_lock_path" ]]; then
+  echo "runtime root or lock settings changed during deployment" >&2
+  exit 64
+fi
+verify_cutover_locks
 application_db_owner="$MARKETHUB_DB_USER"
 # 环境文件可能保留旧 current 的包源，安装当前 release 前必须以本次发布目录为准。
 export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
@@ -712,6 +793,7 @@ while true; do
       exit 20
     fi
     echo "capture drain timeout reached; operator-authorized controlled service stop begins" >&2
+    verify_cutover_locks
     if ! sudo -n systemctl stop "$service_name.service"; then
       echo "controlled service stop failed; keeping old release active" >&2
       exit 1
@@ -746,12 +828,14 @@ if [ "$service_stopped" != 1 ]; then
   else
     health_readback
   fi
+  verify_cutover_locks
   if ! sudo -n systemctl stop "$service_name.service" >/dev/null 2>&1; then
     echo "controlled service stop failed before privileged migration; restoring old release" >&2
     exit 1
   fi
   service_stopped=1
 fi
+verify_cutover_locks
 run_privileged_migration
 # Complete all release-owned database migrations before the atomic current switch.
 "$runtime_root/.venv/bin/python" "$release_root/MarketHub/migrations/live_stock_bar_v1_20260902/release_migration.py" apply
@@ -775,6 +859,7 @@ rm -rf "$release_root/QuoteMux_Packages/build"
 rm -rf "$release_root/QuoteMux/src/quotemux.egg-info"
 rm -rf "$release_root/QuoteMux/build"
 sudo -n chown -R "$service_user:$service_group" "$release_root"
+verify_cutover_locks
 ln -sfn "$release_root" "$remote_root/current.next"
 mv -Tf "$remote_root/current.next" "$remote_root/current"
 current_switched=1
@@ -821,6 +906,7 @@ UNIT
 sudo -n install -m 0644 /tmp/markethub-service "/etc/systemd/system/$service_name.service"
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable "$service_name.service"
+verify_cutover_locks
 sudo -n systemctl restart "$service_name.service"
 for attempt in $(seq 1 20); do
   if health_readback "$release_name"; then
@@ -850,6 +936,7 @@ for attempt in $(seq 1 20); do
     mkdir -p "$runtime_root/scripts" "$runtime_root/publisher"
     install -m 0755 "$remote_root/current/MarketHub/scripts/dailyupdate/global-data-update.sh" "$runtime_root/scripts/global-data-update.sh"
     install -m 0755 "$remote_root/current/MarketHub/scripts/dailyupdate/global-data-update-with-health.sh" "$runtime_root/scripts/global-data-update-with-health.sh"
+    install -m 0755 "$remote_root/current/MarketHub/scripts/dailyupdate/resolve_closed_trading_day.py" "$runtime_root/scripts/resolve_closed_trading_day.py"
     install -m 0755 "$remote_root/current/MarketHub/scripts/dailyupdate/data-health-check.sh" "$runtime_root/scripts/data-health-check.sh"
     install -m 0755 "$remote_root/current/MarketHub/scripts/dailyupdate/publication_health_gate.py" "$runtime_root/scripts/publication_health_gate.py"
     install -m 0755 "$remote_root/current/MarketHub/scripts/dailyupdate/stock-intraday-capture-with-health.sh" "$runtime_root/scripts/stock-intraday-capture-with-health.sh"
@@ -1112,6 +1199,7 @@ else
   echo "new MarketHub release failed health check; restoring previous current release" >&2
 fi
 exit 1
+) 8>&- 9>&-
 '@
 $encodedRemoteScript = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($remoteScript.Replace("`r", "")))
 $captureDrainServiceStopFlag = if ($AllowCaptureDrainServiceStop) { "1" } else { "0" }

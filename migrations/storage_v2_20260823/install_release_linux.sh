@@ -42,9 +42,7 @@ service_stopped=0
 current_switched=0
 rollback_authorized=0
 env_existed=0
-env_backup="$status_root/env-$release_name.before"
 unit_path="/etc/systemd/system/$service_name.service"
-unit_backup="$status_root/unit-$release_name.before"
 candidate_manifest_path="$candidate_root/release-manifest.json"
 
 # systemd resolves WorkingDirectory as the service user.  Grant traversal only
@@ -205,17 +203,188 @@ if expected and str(value.get("version", value.get("release", ""))) != expected:
 ' "$expected_release"
 }
 
+check_due_owner() {
+  # Only ENOENT means absent. Shell -e also returns false for EACCES/ELOOP.
+  python3 -I -S - "$runtime_root" "$app_root" "$env_path" "$global_lock_path" "$maintenance_lock_path" \
+    "${owner_paths[@]}" "${MARKETHUB_OWNER_STATE_PATH:-}" <<'PY'
+import os
+import sys
+
+runtime, app, env, *paths = sys.argv[1:]
+locks, owners = paths[:2], list(filter(None, paths[2:]))
+def refuse(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(75)
+
+# A rollback must never remove the evidence or replace the locked inode.
+mutable = [os.path.join(runtime, d) for d in ("scripts", "publisher", ".venv", "package_venvs", "migrations")]
+mutable += [os.path.join(app, d) for d in ("current", "current.next", "releases")]
+for path in locks + owners + [env]:
+    if not os.path.isabs(path) or path.endswith("/"):
+        refuse(f"invalid cutover path: {path}")
+    for resolve in (os.path.normpath, os.path.realpath):
+        value = resolve(path)
+        if (path in locks + owners and value == resolve(env)) or any(value == resolve(d) or value.startswith(resolve(d) + "/") for d in mutable):
+            refuse(f"cutover path may be replaced during deployment: {path}")
+for path in owners:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        continue
+    except OSError as exc:
+        refuse(f"cannot verify owner marker: {exc}")
+    refuse(f"active owner marker: {path}")
+if {os.path.realpath(p) for p in locks} & {os.path.realpath(p) for p in owners}:
+    refuse("cutover lock collides with owner path")
+PY
+}
+
+load_deployment_env() {
+  # The service owns this file. Evaluate it under that account, never as root.
+  # Import data for a fixed set of names; no shell text, PATH or loader settings.
+  local key present value
+  local -a keys=(MARKETHUB_RUNTIME_ROOT MARKETHUB_GLOBAL_UPDATE_LOCK_PATH
+    MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK MARKETHUB_OWNER_STATE_PATH
+    MARKETHUB_DB_{,ADMIN_}{HOST,PORT,NAME,USER,PASSWORD})
+  {
+    for key in "${keys[@]}"; do
+      IFS= read -r -d '' present
+      IFS= read -r -d '' value
+      if [[ "$present" == x ]]; then export "$key=$value"; else unset "$key"; fi
+    done
+  } < <(runuser -u "$service_user" -- /bin/bash --noprofile --norc -euc '
+    (( EUID != 0 )) || { echo "service account must not be root" >&2; exit 64; }
+    readonly runtime_root="$1" RUNTIME_ROOT="$1" env_path="$2"
+    shift 2
+    readonly -a keys=("$@")
+    set -a
+    . "$env_path" >&2
+    set +a
+    : "${MARKETHUB_RUNTIME_ROOT:?MARKETHUB_RUNTIME_ROOT must be set in the deployment environment}"
+    for key in "${keys[@]}"; do printf "%s\0%s\0" "${!key+x}" "${!key-}"; done
+  ' _ "$runtime_root" "$env_path" "${keys[@]}")
+  wait "$!"
+}
+
+# Source in isolation so deployment arguments, PATH and release settings are
+# unchanged. The daily wrapper resolves RUNTIME_ROOT before reading this file.
+read_cutover_paths() {
+  if [[ -e "$env_path" || -L "$env_path" ]]; then
+    [[ -f "$env_path" && -r "$env_path" ]] || { echo "unreadable deployment environment" >&2; exit 64; }
+    load_deployment_env
+  fi
+  printf '%s\0' "${MARKETHUB_RUNTIME_ROOT:-$runtime_root}" \
+    "${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$runtime_root/locks/global-data-update.lock}" \
+    "${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-$runtime_root/audit/stock-bar-maintenance.lock}" \
+    "${MARKETHUB_OWNER_STATE_PATH:-}"
+}
+
+verify_cutover_locks() {
+  if [[ ! "$global_lock_path" -ef /proc/$$/fd/9 || ! "$maintenance_lock_path" -ef /proc/$$/fd/8 ]]; then
+    echo "cutover lock file changed" >&2
+    return 75
+  fi
+  check_due_owner
+}
+
+acquire_cutover_locks() {
+  local configured_runtime configured_owner path
+  readonly runtime_root env_path RUNTIME_ROOT="$runtime_root"
+  [[ ! -L "$env_path" ]] || { echo "refusing symlink deployment environment: $env_path" >&2; exit 64; }
+  {
+    IFS= read -r -d '' configured_runtime
+    IFS= read -r -d '' global_lock_path
+    IFS= read -r -d '' maintenance_lock_path
+    IFS= read -r -d '' configured_owner
+  } < <(read_cutover_paths)
+  wait "$!"  # A successful read alone does not prove the env loader succeeded.
+  readonly global_lock_path maintenance_lock_path
+  readonly -a owner_paths=("$runtime_root/data-update/pending-due-owner" "$runtime_root/audit/pending-due-owner"
+    "${MARKETHUB_OWNER_STATE_PATH:-}" "$configured_owner")
+  if [[ "$runtime_root" != /* || "$runtime_root" == */ || "$configured_runtime" != "$runtime_root" ]]; then
+    echo "MARKETHUB_RUNTIME_ROOT must match the absolute deployment runtime root" >&2
+    exit 64
+  fi
+  check_due_owner
+  if [[ ! -d "$runtime_root" ]]; then install -d -o "$service_user" -g "$service_group" "$runtime_root"; fi
+  for path in "$global_lock_path" "$maintenance_lock_path"; do
+    if [[ "$path" != /* || "$path" == */ || -L "$path" || "$path" -ef "$env_path" ||
+          ( -e "$path" && ! -f "$path" ) ]]; then
+      echo "invalid cutover lock path: $path" >&2
+      exit 64
+    fi
+    # Open without truncating either lock.
+    # A root-owned first lock would prevent the service user reopening it.
+    if [[ ! -d "${path%/*}" && ( "${path%/*}" == "$runtime_root/locks" || "${path%/*}" == "$runtime_root/audit" ) ]]; then
+      install -d -o "$service_user" -g "$service_group" "${path%/*}"
+    fi
+    runuser -u "$service_user" -- bash -c 'mkdir -p -- "$(dirname "$1")" && : >>"$1"' _ "$path"
+  done
+  exec 9<"$global_lock_path"
+  flock -nx 9 || { echo "unable to acquire global update lock" >&2; exit 75; }
+  exec 8<"$maintenance_lock_path"
+  flock -nx 8 || { echo "unable to acquire stock-bar maintenance writer lock" >&2; exit 75; }
+  verify_cutover_locks
+}
+
+verify_deployment_env() {
+  if [[ "$MARKETHUB_RUNTIME_ROOT" != "$runtime_root" ||
+        "${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$runtime_root/locks/global-data-update.lock}" != "$global_lock_path" ||
+        "${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-$runtime_root/audit/stock-bar-maintenance.lock}" != "$maintenance_lock_path" ]]; then
+    echo "runtime root or lock settings changed during deployment" >&2
+    exit 64
+  fi
+  verify_cutover_locks
+}
+
+read_service_state() {
+  local state rc=0
+  state="$(systemctl is-active "$service_name.service" 2>/dev/null)" || rc=$?
+  case "$state:$rc" in
+    active:0|inactive:3|inactive:0|failed:3|failed:0) printf '%s\n' "$state" ;;
+    *) echo "cannot establish service state: $state (exit $rc)" >&2; return 1 ;;
+  esac
+}
+
+# Never redirect privileged output through a pre-existing file in the service's
+# writable migration directory. The private gate is the rollback authority.
+publish_receipt() {
+  [[ ! -L "$2" ]] || { echo "refusing symlink receipt: $2" >&2; return 1; }
+  cp -T --remove-destination -- "$1" "$2"
+}
+
+record_status() {
+  printf '%s\n' "$1" >"$backup_root/status"
+  publish_receipt "$backup_root/status" "$status_file"
+}
+
+file_identity() {
+  stat -c '%d:%i:%s:%y' -- "$1"
+}
+
+remove_created_file() {
+  local path="$1" identity="$2"
+  if [[ -n "$identity" && "$(file_identity "$path" 2>/dev/null || true)" == "$identity" ]]; then
+    rm -f -- "$path"
+  fi
+}
+
 capture_owner_quiescence_gate() {
   local state
-  state="$(systemctl is-active "$service_name.service" 2>/dev/null || true)"
-  local owner_path="${MARKETHUB_OWNER_STATE_PATH:-$runtime_root/audit/pending-due-owner}"
+  state="$(read_service_state)" || return 1
+  if [[ -n "${cutover_state:-}" && "$state" != "$cutover_state" ]]; then
+    echo "service changed during cutover: $cutover_state -> $state" >&2
+    return 1
+  fi
+  cutover_state="$state"
+  verify_cutover_locks || return 1
   if [[ "$state" != "active" ]]; then
     [[ "$state" == "inactive" && -z "$previous_current" ]] || {
       echo "unable to establish service state before cutover: $state" >&2
       return 1
     }
-    [[ ! -e "$owner_path" ]] || { echo "active owner marker exists: $owner_path" >&2; return 1; }
-    printf '{"service_state":"%s","capture_state":"inactive","owner_state":"inactive","quiescent":true}\n' "$state" >"$status_root/safety-gate-$release_name.json"
+    printf '{"service_state":"%s","capture_state":"inactive","owner_state":"inactive","quiescent":true}\n' "$state" >"$backup_root/gate.json"
+    publish_receipt "$backup_root/gate.json" "$status_root/safety-gate-$release_name.json"
     return 0
   fi
   local api_base running
@@ -234,13 +403,13 @@ if not isinstance(value, list):
 if value:
     raise SystemExit("active captures are still running")
 PY
-  owner_path="${MARKETHUB_OWNER_STATE_PATH:-$runtime_root/audit/pending-due-owner}"
-  [[ ! -e "$owner_path" ]] || { echo "active owner marker exists: $owner_path" >&2; return 1; }
-  printf '{"service_state":"active","capture_state":"empty","owner_state":"empty","quiescent":true}\n' >"$status_root/safety-gate-$release_name.json"
+  verify_cutover_locks || return 1
+  printf '{"service_state":"active","capture_state":"empty","owner_state":"empty","quiescent":true}\n' >"$backup_root/gate.json"
+  publish_receipt "$backup_root/gate.json" "$status_root/safety-gate-$release_name.json"
 }
 
 verify_saved_gate() {
-  python3 - "$status_root/safety-gate-$release_name.json" <<'PY'
+  python3 - "$backup_root/gate.json" <<'PY'
 import json
 import pathlib
 import sys
@@ -251,17 +420,13 @@ PY
 }
 
 rollback_quiescence_gate() {
-  local state owner_path
-  state="$(systemctl is-active "$service_name.service" 2>/dev/null || true)"
+  local state
+  state="$(read_service_state)" || return 1
   [[ "$state" == "inactive" || "$state" == "failed" ]] || {
     echo "service is not stopped for rollback: $state" >&2
     return 1
   }
-  owner_path="${MARKETHUB_OWNER_STATE_PATH:-$runtime_root/audit/pending-due-owner}"
-  [[ ! -e "$owner_path" ]] || {
-    echo "active owner marker exists during rollback: $owner_path" >&2
-    return 1
-  }
+  verify_cutover_locks
 }
 
 [[ "$(id -u)" -eq 0 ]] || { echo "本脚本必须由 root 执行" >&2; exit 3; }
@@ -270,9 +435,29 @@ id "$service_user" >/dev/null
 service_group="$(id -gn "$service_user")"
 test -x "/usr/lib/postgresql/$postgres_major/bin/initdb"
 test -f "/usr/share/postgresql/$postgres_major/extension/timescaledb.control"
+acquire_cutover_locks
+backup_root="$(mktemp -d /tmp/markethub-install.XXXXXXXXXX)"
+readonly backup_root
+trap 'rm -rf -- "$backup_root"' EXIT
+# The parent holds both locks through EXIT rollback. Do not pass either
+# descriptor to installers, services or their descendants.
+(
+env_backup="$backup_root/env"
+unit_backup="$backup_root/unit"
+created_env=""
+created_unit=""
+created_current=""
+created_candidate=""
+cutover_state=""
+for target in "$env_path" "$unit_path" "$runtime_root/migrations" "$status_root" "$status_file"; do
+  [[ ! -L "$target" ]] || { echo "refusing symlink installation target: $target" >&2; exit 64; }
+done
 mkdir -p "$status_root"
-printf 'running\n' >"$status_file"
-previous_current="$(readlink -f "$app_root/current" 2>/dev/null || true)"
+record_status running
+if [[ -e "$app_root/current" || -L "$app_root/current" ]]; then
+  [[ -L "$app_root/current" && -d "$app_root/current" ]] || { echo "invalid existing current pointer" >&2; exit 64; }
+  previous_current="$(readlink -e "$app_root/current")"
+fi
 if [[ -e "$release_root" || -L "$release_root" ]]; then
   echo "refusing to replace an existing release: $release_root" >&2
   exit 6
@@ -289,6 +474,13 @@ finish() {
   local exit_code="$?"
   trap - EXIT
   if [[ "$exit_code" -ne 0 ]]; then
+    # A failed health check can leave the new service running. Keep its
+    # pointer, environment and unit together until rollback is proven safe.
+    if [[ "$current_switched" -eq 1 ]] && ! rollback_quiescence_gate; then
+      echo "rollback safety not established; preserving current, environment and unit for inspection" >&2
+      record_status "failed:$exit_code"
+      return
+    fi
     # A failed candidate never deletes the old release.  Restore the old
     # pointer/config only when this invocation actually switched it; if the
     # safety gate was not proven, leave the service stopped for operator review.
@@ -297,11 +489,18 @@ finish() {
       mv -Tf -- "$app_root/current.next" "$app_root/current"
       current_switched=0
     fi
+    if [[ -z "$previous_current" ]]; then
+      remove_created_file "$app_root/current" "$created_current"
+    fi
     if [[ "$env_existed" -eq 1 && -f "$env_backup" ]]; then
-      cp -p -- "$env_backup" "$env_path"
+      cp -pT --remove-destination -- "$env_backup" "$env_path"
+    else
+      remove_created_file "$env_path" "$created_env"
     fi
     if [[ -f "$unit_backup" ]]; then
-      cp -p -- "$unit_backup" "$unit_path"
+      cp -pT --remove-destination -- "$unit_backup" "$unit_path"
+    else
+      remove_created_file "$unit_path" "$created_unit"
     fi
     if [[ "$service_stopped" -eq 1 && "$rollback_authorized" -eq 1 ]]; then
       systemctl daemon-reload >/dev/null 2>&1 || true
@@ -314,12 +513,14 @@ finish() {
     else
       echo "service remains stopped because rollback safety was not proven" >&2
     fi
-    rm -rf -- "$candidate_root" 2>/dev/null || true
+    if [[ -n "$candidate_root" && -n "$created_candidate" && "$(stat -c '%d:%i' -- "$candidate_root" 2>/dev/null || true)" == "$created_candidate" ]]; then
+      rm -rf -- "$candidate_root"
+    fi
   fi
   if [[ "$exit_code" -eq 0 ]]; then
-    printf 'success\n' >"$status_file"
+    record_status success
   else
-    printf 'failed:%s\n' "$exit_code" >"$status_file"
+    record_status "failed:$exit_code"
   fi
 }
 trap finish EXIT
@@ -336,7 +537,8 @@ pg_ctlcluster "$postgres_major" "$postgres_cluster" start || {
 }
 
 install -d -o "$service_user" -g "$service_group" "$app_root/releases" "$runtime_root" "$(dirname "$env_path")"
-mkdir -p "$candidate_root"
+mkdir -- "$candidate_root"
+created_candidate="$(stat -c '%d:%i' -- "$candidate_root")"
 tar --no-same-owner -xzf "$archive" -C "$candidate_root"
 test -f "$candidate_root/MarketHub/migrations/storage_v2_20260823/manifest.json"
 find "$candidate_root/MarketHub" -type f -name '*.sh' -exec chmod 0755 {} +
@@ -347,11 +549,11 @@ candidate_inventory_hash="$(inventory_hash "$candidate_root")"
 write_release_manifest "$candidate_root/MarketHub/migrations/storage_v2_20260823/manifest.json" "$archive_hash" "$candidate_inventory_hash"
 release_version="$(readback_release_manifest)"
 mkdir -p "$status_root"
-cp -p -- "$candidate_manifest_path" "$release_manifest_path"
+publish_receipt "$candidate_manifest_path" "$release_manifest_path"
 
 if [[ ! -f "$env_path" ]]; then
   db_password="$(openssl rand -base64 32 | tr -d '=+/\n' | head -c 32)"
-  cat >"$env_path" <<ENV
+  (umask 077; set -o noclobber; cat >"$env_path") <<ENV
 MARKETHUB_HOST=127.0.0.1
 MARKETHUB_PORT=8803
 MARKETHUB_DB_HOST=127.0.0.1
@@ -370,6 +572,10 @@ QUOTEMUX_PACKAGE_REPO_SPEC=$candidate_root/QuoteMux_Packages
 QUOTEMUX_PACKAGE_VENV_ROOT=$package_venv_root
 QUOTEMUX_ALLOW_LOCAL_PACKAGE_REPO=true
 ENV
+  created_env="$(file_identity "$env_path")"
+elif [[ "$env_existed" -eq 0 || -L "$env_path" ]]; then
+  echo "environment appeared or changed before installation" >&2
+  exit 64
 fi
 
 # Existing deployments keep database credentials and site-specific settings,
@@ -382,47 +588,22 @@ python3 "$candidate_root/MarketHub/migrations/storage_v2_20260823/sync_runtime_e
   --runtime-root "$runtime_root" \
   --release-root "$candidate_root" \
   --package-venv-root "$package_venv_root"
+if [[ -n "$created_env" ]]; then created_env="$(file_identity "$env_path")"; fi
 chmod 0600 "$env_path"
 chown "$service_user:$service_group" "$env_path"
 
-# Read the persisted environment before resolving the shared lock.  This keeps
-# an operator-provided runtime root and lock override in the same contract as
-# maintenance wrappers and prevents the installer from freezing its inherited
-# shell environment before the env file is loaded.
-set -a
-. "$env_path"
-set +a
-env_runtime_root="${MARKETHUB_RUNTIME_ROOT:-}"
-if [[ "$env_runtime_root" != /* || "$env_runtime_root" == */ ]]; then
-  echo "MARKETHUB_RUNTIME_ROOT in env file must be an explicit absolute directory" >&2
-  exit 64
-fi
-if [[ "$env_runtime_root" != "$runtime_root" ]]; then
-  echo "MARKETHUB_RUNTIME_ROOT in env file does not match installer runtime root" >&2
-  exit 64
-fi
-configured_maintenance_lock="${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-}"
-if [[ -n "$configured_maintenance_lock" ]]; then
-  if [[ "$configured_maintenance_lock" != /* || "$configured_maintenance_lock" == */ ]]; then
-    echo "MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK must be an absolute file path" >&2
-    exit 64
-  fi
-  maintenance_lock_path="$configured_maintenance_lock"
-else
-  maintenance_lock_path="$env_runtime_root/audit/stock-bar-maintenance.lock"
-fi
-mkdir -p -- "$(dirname "$maintenance_lock_path")"
-exec 8>>"$maintenance_lock_path"
-flock -x 8 || { echo "unable to acquire stock-bar maintenance writer lock" >&2; exit 75; }
+load_deployment_env
+verify_deployment_env
+# Require two consistent live snapshots, including the first-install inactive case.
+capture_owner_quiescence_gate
 capture_owner_quiescence_gate
 rollback_authorized=1
-if [[ "$(systemctl is-active "$service_name.service" 2>/dev/null || true)" == "active" ]]; then
-  # Re-read the live gate immediately before stopping the service.  The first
-  # snapshot may have become stale while the candidate was prepared.
-  capture_owner_quiescence_gate
+if [[ "$cutover_state" == "active" ]]; then
   systemctl stop "$service_name.service" >/dev/null 2>&1 || { echo "service stop failed; old release remains current" >&2; exit 11; }
   service_stopped=1
+  [[ "$(read_service_state)" == inactive ]] || { echo "service stop not confirmed" >&2; exit 11; }
 fi
+verify_cutover_locks
 
 mv -- "$candidate_root" "$release_root"
 candidate_root=""
@@ -434,6 +615,7 @@ python3 "$release_root/MarketHub/migrations/storage_v2_20260823/sync_runtime_env
   --runtime-root "$runtime_root" \
   --release-root "$release_root" \
   --package-venv-root "$package_venv_root"
+if [[ -n "$created_env" ]]; then created_env="$(file_identity "$env_path")"; fi
 chmod 0600 "$env_path"
 chown "$service_user:$service_group" "$env_path"
 
@@ -442,9 +624,8 @@ python3 -m venv "$runtime_root/.venv"
 "$runtime_root/.venv/bin/python" -m pip install -e "$release_root/QuoteMux"
 export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
 "$runtime_root/.venv/bin/python" -m pip install -r "$release_root/MarketHub/requirements.txt"
-set -a
-. "$env_path"
-set +a
+load_deployment_env
+verify_deployment_env
 export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
 export QUOTEMUX_PACKAGE_VENV_ROOT="$package_venv_root"
 export MARKETHUB_VENV_ROOT="$runtime_root/.venv"
@@ -467,11 +648,14 @@ runuser -u "$service_user" -- env \
 chown -R "$service_user:$service_group" "$release_root"
 
 verify_saved_gate
-ln -sfn "$release_root" "$app_root/current.next"
+verify_cutover_locks
+[[ "$(read_service_state)" == inactive ]] || { echo "service no longer stopped before current switch" >&2; exit 11; }
+ln -sT "$release_root" "$app_root/current.next"
 mv -Tf "$app_root/current.next" "$app_root/current"
 current_switched=1
+if [[ -z "$previous_current" ]]; then created_current="$(file_identity "$app_root/current")"; fi
 
-cat >/etc/systemd/system/"$service_name.service" <<UNIT
+cat >"$backup_root/new-unit" <<UNIT
 [Unit]
 Description=MarketHub API
 After=network-online.target postgresql.service
@@ -503,8 +687,15 @@ OOMPolicy=stop
 [Install]
 WantedBy=multi-user.target
 UNIT
+if [[ ! -f "$unit_backup" ]]; then
+  (set -o noclobber; cat "$backup_root/new-unit" >"$unit_path")
+  created_unit="$(file_identity "$unit_path")"
+else
+  chmod --reference="$unit_backup" "$backup_root/new-unit"
+  cp -pT --remove-destination -- "$backup_root/new-unit" "$unit_path"
+fi
 systemctl daemon-reload
-systemctl enable "$service_name.service"
+if [[ -n "$previous_current" ]]; then systemctl enable "$service_name.service"; fi
 
 evidence_root="$runtime_root/migrations/markethub-storage-v2-20260823"
 mkdir -p "$evidence_root"
@@ -515,7 +706,11 @@ mkdir -p "$evidence_root"
   --env-file "$env_path" --output "$evidence_root/verify.json" verify
 
 verify_saved_gate
+verify_cutover_locks
+[[ "$(read_service_state)" == inactive ]] || { echo "service state changed before start" >&2; exit 11; }
 systemctl start "$service_name.service"
 health_readback "$release_name"
+if [[ -z "$previous_current" ]]; then systemctl enable "$service_name.service"; fi
 rm -f -- "$archive"
 echo "本机发布与迁移完成: $release_name"
+) 8>&- 9>&-
