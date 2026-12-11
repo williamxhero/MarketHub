@@ -141,7 +141,7 @@ try {
     Invoke-NativeCommand -FilePath "tar.exe" -Arguments @(
         "-czf", $referenceArchive,
         "--exclude=.git", "--exclude=.pytest_cache", "--exclude=__pycache__",
-        "--exclude=.venv", "--exclude=build", "--exclude=*.egg-info", "--exclude=quotemux_packages.egg-info",
+        "--exclude=.venv", "--exclude=.api-venv.*", "--exclude=build", "--exclude=*.egg-info", "--exclude=quotemux_packages.egg-info",
         "--exclude=runtime", "--exclude=.runtime", "--exclude=.tmp", "--exclude=scratch", "--exclude=tests",
         "-C", $stagingRoot, "MarketHub", "QuoteMux", "QuoteMux_Packages"
     )
@@ -321,17 +321,26 @@ if [ -n "$reuse_package_venv_root" ]; then
 fi
 check_due_owner() {
   # Only ENOENT means absent. Shell -e also returns false for EACCES/ELOOP.
-  python3 -I -S - "$runtime_root" "$remote_root" "$env_path" "$global_lock_path" "$maintenance_lock_path" \
+  python3 -I -S - "$runtime_root" "$remote_root" "$env_path" "$package_venv_root" "$global_lock_path" "$maintenance_lock_path" \
     "${owner_paths[@]}" "${MARKETHUB_OWNER_STATE_PATH:-}" \
     "${MARKETHUB_DATA_UPDATE_ROOT:-$runtime_root/data-update}/pending-required-owner" <<'PY'
 import os
 import sys
 
-runtime, app, env, *paths = sys.argv[1:]
+runtime, app, env, provider_root, *paths = sys.argv[1:]
 locks, owners = paths[:2], list(filter(None, paths[2:]))
 def refuse(message):
     print(message, file=sys.stderr)
     raise SystemExit(75)
+
+# A custom provider path must not redirect installation into either API slot.
+for resolve in (os.path.abspath, os.path.realpath):
+    api = resolve(os.path.join(runtime, ".venv"))
+    for root in (provider_root, os.path.join(runtime, "package_venvs")):
+        target = resolve(root)
+        if (target.startswith(os.path.join(resolve(runtime), ".api-venv."))
+                or os.path.commonpath((target, api)) in (target, api)):
+            refuse(f"provider path overlaps an API environment: {root}")
 
 # A rollback must never remove the evidence or replace the locked inode.
 mutable = [os.path.join(runtime, d) for d in ("scripts", "publisher", ".venv", "package_venvs", "migrations")]
@@ -341,6 +350,8 @@ for path in locks + owners + [env]:
         refuse(f"invalid cutover path: {path}")
     for resolve in (os.path.normpath, os.path.realpath):
         value = resolve(path)
+        if value.startswith(os.path.join(resolve(runtime), ".api-venv.")):
+            refuse(f"cutover path overlaps an API environment: {path}")
         if (path in locks + owners and value == resolve(env)) or any(value == resolve(d) or value.startswith(resolve(d) + "/") for d in mutable):
             refuse(f"cutover path may be replaced during deployment: {path}")
 for path in owners:
@@ -427,8 +438,16 @@ trap 'rm -rf -- "$backup_root"' EXIT
 # descriptor to installers, services or their descendants.
 (
 trap 'cleanup_upload_files || true' EXIT
-previous_current="$(readlink -f "$remote_root/current" 2>/dev/null || true)"
+[[ -L "$remote_root/current" && -d "$remote_root/current" ]] || {
+  echo "upgrade requires an existing current release symlink" >&2
+  exit 6
+}
+previous_current="$(readlink -e -- "$remote_root/current")"
+# Refuse reuse before arming rollback or extracting over an editable install.
+mkdir -p -- "$remote_root/releases" "$runtime_root"
+mkdir -- "$release_root" || { echo "cannot reserve a new release: $release_root" >&2; exit 6; }
 current_switched=0
+api_switch_started=0
 service_stopped=0
 migration_stage=""
 publisher_target_stage=""
@@ -470,6 +489,14 @@ if expected and str(value.get("version", value.get("release", ""))) != expected:
     raise SystemExit("health release version readback mismatch")
 ' "$expected_release"
 }
+require_service_stopped() {
+  local state rc=0
+  state="$(sudo -n systemctl is-active "$service_name.service" 2>/dev/null)" || rc=$?
+  case "$state:$rc" in
+    inactive:3|inactive:0|failed:3|failed:0) return 0 ;;
+    *) echo "cannot confirm MarketHub stopped: $state (exit $rc)" >&2; return 1 ;;
+  esac
+}
 restart_on_exit() {
   cleanup_upload_files || true
   restore_peer_runtime_access || true
@@ -482,6 +509,20 @@ restart_on_exit() {
     echo "stock catalog recovery started; refusing incompatible legacy rollback and keeping MarketHub stopped" >&2
     return
   fi
+  if [[ "$service_stopped" == 1 || "$api_switch_started" == 1 || "$current_switched" == 1 ]]; then
+    verify_cutover_locks || { echo "unsafe rollback; preserving deployment" >&2; return; }
+    if [ "$current_switched" = 1 ]; then
+      # An unsuccessful health readback can leave the candidate serving requests.
+      sudo -n systemctl stop "$service_name.service" || { echo "cannot stop candidate; preserving deployment" >&2; return; }
+    fi
+    require_service_stopped && verify_cutover_locks || { echo "unsafe rollback; preserving deployment" >&2; return; }
+  fi
+  if [ "$api_switch_started" = 1 ]; then
+    python3 -I "$backup_root/api_venv.py" restore "$runtime_root" "$api_venv" || {
+      echo "API environment rollback failed; refusing to restart MarketHub" >&2
+      return
+    }
+  fi
   if [ "$current_switched" = 1 ] && [ -n "$previous_current" ]; then
     ln -sfn "$previous_current" "$remote_root/current.next"
     mv -Tf "$remote_root/current.next" "$remote_root/current"
@@ -493,10 +534,10 @@ restart_on_exit() {
   if [ "$scripts_existed" = 1 ]; then cp -a "$shared_backup/scripts" "$runtime_root/scripts"; fi
   if [ "$publisher_existed" = 1 ]; then cp -a "$shared_backup/publisher" "$runtime_root/publisher"; fi
   if [ "$governance_existed" = 1 ]; then sudo -n cp "$shared_backup/governance" /usr/local/sbin/markethub-storage-governance; else sudo -n rm -f /usr/local/sbin/markethub-storage-governance; fi
-  if [ "$service_stopped" = 1 ] || [ "$current_switched" = 1 ]; then
-    sudo -n systemctl daemon-reload || true
-    verify_cutover_locks || { echo "unsafe rollback; refusing service restart" >&2; return; }
-    sudo -n systemctl restart "$service_name.service" >/dev/null 2>&1 || true
+  if [[ "$service_stopped" == 1 || "$api_switch_started" == 1 || "$current_switched" == 1 ]]; then
+    sudo -n systemctl daemon-reload || { echo "unit reload failed; refusing service restart" >&2; return; }
+    require_service_stopped && verify_cutover_locks || { echo "unsafe rollback; refusing service restart" >&2; return; }
+    sudo -n systemctl restart "$service_name.service" || { echo "previous service could not restart" >&2; return; }
     if ! health_readback "$(basename "$previous_current")" >/dev/null 2>&1; then
       echo "rollback failed: previous release health check also failed" >&2
     fi
@@ -505,7 +546,6 @@ restart_on_exit() {
 trap restart_on_exit EXIT
 
 test -f "$env_path"
-mkdir -p "$release_root" "$runtime_root"
 if [ -n "$prepared_archive_sha256" ]; then
   python3 - "$archive_for_extraction" "$prepared_archive_sha256" <<'PY' | tar --no-same-owner -xzf - -C "$release_root"
 from hashlib import sha256
@@ -525,12 +565,28 @@ printf '{"market_hub_commit":"%s","quote_mux_commit":"%s","quote_mux_packages_co
 find "$release_root/MarketHub" -type f -name '*.sh' -exec chmod 0755 {} +
 rm -rf "$release_root/QuoteMux_Packages/quotemux_packages.egg-info" "$release_root/QuoteMux_Packages/build"
 service_group="$(id -gn "$service_user")"
+install -m 0600 "$release_root/MarketHub/scripts/deploy/api_venv.py" "$backup_root/api_venv.py"
 sudo -n chown -R "$service_user:$service_group" "$release_root"
-test -x "$runtime_root/.venv/bin/python" || python3 -m venv "$runtime_root/.venv"
-"$runtime_root/.venv/bin/python" -m pip install --upgrade pip
-"$runtime_root/.venv/bin/python" -m pip install -e "$release_root/QuoteMux"
+# Keep the active interpreter untouched, including its editable QuoteMux path.
+api_venv="$(python3 -I "$backup_root/api_venv.py" prepare "$runtime_root")"
+readonly api_venv
+bind_api_venv() {
+  unset PYTHONHOME PYTHONUSERBASE PIP_TARGET PIP_PREFIX PIP_ROOT PIP_USER PIP_PYTHON
+  export MARKETHUB_VENV_ROOT="$api_venv" MARKETHUB_PYTHON="$api_venv/bin/python"
+  export VIRTUAL_ENV="$api_venv"
+}
+bind_api_venv
+unset PYTHONPATH
 export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
-"$runtime_root/.venv/bin/python" -m pip install -r "$release_root/MarketHub/requirements.txt"
+(
+  # Peer migrations and the service must be able to read the installed modules.
+  umask 022
+  python3 -I -m venv "$api_venv"
+  "$api_venv/bin/python" -I -m pip install --upgrade pip
+  "$api_venv/bin/python" -I -m pip install -e "$release_root/QuoteMux"
+  "$api_venv/bin/python" -I -m pip install -r "$release_root/MarketHub/requirements.txt"
+  "$api_venv/bin/python" -I -m pip check
+)
 python3 "$release_root/MarketHub/migrations/storage_v2_20260823/sync_runtime_env.py" \
   --env-file "$env_path" \
   --app-root "$remote_root" \
@@ -541,7 +597,7 @@ python3 "$release_root/MarketHub/migrations/storage_v2_20260823/sync_runtime_env
 # on the target host. Keep all release-scoped paths in sync with this atomic
 # candidate so the health version and imports cannot resolve to the previous
 # current release.
-"$runtime_root/.venv/bin/python" - "$env_path" "$release_name" "$release_root" "$package_venv_root" <<'PY'
+"$api_venv/bin/python" - "$env_path" "$release_name" "$release_root" "$package_venv_root" <<'PY'
 from pathlib import Path
 import sys
 
@@ -590,7 +646,7 @@ application_db_owner="$MARKETHUB_DB_USER"
 export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
 export MARKETHUB_RUNTIME_ROOT="$runtime_root"
 export MARKETHUB_ENV_PATH="$env_path"
-export MARKETHUB_VENV_ROOT="$runtime_root/.venv"
+bind_api_venv
 export QUOTEMUX_PACKAGE_VENV_ROOT="$package_venv_root"
 export QUOTEMUX_ALLOW_LOCAL_PACKAGE_REPO=true
 if [ -n "$reuse_package_venv_root" ]; then
@@ -603,8 +659,9 @@ mkdir -p "$runtime_root/type=cache"
 sudo -n chown -R "$(id -un):$(id -gn)" "$runtime_root/type=cache" || true
 # package_venvs 是部署用户维护的运行时生成目录；清除历史 sudo 安装留下的所有权漂移。
 sudo -n chown -R "$(id -un):$(id -gn)" "$runtime_root/package_venvs" || true
-"$runtime_root/.venv/bin/python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
-"$runtime_root/.venv/bin/python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py"
+"$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
+"$api_venv/bin/python" -I -m pip check
+"$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py"
 catalog_common_args=()
 if [ -n "$stock_catalog_bundle" ]; then
   test -f "$stock_catalog_bundle"
@@ -623,10 +680,10 @@ if [ -n "$stock_catalog_bundle" ]; then
   done < <(
     printf '%s' "$stock_catalog_dirty_base64" |
       base64 --decode --ignore-garbage |
-      "$runtime_root/.venv/bin/python" -c 'import json,sys; [print(value) for value in json.load(sys.stdin)]'
+      "$api_venv/bin/python" -c 'import json,sys; [print(value) for value in json.load(sys.stdin)]'
   )
   catalog_preflight_json="$(
-    "$runtime_root/.venv/bin/python" \
+    "$api_venv/bin/python" \
       "$release_root/MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py" \
       preflight "${catalog_common_args[@]}" --health-url "$health_url"
   )"
@@ -657,12 +714,13 @@ case "$migration_mode" in
     sudo -n chown -R postgres:postgres "$migration_stage"
     sudo -n chmod 0700 "$migration_stage"
     # The runtime root may intentionally be 0700. Grant postgres only temporary
-    # directory traversal so peer-mode migration can execute the shared venv.
+    # directory traversal so peer-mode migration can execute the candidate venv.
     peer_runtime_original_group="$(stat -c %G "$runtime_root")"
     peer_runtime_original_mode="$(stat -c %a "$runtime_root")"
     peer_runtime_access_changed=1
     sudo -n chgrp postgres "$runtime_root"
     sudo -n chmod g+x "$runtime_root"
+    sudo -n -u postgres test -x "$api_venv/bin/python"
     sudo -n -u postgres env \
       MARKETHUB_QUOTEMUX_FUTURES_PARTIAL_MIGRATION_PEER=1 \
       MARKETHUB_QUOTEMUX_FUTURES_PARTIAL_MIGRATION_DB_SOCKET_DIR=/var/run/postgresql \
@@ -674,13 +732,13 @@ case "$migration_mode" in
       MARKETHUB_HEALTH_URL="$health_url" \
       MARKETHUB_QUOTEMUX_FUTURES_PARTIAL_SKIP_HEALTH_SNAPSHOT=1 \
       PYTHONPATH="$migration_stage/code" \
-      "$runtime_root/.venv/bin/python" "$migration_stage/code/release_migration.py"
+      "$api_venv/bin/python" "$migration_stage/code/release_migration.py"
     reader_role="$(sudo -n -u postgres sed -n 's/^QUOTEMUX_READ_DB_USER=//p' "$reader_stage" | tail -n 1)"
     test -n "$reader_role"
     set +e
     stock_name_history_verify_json="$(sudo -n -u postgres env \
       PYTHONPATH="$migration_stage/code" \
-      "$runtime_root/.venv/bin/python" "$migration_stage/code/stock_name_history_release_migration.py" verify \
+      "$api_venv/bin/python" "$migration_stage/code/stock_name_history_release_migration.py" verify \
       --db-host /var/run/postgresql \
       --db-port "$MARKETHUB_DB_PORT" \
       --db-name "$MARKETHUB_DB_NAME" \
@@ -694,7 +752,7 @@ case "$migration_mode" in
       printf 'stock name history snapshot verify unavailable; applying migration: %s\n' "$stock_name_history_verify_json"
       sudo -n -u postgres env \
         PYTHONPATH="$migration_stage/code" \
-        "$runtime_root/.venv/bin/python" "$migration_stage/code/stock_name_history_release_migration.py" apply \
+        "$api_venv/bin/python" "$migration_stage/code/stock_name_history_release_migration.py" apply \
         --db-host /var/run/postgresql \
         --db-port "$MARKETHUB_DB_PORT" \
         --db-name "$MARKETHUB_DB_NAME" \
@@ -724,17 +782,19 @@ case "$migration_mode" in
     set -a
     . "$migration_env_path"
     set +a
+    bind_api_venv
+    export PYTHONPATH="$release_root/MarketHub/services/markethub_api:$release_root/QuoteMux/src:$release_root/MarketHub/services/markethub_api/src"
     MARKETHUB_QUOTEMUX_FUTURES_PARTIAL_PUBLISHER_ENV="$publisher_stage" \
       MARKETHUB_QUOTEMUX_PUBLIC_READER_ENV="$reader_stage" \
       MARKETHUB_HEALTH_URL="$health_url" \
     MARKETHUB_QUOTEMUX_FUTURES_PARTIAL_SKIP_HEALTH_SNAPSHOT=1 \
-      "$runtime_root/.venv/bin/python" "$release_root/MarketHub/migrations/quotemux_futures_partial_v1_20260826/release_migration.py"
+      "$api_venv/bin/python" "$release_root/MarketHub/migrations/quotemux_futures_partial_v1_20260826/release_migration.py"
     reader_role="$(sed -n 's/^QUOTEMUX_READ_DB_USER=//p' "$reader_stage" | tail -n 1)"
     test -n "$reader_role"
     set +e
     stock_name_history_verify_json="$(PYTHONPATH="$release_root/MarketHub/services/markethub_api/src" \
       PGUSER="$MARKETHUB_DB_USER" PGPASSWORD="$MARKETHUB_DB_PASSWORD" \
-      "$runtime_root/.venv/bin/python" \
+      "$api_venv/bin/python" \
       "$release_root/MarketHub/migrations/stock_name_history_snapshot_v1_20260911/release_migration.py" verify \
       --db-host "$MARKETHUB_DB_HOST" \
       --db-port "$MARKETHUB_DB_PORT" \
@@ -749,7 +809,7 @@ case "$migration_mode" in
       printf 'stock name history snapshot verify unavailable; applying migration: %s\n' "$stock_name_history_verify_json"
       PYTHONPATH="$release_root/MarketHub/services/markethub_api/src" \
         PGUSER="$MARKETHUB_DB_USER" PGPASSWORD="$MARKETHUB_DB_PASSWORD" \
-        "$runtime_root/.venv/bin/python" \
+        "$api_venv/bin/python" \
         "$release_root/MarketHub/migrations/stock_name_history_snapshot_v1_20260911/release_migration.py" apply \
         --db-host "$MARKETHUB_DB_HOST" \
         --db-port "$MARKETHUB_DB_PORT" \
@@ -784,7 +844,7 @@ test "$(stat -c %G "$publisher_env_path")" = "$service_group"
 capture_drain_deadline=$((SECONDS + capture_drain_timeout_seconds))
 while true; do
   set +e
-  capture_reconcile_json="$("$runtime_root/.venv/bin/python" -c 'import json; from quotemux.store import reconcile_stale_capture_runs; result = reconcile_stale_capture_runs(); print(json.dumps(result, ensure_ascii=False)); raise SystemExit(20 if result["active_capability_ids"] else 0)')"
+  capture_reconcile_json="$("$api_venv/bin/python" -c 'import json; from quotemux.store import reconcile_stale_capture_runs; result = reconcile_stale_capture_runs(); print(json.dumps(result, ensure_ascii=False)); raise SystemExit(20 if result["active_capability_ids"] else 0)')"
   capture_reconcile_status=$?
   set -e
   printf 'capture run reconciliation: %s\n' "$capture_reconcile_json"
@@ -808,7 +868,7 @@ while true; do
     capture_post_stop_deadline=$((SECONDS + capture_drain_timeout_seconds))
     while true; do
       set +e
-      capture_reconcile_json="$("$runtime_root/.venv/bin/python" -c 'import json; from quotemux.store import reconcile_stale_capture_runs; result = reconcile_stale_capture_runs(); print(json.dumps(result, ensure_ascii=False)); raise SystemExit(20 if result["active_capability_ids"] else 0)')"
+      capture_reconcile_json="$("$api_venv/bin/python" -c 'import json; from quotemux.store import reconcile_stale_capture_runs; result = reconcile_stale_capture_runs(); print(json.dumps(result, ensure_ascii=False)); raise SystemExit(20 if result["active_capability_ids"] else 0)')"
       capture_reconcile_status=$?
       set -e
       printf 'capture run reconciliation after stop: %s\n' "$capture_reconcile_json"
@@ -842,21 +902,22 @@ if [ "$service_stopped" != 1 ]; then
   service_stopped=1
 fi
 verify_cutover_locks
+require_service_stopped
 run_privileged_migration
 # Complete all release-owned database migrations before the atomic current switch.
-"$runtime_root/.venv/bin/python" "$release_root/MarketHub/migrations/live_stock_bar_v1_20260902/release_migration.py" apply
-"$runtime_root/.venv/bin/python" "$release_root/MarketHub/migrations/live_stock_bar_v2_20260902/release_migration.py" apply
+"$api_venv/bin/python" "$release_root/MarketHub/migrations/live_stock_bar_v1_20260902/release_migration.py" apply
+"$api_venv/bin/python" "$release_root/MarketHub/migrations/live_stock_bar_v2_20260902/release_migration.py" apply
 if [ -n "$stock_catalog_bundle" ]; then
   catalog_recovery_started=1
   catalog_apply_json="$(
-    "$runtime_root/.venv/bin/python" \
+    "$api_venv/bin/python" \
       "$release_root/MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py" \
       apply "${catalog_common_args[@]}" --apply-token SPEC-3-CONTROLLER-APPLY
   )"
   printf 'stock catalog recovery apply: %s\n' "$catalog_apply_json"
   catalog_data_version="$(
     printf '%s' "$catalog_apply_json" |
-      "$runtime_root/.venv/bin/python" -c 'import json,sys; value=json.load(sys.stdin)["publication"]["data_version"]; assert value; print(value)'
+      "$api_venv/bin/python" -c 'import json,sys; value=json.load(sys.stdin)["publication"]["data_version"]; assert value; print(value)'
   )"
 fi
 # 某些构建后端会在源码包目录重新生成 egg-info；发布产物不允许带入 root-owned 构建目录。
@@ -866,6 +927,13 @@ rm -rf "$release_root/QuoteMux/src/quotemux.egg-info"
 rm -rf "$release_root/QuoteMux/build"
 sudo -n chown -R "$service_user:$service_group" "$release_root"
 verify_cutover_locks
+require_service_stopped
+sudo -n -u "$service_user" test -x "$api_venv/bin/python"
+api_switch_started=1
+python3 -I "$backup_root/api_venv.py" activate "$runtime_root" "$api_venv"
+python3 -I "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
+verify_cutover_locks
+require_service_stopped
 ln -sfn "$release_root" "$remote_root/current.next"
 mv -Tf "$remote_root/current.next" "$remote_root/current"
 current_switched=1
@@ -912,27 +980,29 @@ UNIT
 sudo -n install -m 0644 /tmp/markethub-service "/etc/systemd/system/$service_name.service"
 sudo -n systemctl daemon-reload
 sudo -n systemctl enable "$service_name.service"
+python3 -I "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
 verify_cutover_locks
+require_service_stopped
 sudo -n systemctl restart "$service_name.service"
 for attempt in $(seq 1 20); do
   if health_readback "$release_name"; then
     api_base="${health_url%/api/health}"
     health_payload="$(curl -fsS "$health_url")"
-    stock_data_version="$(printf '%s' "$health_payload" | "$runtime_root/.venv/bin/python" -c 'import json, sys, urllib.parse; value = json.load(sys.stdin).get("data_version"); assert isinstance(value, str) and value; print(urllib.parse.quote(value, safe=""))')"
+    stock_data_version="$(printf '%s' "$health_payload" | "$api_venv/bin/python" -c 'import json, sys, urllib.parse; value = json.load(sys.stdin).get("data_version"); assert isinstance(value, str) and value; print(urllib.parse.quote(value, safe=""))')"
     if [ -n "$catalog_data_version" ] && [ "$stock_data_version" != "$catalog_data_version" ]; then
       echo "stock catalog recovery data_version mismatch: expected=$catalog_data_version actual=$stock_data_version" >&2
       exit 1
     fi
     if [ -n "$stock_catalog_bundle" ]; then
       catalog_verify_json="$(
-        "$runtime_root/.venv/bin/python" \
+        "$api_venv/bin/python" \
           "$release_root/MarketHub/migrations/stock_catalog_recovery_v1_20260910/release_migration.py" \
           verify "${catalog_common_args[@]}" --expected-data-version "$catalog_data_version"
       )"
       printf 'stock catalog recovery verify: %s\n' "$catalog_verify_json"
     fi
     curl -fsS "$api_base/api/stocks/name-history?limit=1&offset=0&data_version=$stock_data_version" |
-      "$runtime_root/.venv/bin/python" -c 'import json,sys; value=json.load(sys.stdin); assert value["data_version"] and value["total"] >= 1 and len(value["items"]) == 1'
+      "$api_venv/bin/python" -c 'import json,sys; value=json.load(sys.stdin); assert value["data_version"] and value["total"] >= 1 and len(value["items"]) == 1'
     curl -fsS "$api_base/api/stocks/quotes?code=600000&freq=1d&count=1&data_version=$stock_data_version" >/dev/null
     strict_status="$(curl -sS -o /tmp/markethub-strict-futures.json -w '%{http_code}' "$api_base/api/futures/quotes/1m?codes=ag,al,AP,CF,cu,hc,i,j,m,MA,ni,p,ru,sc,T,TA,TF,v,y,lh,SA,ao,si&series_type=back_adjusted_continuous&start_time=2012-01-01%2009%3A01%3A00&end_time=2026-08-11%2015%3A00%3A00")"
     if [ "$strict_status" != 409 ]; then
@@ -952,8 +1022,8 @@ for attempt in $(seq 1 20); do
     install -m 0755 "$remote_root/current/MarketHub/scripts/maintenance/upsert_stock_30m_from_complete_1m.py" "$runtime_root/scripts/upsert-stock-30m-from-complete-1m.py"
     install -m 0755 "$remote_root/current/MarketHub/scripts/maintenance/capture_index_observation.py" "$runtime_root/scripts/capture-index-observation.py"
     install -m 0755 "$remote_root/current/MarketHub/scripts/dailyupdate/reconcile_task_center.py" "$runtime_root/scripts/reconcile_task_center.py"
-    "$runtime_root/.venv/bin/python" "$runtime_root/scripts/reconcile_task_center.py"
-    "$runtime_root/.venv/bin/python" "$runtime_root/scripts/reconcile_task_center.py" --task suspension
+    "$api_venv/bin/python" "$runtime_root/scripts/reconcile_task_center.py"
+    "$api_venv/bin/python" "$runtime_root/scripts/reconcile_task_center.py" --task suspension
     install -m 0755 "$remote_root/current/MarketHub/scripts/local/monitor_stock_backfill_chain.sh" "$runtime_root/scripts/monitor_stock_backfill_chain.sh"
     cat >/tmp/markethub-stock-backfill-monitor.service <<MONITOR_SERVICE
 [Unit]

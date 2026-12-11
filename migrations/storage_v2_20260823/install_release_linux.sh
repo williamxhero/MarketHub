@@ -40,6 +40,7 @@ release_manifest_path="$status_root/release-$release_name.manifest.json"
 previous_current=""
 service_stopped=0
 current_switched=0
+api_switch_started=0
 rollback_authorized=0
 env_existed=0
 unit_path="/etc/systemd/system/$service_name.service"
@@ -205,17 +206,26 @@ if expected and str(value.get("version", value.get("release", ""))) != expected:
 
 check_due_owner() {
   # Only ENOENT means absent. Shell -e also returns false for EACCES/ELOOP.
-  python3 -I -S - "$runtime_root" "$app_root" "$env_path" "$global_lock_path" "$maintenance_lock_path" \
+  python3 -I -S - "$runtime_root" "$app_root" "$env_path" "$package_venv_root" "$global_lock_path" "$maintenance_lock_path" \
     "${owner_paths[@]}" "${MARKETHUB_OWNER_STATE_PATH:-}" \
     "${MARKETHUB_DATA_UPDATE_ROOT:-$runtime_root/data-update}/pending-required-owner" <<'PY'
 import os
 import sys
 
-runtime, app, env, *paths = sys.argv[1:]
+runtime, app, env, provider_root, *paths = sys.argv[1:]
 locks, owners = paths[:2], list(filter(None, paths[2:]))
 def refuse(message):
     print(message, file=sys.stderr)
     raise SystemExit(75)
+
+# A custom provider path must not redirect installation into either API slot.
+for resolve in (os.path.abspath, os.path.realpath):
+    api = resolve(os.path.join(runtime, ".venv"))
+    for root in (provider_root, os.path.join(runtime, "package_venvs")):
+        target = resolve(root)
+        if (target.startswith(os.path.join(resolve(runtime), ".api-venv."))
+                or os.path.commonpath((target, api)) in (target, api)):
+            refuse(f"provider path overlaps an API environment: {root}")
 
 # A rollback must never remove the evidence or replace the locked inode.
 mutable = [os.path.join(runtime, d) for d in ("scripts", "publisher", ".venv", "package_venvs", "migrations")]
@@ -225,6 +235,8 @@ for path in locks + owners + [env]:
         refuse(f"invalid cutover path: {path}")
     for resolve in (os.path.normpath, os.path.realpath):
         value = resolve(path)
+        if value.startswith(os.path.join(resolve(runtime), ".api-venv.")):
+            refuse(f"cutover path overlaps an API environment: {path}")
         if (path in locks + owners and value == resolve(env)) or any(value == resolve(d) or value.startswith(resolve(d) + "/") for d in mutable):
             refuse(f"cutover path may be replaced during deployment: {path}")
 for path in owners:
@@ -482,10 +494,17 @@ finish() {
   if [[ "$exit_code" -ne 0 ]]; then
     # A failed health check can leave the new service running. Keep its
     # pointer, environment and unit together until rollback is proven safe.
-    if [[ "$current_switched" -eq 1 ]] && ! rollback_quiescence_gate; then
+    if [[ "$api_switch_started" -eq 1 || "$current_switched" -eq 1 ]] && ! rollback_quiescence_gate; then
       echo "rollback safety not established; preserving current, environment and unit for inspection" >&2
       record_status "failed:$exit_code"
       return
+    fi
+    if [[ "$api_switch_started" -eq 1 ]]; then
+      if ! python3 -I "$backup_root/api_venv.py" restore "$runtime_root" "$api_venv"; then
+        echo "API environment rollback failed; refusing to restart MarketHub" >&2
+        record_status "failed:$exit_code"
+        return
+      fi
     fi
     # A failed candidate never deletes the old release.  Restore the old
     # pointer/config only when this invocation actually switched it; if the
@@ -546,6 +565,7 @@ install -d -o "$service_user" -g "$service_group" "$app_root/releases" "$runtime
 mkdir -- "$candidate_root"
 created_candidate="$(stat -c '%d:%i' -- "$candidate_root")"
 tar --no-same-owner -xzf "$archive" -C "$candidate_root"
+install -m 0600 "$candidate_root/MarketHub/scripts/deploy/api_venv.py" "$backup_root/api_venv.py"
 test -f "$candidate_root/MarketHub/migrations/storage_v2_20260823/manifest.json"
 find "$candidate_root/MarketHub" -type f -name '*.sh' -exec chmod 0755 {} +
 chown -R "$service_user:$service_group" "$candidate_root"
@@ -625,37 +645,60 @@ if [[ -n "$created_env" ]]; then created_env="$(file_identity "$env_path")"; fi
 chmod 0600 "$env_path"
 chown "$service_user:$service_group" "$env_path"
 
-python3 -m venv "$runtime_root/.venv"
-"$runtime_root/.venv/bin/python" -m pip install --upgrade pip
-"$runtime_root/.venv/bin/python" -m pip install -e "$release_root/QuoteMux"
+# Keep the active interpreter untouched, including its editable QuoteMux path.
+api_venv="$(python3 -I "$backup_root/api_venv.py" prepare "$runtime_root")"
+readonly api_venv
+bind_api_venv() {
+  unset PYTHONHOME PYTHONUSERBASE PIP_TARGET PIP_PREFIX PIP_ROOT PIP_USER PIP_PYTHON
+  export MARKETHUB_VENV_ROOT="$api_venv" MARKETHUB_PYTHON="$api_venv/bin/python"
+  export VIRTUAL_ENV="$api_venv"
+}
+bind_api_venv
+unset PYTHONPATH
 export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
-"$runtime_root/.venv/bin/python" -m pip install -r "$release_root/MarketHub/requirements.txt"
+(
+  # Peer migrations and the service must be able to read the installed modules.
+  umask 022
+  python3 -I -m venv "$api_venv"
+  "$api_venv/bin/python" -I -m pip install --upgrade pip
+  "$api_venv/bin/python" -I -m pip install -e "$release_root/QuoteMux"
+  "$api_venv/bin/python" -I -m pip install -r "$release_root/MarketHub/requirements.txt"
+  "$api_venv/bin/python" -I -m pip check
+)
 load_deployment_env
 verify_deployment_env
 export QUOTEMUX_PACKAGE_REPO_SPEC="$release_root/QuoteMux_Packages"
 export QUOTEMUX_PACKAGE_VENV_ROOT="$package_venv_root"
-export MARKETHUB_VENV_ROOT="$runtime_root/.venv"
+bind_api_venv
 export PYTHONPATH="$release_root/MarketHub/services/markethub_api:$release_root/QuoteMux/src:$release_root/MarketHub/services/markethub_api/src"
 install -d -o "$service_user" -g "$service_group" \
   "$runtime_root"/{runtime,cache_payloads,package_venvs,store,logs,data-update,migrations,scripts} \
   "$package_venv_root" "$app_root/exports"
-chown -R "$service_user:$service_group" "$release_root" "$runtime_root/.venv"
-ensure_service_path_traversable "$runtime_root/.venv/bin"
+chown -R "$service_user:$service_group" "$release_root" "$api_venv"
+ensure_service_path_traversable "$api_venv/bin"
+runuser -u "$service_user" -- test -x "$api_venv/bin/python"
 runuser -u "$service_user" -- env \
   QUOTEMUX_PACKAGE_REPO_SPEC="$QUOTEMUX_PACKAGE_REPO_SPEC" \
   QUOTEMUX_PACKAGE_VENV_ROOT="$QUOTEMUX_PACKAGE_VENV_ROOT" \
   QUOTEMUX_ALLOW_LOCAL_PACKAGE_REPO=true \
   QUOTEMUX_RUNTIME_ROOT="$runtime_root/runtime" \
-  MARKETHUB_VENV_ROOT="$MARKETHUB_VENV_ROOT" \
+  MARKETHUB_VENV_ROOT="$api_venv" \
+  MARKETHUB_PYTHON="$api_venv/bin/python" \
   MARKETHUB_RUNTIME_ROOT="$runtime_root" \
   PYTHONPATH="$PYTHONPATH" \
-  "$runtime_root/.venv/bin/python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
-"$runtime_root/.venv/bin/python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py"
+  "$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
+runuser -u "$service_user" -- "$api_venv/bin/python" -I -m pip check
+"$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py"
 chown -R "$service_user:$service_group" "$release_root"
 
 verify_saved_gate
 verify_cutover_locks
 [[ "$(read_service_state)" == inactive ]] || { echo "service no longer stopped before current switch" >&2; exit 11; }
+api_switch_started=1
+python3 -I "$backup_root/api_venv.py" activate "$runtime_root" "$api_venv"
+python3 -I "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
+verify_cutover_locks
+[[ "$(read_service_state)" == inactive ]] || { echo "service no longer stopped after API switch" >&2; exit 11; }
 ln -sT "$release_root" "$app_root/current.next"
 mv -Tf "$app_root/current.next" "$app_root/current"
 current_switched=1
@@ -705,12 +748,13 @@ if [[ -n "$previous_current" ]]; then systemctl enable "$service_name.service"; 
 
 evidence_root="$runtime_root/migrations/markethub-storage-v2-20260823"
 mkdir -p "$evidence_root"
-"$runtime_root/.venv/bin/python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
+"$api_venv/bin/python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
   --env-file "$env_path" --output "$evidence_root/apply.json" \
   apply --writers-paused
-"$runtime_root/.venv/bin/python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
+"$api_venv/bin/python" "$release_root/MarketHub/migrations/storage_v2_20260823/release_migration.py" \
   --env-file "$env_path" --output "$evidence_root/verify.json" verify
 
+python3 -I "$backup_root/api_venv.py" verify "$runtime_root" "$api_venv"
 verify_saved_gate
 verify_cutover_locks
 [[ "$(read_service_state)" == inactive ]] || { echo "service state changed before start" >&2; exit 11; }

@@ -16,6 +16,8 @@ def sync_runtime_env(
 ) -> None:
     updates = {
         "MARKETHUB_RUNTIME_ROOT": str(runtime_root),
+        "MARKETHUB_VENV_ROOT": str(runtime_root / ".venv"),
+        "MARKETHUB_PYTHON": str(runtime_root / ".venv/bin/python"),
         "MARKETHUB_DATA_ROOT": str(runtime_root / "store"),
         "MARKETHUB_LOG_ROOT": str(runtime_root / "logs"),
         "MARKETHUB_DATA_UPDATE_ROOT": str(runtime_root / "data-update"),
