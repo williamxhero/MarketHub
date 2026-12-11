@@ -33,9 +33,11 @@ from backfill_contracts import (
     WORKER_RUN_ID_ENV,
     active_stock_universe,
     backfill_file_rows,
+    eligible_active_trade_dates,
     read_backfill_file,
     read_paired_worker_checkpoint,
     require_complete_rows,
+    require_dated_financial_fact_scope,
     require_non_tushare_source_package,
     stock_universe_digest,
     unique_json_keys,
@@ -121,9 +123,17 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--market-indicators-state", required=True, help="absolute state file path")
     parser.add_argument("--input-bundle", help="absolute path to a dated money-flow and indicator dataset")
     parser.add_argument("--input-sha256", help="SHA-256 of --input-bundle")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--inspect", action="store_true",
         help="compare an existing file-backed batch and its facts in a read-only database snapshot",
+    )
+    mode.add_argument(
+        "--check-input", action="store_true",
+        help=(
+            "validate both stages of a pinned file in one read-only snapshot without dispatch. "
+            "A match does not certify source provenance or authorize publication."
+        ),
     )
     argv = sys.argv[1:]
     if not argv:
@@ -544,27 +554,22 @@ def _inspect_facts(
     }
 
 
-def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days: dict) -> int:
-    progress = _read_receipt(directory_fd, path, identity)
-    phase, funded_scope = progress.phase, progress.funded_scope
-    if phase == PENDING:
-        raise ValueError(f"no dispatched batch to inspect: {path}")
-
+@contextmanager
+def _read_only_snapshot():
     import psycopg
+    from backfill_stock_money_flow import _bootstrap_env
     from psycopg.rows import dict_row
-    from backfill_stock_money_flow import REQUIRED_FIELDS, _bootstrap_env
-    from backfill_stock_market_indicators import (
-        REQUIRED_BASIC_FIELDS, REQUIRED_MARKET_VALUE_FIELDS, REQUIRED_VALUATION_FIELDS,
-    )
 
     _bootstrap_env()
-    db_keys = {"host": "HOST", "port": "PORT", "dbname": "NAME", "user": "USER", "password": "PASSWORD"}
+    db_keys = {
+        "host": "HOST", "port": "PORT", "dbname": "NAME", "user": "USER", "password": "PASSWORD",
+    }
     db = {key: os.getenv(f"MARKETHUB_DB_{suffix}") for key, suffix in db_keys.items()}
     if any(not value for value in db.values()):
-        raise ValueError("batch inspection requires the configured MarketHub database connection")
+        raise ValueError(
+            "batch inspection requires the configured MarketHub database connection"
+        )
 
-    results = {}
-    indicators = REQUIRED_BASIC_FIELDS + REQUIRED_MARKET_VALUE_FIELDS + REQUIRED_VALUATION_FIELDS
     try:
         with (
             psycopg.connect(**db, connect_timeout=10, row_factory=dict_row) as connection,
@@ -572,21 +577,41 @@ def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days
         ):
             cursor.execute("set transaction isolation level repeatable read read only")
             cursor.execute("set local statement_timeout = '30s'")
-
-            def read_rows(statement, params):
-                return cursor.execute(statement, params).fetchall()
-
-            for trade_date in sorted(days):
-                markets = active_stock_universe(trade_date, read_rows=read_rows)
-                results[trade_date] = {
-                    "matches_receipt_stock_scope": (
-                        funded_scope.get(trade_date) == stock_universe_digest(markets) if funded_scope else None
-                    ),
-                    "money_flow": _inspect_facts(cursor, days, trade_date, "money_flow", markets, REQUIRED_FIELDS),
-                    "market_indicators": _inspect_facts(cursor, days, trade_date, "market_indicators", markets, indicators),
-                }
+            yield cursor
     except psycopg.Error as exc:
         raise RuntimeError("could not inspect the configured MarketHub database") from exc
+
+
+def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days: dict) -> int:
+    progress = _read_receipt(directory_fd, path, identity)
+    phase, funded_scope = progress.phase, progress.funded_scope
+    if phase == PENDING:
+        raise ValueError(f"no dispatched batch to inspect: {path}")
+
+    from backfill_stock_market_indicators import (
+        REQUIRED_BASIC_FIELDS,
+        REQUIRED_MARKET_VALUE_FIELDS,
+        REQUIRED_VALUATION_FIELDS,
+    )
+    from backfill_stock_money_flow import REQUIRED_FIELDS
+
+    results = {}
+    indicators = REQUIRED_BASIC_FIELDS + REQUIRED_MARKET_VALUE_FIELDS + REQUIRED_VALUATION_FIELDS
+    with _read_only_snapshot() as cursor:
+        for trade_date in sorted(days):
+            markets = active_stock_universe(trade_date, cursor=cursor)
+            results[trade_date] = {
+                "matches_receipt_stock_scope": (
+                    funded_scope.get(trade_date) == stock_universe_digest(markets)
+                    if funded_scope else None
+                ),
+                "money_flow": _inspect_facts(
+                    cursor, days, trade_date, "money_flow", markets, REQUIRED_FIELDS,
+                ),
+                "market_indicators": _inspect_facts(
+                    cursor, days, trade_date, "market_indicators", markets, indicators,
+                ),
+            }
 
     # A snapshot match reports current facts and cannot establish which worker wrote them.
     print(json.dumps({
@@ -594,6 +619,91 @@ def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days
         "receipt_phase": phase, "read_only": True, "dates": results,
     }, sort_keys=True))
     return 0
+
+
+def _check_input_stage(
+    cursor, days: dict, day: str, stage: Stage, markets: dict[str, str], reviewed: bool,
+) -> None:
+    from backfill_stock_market_indicators import (
+        _check_reviewed_quote_values,
+        prepare_indicator_rows,
+    )
+    from backfill_stock_money_flow import _check_reviewed_turnover, validate_money_flow_rows
+
+    items, source = backfill_file_rows(days, day, stage.name, markets)
+    if stage == STAGES[0]:
+        by_code = validate_money_flow_rows(day, markets, items)
+        if reviewed:
+            _check_reviewed_turnover(cursor, day, markets, by_code)
+    else:
+        rows = prepare_indicator_rows(day, markets, items, items, items, source=source)
+        if reviewed:
+            _check_reviewed_quote_values(cursor, day, rows)
+
+    # The workers create missing fact tables on first use. Never create them here.
+    table = f"stock_{stage.name}_daily"
+    cursor.execute("select to_regclass(%s) as relation", (f"fact.{table}",))
+    if cursor.fetchone()["relation"] is None:
+        return
+    require_dated_financial_fact_scope(day, table, cursor=cursor)
+    if stage == STAGES[0]:
+        # Paired funding must end with exactly the active keys, even on unreviewed
+        # days. An upsert can supply missing rows but cannot remove extra keys.
+        cursor.execute(
+            "select market, code from fact.stock_money_flow_daily where trade_date = %s::date",
+            (day,),
+        )
+        stored = cursor.fetchall()
+        keys = {(row["market"], row["code"]) for row in stored}
+        if len(keys) != len(stored) or not keys <= {(m, c) for c, m in markets.items()}:
+            raise RuntimeError(f"资金流事实范围与配对股票池不一致: trade_date={day}")
+
+
+def _check_input(identity: dict[str, str], days: dict) -> int:
+    results = {}
+    with _read_only_snapshot() as cursor:
+        eligible = set(eligible_active_trade_dates(
+            identity["start_date"], identity["end_date"], cursor=cursor,
+        ))
+        valid = eligible == set(days)
+        for day in sorted(days):
+            cursor.execute(
+                "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
+                (day,),
+            )
+            reviewed = cursor.fetchone() is not None
+            result: dict[str, object] = {"reviewed": reviewed, "expected": None}
+            results[day] = result
+            try:
+                markets = active_stock_universe(day, cursor=cursor)
+            except (ValueError, RuntimeError) as exc:
+                valid = False
+                for stage in STAGES:
+                    result[stage.name] = {
+                        "valid": False, "rows": len(days[day][stage.name]["rows"]),
+                        "error": str(exc),
+                    }
+                continue
+            result["expected"] = len(markets)
+            for stage in STAGES:
+                status: dict[str, object] = {
+                    "valid": True, "rows": len(days[day][stage.name]["rows"]),
+                }
+                result[stage.name] = status
+                try:
+                    _check_input_stage(cursor, days, day, stage, markets, reviewed)
+                except (ValueError, RuntimeError, ArithmeticError) as exc:
+                    valid = False
+                    status.update(valid=False, error=str(exc))
+
+    print(json.dumps({
+        "mode": "check_input", "batch_id": identity["batch_id"],
+        "input_sha256": identity["input_sha256"],
+        "read_only": True, "valid": valid, "dates": results,
+        "missing_dates": sorted(eligible - days.keys()),
+        "unexpected_dates": sorted(days.keys() - eligible),
+    }, sort_keys=True))
+    return 0 if valid else 1
 
 
 def _with_batch_lock(
@@ -679,6 +789,8 @@ def main() -> int:
             raise ValueError("pass --input-bundle and --input-sha256 together")
         if args.inspect and args.input_bundle is None:
             raise ValueError("--inspect requires a pinned --input-bundle and --input-sha256")
+        if args.check_input and args.input_bundle is None:
+            raise ValueError("--check-input requires a pinned --input-bundle and --input-sha256")
         days = None
         if args.input_bundle is not None:
             input_path = _file_path(args.input_bundle, resolve_leaf=False)
@@ -686,6 +798,8 @@ def main() -> int:
                 raise ValueError("stock backfill input must be distinct from the lock, receipt and worker state")
             days = read_backfill_file(input_path, args.input_sha256, args.start_date, args.end_date)
             identity["input_sha256"] = args.input_sha256
+            if args.check_input:
+                return _check_input(identity, days)
             environment[FILE_INPUT_ENV] = str(input_path)
             environment[FILE_INPUT_SHA256_ENV] = args.input_sha256
         else:

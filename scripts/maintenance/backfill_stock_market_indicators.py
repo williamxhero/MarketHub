@@ -136,7 +136,7 @@ def _ensure_table() -> None:
             raise RuntimeError("创建流通市值和换手率事实表失败")
 
 
-def _write_rows(
+def prepare_indicator_rows(
     trade_date: str,
     markets: dict[str, str],
     basic_items: list[dict[str, object]],
@@ -144,9 +144,7 @@ def _write_rows(
     market_value_items: list[dict[str, object]],
     *,
     source: str,
-    funded_file: tuple[list[dict[str, object]], str] | None = None,
-    funded_money_flow_digest: str | None = None,
-) -> int:
+) -> list[tuple]:
     from backfill_contracts import require_complete_rows
 
     expected_codes = set(markets)
@@ -173,7 +171,7 @@ def _write_rows(
                 f"市场指标股本关系无效: trade_date={trade_date} code={code} "
                 "expected 0 <= free_share <= float_share <= total_share"
             )
-    rows = [
+    return [
         (
             markets[code],
             code,
@@ -190,6 +188,22 @@ def _write_rows(
         )
         for code in codes
     ]
+
+
+def _write_rows(
+    trade_date: str,
+    markets: dict[str, str],
+    basic_items: list[dict[str, object]],
+    valuation_items: list[dict[str, object]],
+    market_value_items: list[dict[str, object]],
+    *,
+    source: str,
+    funded_file: tuple[list[dict[str, object]], str] | None = None,
+    funded_money_flow_digest: str | None = None,
+) -> int:
+    rows = prepare_indicator_rows(
+        trade_date, markets, basic_items, valuation_items, market_value_items, source=source,
+    )
     statement = """
         insert into fact.stock_market_indicators_daily (market, code, trade_date, turnover_rate, total_mv, float_mv, total_share, float_share, free_share, dv_ratio, dv_ttm, source)
         values (%s, %s, %s::date, %s, %s, %s, %s, %s, %s, %s, %s, %s)
