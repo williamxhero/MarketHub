@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import re
@@ -11,9 +12,6 @@ from psycopg import sql
 
 
 SCRIPT_ROOT = Path(__file__).resolve().parent
-MARKETHUB_ROOT = SCRIPT_ROOT.parents[1]
-WORKSPACE_ROOT = MARKETHUB_ROOT.parent
-RUNTIME_ROOT = Path(os.getenv("MARKETHUB_RUNTIME_ROOT", str(WORKSPACE_ROOT / "runtime"))).expanduser().resolve()
 
 
 BASE_SCHEMA_SQL = (
@@ -243,21 +241,39 @@ PRICE_BAND_STATUS_MIGRATION_SQL = (
 )
 
 
-def main() -> None:
-    _load_environment()
-    database_config = _database_config()
-    _ensure_database(database_config)
-    _ensure_extension(database_config)
-    _ensure_base_schema(database_config)
-    _ensure_daily_snapshot_index(database_config)
-    _ensure_quotemux_schema()
-    _ensure_dataset_version_vector(database_config)
-    _ensure_cache_version_trigger_migration(database_config)
-    print("数据库初始化完成")
+def main(phase: str | None = None) -> None:
+    # Only the unprivileged application phase (or the original all-in-one
+    # installer) may read the service's environment or import its packages.
+    if phase in (None, "application"):
+        if phase == "application" and getattr(os, "geteuid", lambda: -1)() == 0:
+            raise RuntimeError("application 阶段必须由非 root 服务账号执行")
+        _load_environment()
+    if phase != "application":
+        database_config = _database_config()
+        if phase is not None:
+            _validate_private_config(database_config)
+    if phase in (None, "prepare"):
+        if phase is None:
+            _ensure_database(database_config)
+        else:
+            _ensure_database(database_config, private=True)
+            _verify_application_login(database_config)
+        _ensure_extension(database_config)
+        _ensure_base_schema(database_config)
+        _ensure_daily_snapshot_index(database_config)
+    if phase in (None, "application"):
+        _ensure_quotemux_schema()
+    if phase in (None, "finalize"):
+        if phase == "finalize":
+            _verify_application_login(database_config)
+        _ensure_dataset_version_vector(database_config)
+        _ensure_cache_version_trigger_migration(database_config)
+    print("数据库初始化完成" if phase is None else f"数据库初始化阶段完成 {phase}")
 
 
 def _load_environment() -> None:
-    environment_path = Path(os.getenv("MARKETHUB_ENV_PATH", str(RUNTIME_ROOT / "env" / "markethub.env")))
+    runtime = Path(os.getenv("MARKETHUB_RUNTIME_ROOT", str(SCRIPT_ROOT.parents[2] / "runtime"))).expanduser().resolve()
+    environment_path = Path(os.getenv("MARKETHUB_ENV_PATH", str(runtime / "env" / "markethub.env")))
     if not environment_path.is_file():
         return
     for raw_line in environment_path.read_text(encoding="utf-8").splitlines():
@@ -284,6 +300,27 @@ def _database_config() -> dict[str, str]:
     return values
 
 
+def _validate_private_config(values: dict[str, str]) -> None:
+    for key in ("HOST", "PORT", "NAME", "USER", "PASSWORD"):
+        if not os.getenv("MARKETHUB_DB_" + key):
+            raise RuntimeError(f"管理员阶段缺少 MARKETHUB_DB_{key}")
+    if max(len(values["user"]), len(values["dbname"])) > 63:
+        raise RuntimeError("数据库名和账号最长为 63 个字符")
+    user = values["user"].lower()
+    if user in {"postgres", "admin", os.getenv("MARKETHUB_DB_ADMIN_USER", "").lower()} or user.startswith("pg_"):
+        raise RuntimeError("应用数据库账号不能是管理员或系统角色")
+    if values["dbname"].lower() in {"postgres", "template0", "template1"}:
+        raise RuntimeError("应用数据库不能是系统数据库")
+    _validate_port(values["port"])
+    if "MARKETHUB_DB_ADMIN_PORT" in os.environ:
+        _validate_port(os.environ["MARKETHUB_DB_ADMIN_PORT"])
+
+
+def _validate_port(port: str) -> None:
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise RuntimeError("数据库端口必须在 1 到 65535 之间")
+
+
 def _admin_config(database_config: dict[str, str]) -> dict[str, str]:
     return {
         "host": os.getenv("MARKETHUB_DB_ADMIN_HOST", database_config["host"]),
@@ -306,7 +343,28 @@ def _connect(config: dict[str, str]) -> psycopg.Connection:
     )
 
 
-def _ensure_database(database_config: dict[str, str]) -> None:
+_ROLE_QUERY = """
+    select rolsuper or rolcreaterole or rolreplication or rolbypassrls
+    from pg_catalog.pg_roles where rolname = %s
+"""
+
+
+def _application_role_exists(connection: psycopg.Connection, user: str) -> bool:
+    row = connection.execute(_ROLE_QUERY, (user,)).fetchone()
+    if row and row[0]:
+        raise RuntimeError("应用数据库账号不能是特权角色")
+    return row is not None
+
+
+def _verify_application_login(database_config: dict[str, str]) -> None:
+    # A successful admin command is not proof the application can log in.
+    # Reauthenticate before any fallback can alter the selected database.
+    with _connect(database_config) as connection:
+        if not _application_role_exists(connection, database_config["user"]):
+            raise RuntimeError("应用数据库账号不存在")
+
+
+def _ensure_database(database_config: dict[str, str], *, private: bool = False) -> None:
     try:
         with _connect(database_config):
             return
@@ -316,8 +374,12 @@ def _ensure_database(database_config: dict[str, str]) -> None:
     try:
         with _connect(admin_config) as connection:
             with connection.cursor() as cursor:
-                cursor.execute("select 1 from pg_roles where rolname = %s", (database_config["user"],))
-                if cursor.fetchone() is None:
+                if private:
+                    role_exists = _application_role_exists(connection, database_config["user"])
+                else:
+                    cursor.execute("select 1 from pg_roles where rolname = %s", (database_config["user"],))
+                    role_exists = cursor.fetchone() is not None
+                if not role_exists:
                     cursor.execute(
                         sql.SQL("create role {} login password {}").format(
                             sql.Identifier(database_config["user"]),
@@ -326,6 +388,8 @@ def _ensure_database(database_config: dict[str, str]) -> None:
                     )
                 cursor.execute("select 1 from pg_database where datname = %s", (database_config["dbname"],))
                 if cursor.fetchone() is None:
+                    if private and role_exists:
+                        _verify_application_login({**database_config, "dbname": admin_config["dbname"]})
                     cursor.execute(
                         sql.SQL("create database {} owner {}").format(
                             sql.Identifier(database_config["dbname"]),
@@ -333,7 +397,7 @@ def _ensure_database(database_config: dict[str, str]) -> None:
                         )
                     )
     except psycopg.Error as exc:
-        if _create_database_with_local_postgres_user(database_config):
+        if _create_database_with_local_postgres_user(database_config, private=private):
             return
         raise RuntimeError(
             "无法创建或确认 MarketHub 数据库。安装 AI 应先在目标机器安装 PostgreSQL/TimescaleDB，"
@@ -341,38 +405,55 @@ def _ensure_database(database_config: dict[str, str]) -> None:
         ) from exc
 
 
-def _create_database_with_local_postgres_user(database_config: dict[str, str]) -> bool:
-    if database_config["host"] not in ("", "127.0.0.1", "localhost", "::1"):
-        return False
+def _create_database_with_local_postgres_user(database_config: dict[str, str], *, private: bool = False) -> bool:
+    # Do not reset an existing login after an authentication error. Pass the
+    # password as data, never psql command text, a dollar-quoted body or argv.
+    # \gexec sends the formatted DDL directly to PostgreSQL, outside a
+    # transaction (required by CREATE DATABASE).
+    role = sql.Literal(database_config["user"])
+    if private:
+        # Prove ownership of an existing login before creating a missing DB
+        # for it. A bad password is not authority to repair someone else's DB.
+        probe = sql.SQL("select 1 from pg_catalog.pg_roles where rolname = {};").format(role)
+        status = _postgres_output(database_config, probe.as_string(), database="postgres")
+        if status not in (b"", b"1"):
+            return False
+        if status == b"1":
+            _verify_application_login({**database_config, "dbname": "postgres"})
+    create = sql.SQL(r"""
+        select pg_catalog.format('create role %I login password %L', {role},
+            pg_catalog.convert_from(pg_catalog.decode({password}, 'hex'), 'UTF8'))
+        where not exists (select 1 from pg_catalog.pg_roles where rolname = {role})
+        \gexec
+        select pg_catalog.format('create database %I owner %I', {database}, {role})
+        where not exists (select 1 from pg_catalog.pg_database where datname = {database})
+        \gexec
+    """).format(
+        role=role,
+        database=sql.Literal(database_config["dbname"]),
+        password=sql.Literal(database_config["password"].encode("utf-8").hex()),
+    ).as_string()
+    return _run_as_postgres(database_config, create, database="postgres")
+
+
+def _run_as_postgres(config: dict[str, str], statement: str, *, database: str | None = None) -> bool:
+    return _postgres_output(config, statement, database=database) is not None
+
+
+def _postgres_output(config: dict[str, str], statement: str, *, database: str | None = None) -> bytes | None:
+    if config["host"] not in ("", "127.0.0.1", "localhost", "::1"):
+        return None
     psql = shutil.which("psql")
     sudo = shutil.which("sudo")
     if os.name == "nt" or psql is None or sudo is None:
-        return False
-    user_name = database_config["user"]
-    database_name = database_config["dbname"]
-    database_port = database_config["port"]
-    password = database_config["password"].replace("'", "''")
-    role_sql = (
-        "do $$ begin "
-        f"if exists (select 1 from pg_roles where rolname = '{user_name}') then "
-        f"alter role {user_name} login password '{password}'; "
-        "else "
-        f"create role {user_name} login password '{password}'; "
-        "end if; end $$"
+        return None
+    # The postgres account must not need access to the private installer tree.
+    result = subprocess.run(
+        [sudo, "-n", "-u", "postgres", psql, "-X", "-w", "-qAt", "-p", config["port"],
+         "-v", "ON_ERROR_STOP=1", "-d", database or config["dbname"], "-f", "-"],
+        input=statement.encode("utf-8"), capture_output=True,
     )
-    if _run_as_postgres(psql, ("-p", database_port, "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c", role_sql)) != 0:
-        return False
-    exists_sql = f"select 1 from pg_database where datname = '{database_name}'"
-    result = subprocess.run([sudo, "-n", "-u", "postgres", psql, "-p", database_port, "-tAc", exists_sql], capture_output=True, text=True)
-    if result.returncode != 0:
-        return False
-    if result.stdout.strip() == "1":
-        return True
-    return _run_as_postgres(psql, ("-p", database_port, "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-c", f"create database {database_name} owner {user_name}")) == 0
-
-
-def _run_as_postgres(psql: str, arguments: tuple[str, ...]) -> int:
-    return subprocess.run(["sudo", "-n", "-u", "postgres", psql, *arguments], capture_output=True, text=True).returncode
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
 def _ensure_extension(database_config: dict[str, str]) -> None:
@@ -402,41 +483,9 @@ def _ensure_extension(database_config: dict[str, str]) -> None:
 
 
 def _ensure_extension_with_local_postgres_user(database_config: dict[str, str]) -> bool:
-    if database_config["host"] not in ("", "127.0.0.1", "localhost", "::1"):
-        return False
-    psql = shutil.which("psql")
-    sudo = shutil.which("sudo")
-    if os.name == "nt" or psql is None or sudo is None:
-        return False
-    if _run_as_postgres(
-        psql,
-        (
-            "-X",
-            "-p",
-            database_config["port"],
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-d",
-            database_config["dbname"],
-            "-c",
-            "create extension if not exists timescaledb",
-        ),
-    ) != 0:
-        return False
-    return _run_as_postgres(
-        psql,
-        (
-            "-X",
-            "-p",
-            database_config["port"],
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-d",
-            database_config["dbname"],
-            "-c",
-            "alter extension timescaledb update",
-        ),
-    ) == 0
+    return _run_as_postgres(database_config, "create extension if not exists timescaledb;") and (
+        _run_as_postgres(database_config, "alter extension timescaledb update;")
+    )
 
 
 def _ensure_base_schema(database_config: dict[str, str]) -> None:
@@ -528,14 +577,7 @@ def _ensure_cache_version_trigger_migration_with_admin(database_config: dict[str
             return True
         except psycopg.Error:
             pass
-    if database_config["host"] not in ("", "127.0.0.1", "localhost", "::1"):
-        return False
-    psql = shutil.which("psql")
-    sudo = shutil.which("sudo")
-    if os.name == "nt" or psql is None or sudo is None:
-        return False
-    common = ("-X", "-p", database_config["port"], "-v", "ON_ERROR_STOP=1", "-d", database_config["dbname"])
-    return _run_as_postgres(psql, (*common, "-f", str(SCRIPT_ROOT / "remove-cache-version-triggers.sql"))) == 0
+    return _run_as_postgres(database_config, migration_sql)
 
 
 def _dataset_vector_grants(database_user: str) -> str:
@@ -563,17 +605,10 @@ def _ensure_dataset_version_vector_with_admin(database_config: dict[str, str], m
             return True
         except psycopg.Error:
             pass
-    if database_config["host"] not in ("", "127.0.0.1", "localhost", "::1"):
-        return False
-    psql = shutil.which("psql")
-    sudo = shutil.which("sudo")
-    if os.name == "nt" or psql is None or sudo is None:
-        return False
-    common = ("-X", "-p", database_config["port"], "-v", "ON_ERROR_STOP=1", "-d", database_config["dbname"])
-    if _run_as_postgres(psql, (*common, "-f", str(SCRIPT_ROOT / "dataset-version-vector.sql"))) != 0:
-        return False
-    return _run_as_postgres(psql, (*common, "-c", grants)) == 0
+    return _run_as_postgres(database_config, migration_sql) and _run_as_postgres(database_config, grants)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="初始化 MarketHub 数据库")
+    parser.add_argument("--phase", choices=("prepare", "application", "finalize"))
+    main(parser.parse_args().phase)
