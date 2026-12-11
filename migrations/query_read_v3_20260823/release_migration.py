@@ -12,7 +12,8 @@ import psycopg
 from psycopg.rows import dict_row
 
 from services.daily_coverage_read_model import build_current_stock_daily_coverage
-from services.minute_coverage_read_model import build_stock_1m_daily_coverage
+from services.dataset_versions import dataset_version_from_state
+from services.minute_coverage_read_model import build_stock_1m_daily_coverage, inspect_stock_1m_daily_coverage
 
 
 MIGRATION_ID = "markethub-query-read-v3-20260823"
@@ -35,7 +36,7 @@ def preflight() -> dict[str, object]:
     with _connect() as connection:
         rows = connection.execute(
             "select name,to_regclass(name) is not null present from unnest(%s::text[]) name order by name",
-            (["fact.stock_daily_1d", "fact.stock_bar_1m", "ref.stock", "ref.trade_calendar"],),
+            (["fact.stock_daily_1d", "fact.stock_bar_1m", "fact.stock_suspension_history", "ref.stock", "ref.trade_calendar"],),
         ).fetchall()
         extension = connection.execute("select extversion from pg_extension where extname='timescaledb'").fetchone()
     missing_tables = [str(row["name"]) for row in rows if not bool(row["present"])]
@@ -57,36 +58,65 @@ def apply(start: date | None = None, end: date | None = None) -> dict[str, objec
             "then rerun this idempotent migration"
         )
     result["stock_1m_coverage"] = build_stock_1m_daily_coverage(start, end)
+    if not result["stock_1m_coverage"]["complete"]:
+        raise RuntimeError("stock 1m coverage is incomplete; repair the gaps before retrying this migration")
     result["verified"] = verify()
     return result
 
 
+def _current_builds(connection: psycopg.Connection[Any]) -> tuple[dict[str, dict[str, Any]], int]:
+    versions = connection.execute("select dataset_id,baseline_id,generation from audit.dataset_version_state").fetchall()
+    current = {
+        row["dataset_id"]: dataset_version_from_state(row["dataset_id"], row["baseline_id"], row["generation"])
+        for row in versions
+    }
+    states = connection.execute(
+        "select dataset_id,dataset_version,status,source_generation,coverage_ready,complete,row_count,checksum_sha256 from readmodel.dataset_build_state "
+        "where dataset_id in ('stock_daily_1d','stock_bar_1m') and dataset_version=any(%s::text[])",
+        (list(current.values()),),
+    ).fetchall()
+    latest = {row["dataset_id"]: dict(row) for row in states if current.get(row["dataset_id"]) == row["dataset_version"] and row["dataset_version"]}
+    required = {"stock_daily_1d", "stock_bar_1m"}
+    generations = {row["dataset_id"]: row["generation"] for row in versions}
+    allowed = {"stock_daily_1d": {"ready", "parquet_pending", "online"}, "stock_bar_1m": {"ready", "online"}}
+    if set(latest) != required or not all(
+        row["status"] in allowed[key] and row["source_generation"] == generations[key]
+        and row["coverage_ready"] and row["complete"] and row["row_count"] > 0
+        for key, row in latest.items()
+    ):
+        raise RuntimeError(f"readmodel state incomplete: {latest}")
+    if len(versions) < 8:
+        raise RuntimeError(f"dataset version registry incomplete: {len(versions)}")
+    return latest, len(versions)
+
+
 def verify() -> dict[str, object]:
     with _connect() as connection:
-        states = connection.execute(
-            "select dataset_id,dataset_version,status,coverage_ready,complete,row_count,checksum_sha256 from readmodel.dataset_build_state "
-            "where dataset_id in ('stock_daily_1d','stock_bar_1m') order by updated_at_utc desc",
-        ).fetchall()
-        latest: dict[str, dict[str, object]] = {}
-        for row in states:
-            latest.setdefault(str(row["dataset_id"]), dict(row))
-        versions = connection.execute("select dataset_id,generation from audit.dataset_version_state order by dataset_id").fetchall()
+        connection.execute("set transaction isolation level repeatable read")
+        latest, dataset_count = _current_builds(connection)
+        minute = inspect_stock_1m_daily_coverage(connection)
+        recorded = latest["stock_bar_1m"]
+        if (not minute["complete"] or recorded["checksum_sha256"] != minute["checksum_sha256"]
+                or recorded["row_count"] != minute["groups"]):
+            raise RuntimeError(f"stock 1m coverage differs from the current build: {minute}")
         samples = connection.execute(
             "select coverage.market,coverage.code,coverage.trade_date,coverage.row_count,actual.actual_rows "
-            "from readmodel.stock_bar_1m_daily_coverage coverage cross join lateral ("
+            "from (select market,code,trade_date,row_count from readmodel.stock_bar_1m_daily_coverage "
+            "order by trade_date desc,code,market limit 20) coverage cross join lateral ("
             "select count(*)::int actual_rows from fact.stock_bar_1m bars where bars.market=coverage.market and bars.code=coverage.code "
             "and bars.bar_time>=coverage.trade_date::timestamp and bars.bar_time<coverage.trade_date::timestamp+interval '1 day') actual "
-            "order by coverage.trade_date desc,coverage.code limit 20",
+            "order by coverage.trade_date desc,coverage.code,coverage.market",
         ).fetchall()
-    required = {"stock_daily_1d", "stock_bar_1m"}
-    if set(latest) != required or not all(bool(row["coverage_ready"]) and bool(row["complete"]) for row in latest.values()):
-        raise RuntimeError(f"readmodel state incomplete: {latest}")
     mismatches = [dict(row) for row in samples if int(row["row_count"]) != int(row["actual_rows"])]
     if mismatches:
         raise RuntimeError(f"stock 1m coverage mismatch: {mismatches}")
-    if len(versions) < 8:
-        raise RuntimeError(f"dataset version registry incomplete: {len(versions)}")
-    return {"migration_id": MIGRATION_ID, "ready": True, "states": latest, "dataset_count": len(versions), "minute_samples": len(samples), "minute_mismatches": mismatches}
+    # Verify the scanned versions still identify the current publications.
+    with _connect() as connection:
+        connection.execute("set transaction isolation level repeatable read")
+        confirmed, _ = _current_builds(connection)
+    if confirmed != latest:
+        raise RuntimeError("readmodel state changed during verification")
+    return {"migration_id": MIGRATION_ID, "ready": True, "states": latest, "dataset_count": dataset_count, "minute_samples": len(samples), "minute_mismatches": mismatches}
 
 
 def main() -> int:
