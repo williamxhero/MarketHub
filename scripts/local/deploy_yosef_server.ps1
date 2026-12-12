@@ -29,6 +29,7 @@ param(
     [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
     [ValidatePattern('^[0-9a-f]{64}$')][string]$PreparedReleaseArchiveSha256 = "",
     [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][switch]$ReviewDatedStockCatalogRelease,
+    [Parameter(ParameterSetName = "DatedCatalogReview")][switch]$FormalDatedRecovery,
     [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
     [ValidatePattern('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')][string]$DatedCatalogTargetTradeDate,
     [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][string]$DatedCatalogApproval,
@@ -55,13 +56,20 @@ function Invoke-NativeCommand {
 }
 
 function Get-PinnedCommit {
-    param([Parameter(Mandatory = $true)][string]$RepositoryPath)
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryPath,
+        [string[]]$GitOptions = @()
+    )
 
-    $trackedChanges = @((& git -C $RepositoryPath status --porcelain=v1) | Where-Object { $_ -notmatch '^\?\?' })
+    $status = & git @GitOptions -C $RepositoryPath status --porcelain=v1
+    if ($GitOptions.Count -gt 0 -and $LASTEXITCODE -ne 0) {
+        throw "Dated release review could not verify Git status: $RepositoryPath"
+    }
+    $trackedChanges = @($status | Where-Object { $_ -notmatch '^\?\?' })
     if ($trackedChanges.Count -ne 0) {
         throw "部署输入仓库不能有已跟踪的未提交改动: $RepositoryPath"
     }
-    $commit = ((& git -C $RepositoryPath rev-parse HEAD) -replace "`0", "").Trim()
+    $commit = ((& git @GitOptions -C $RepositoryPath rev-parse HEAD) -replace "`0", "").Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') {
         throw "无法固定部署输入 commit: $RepositoryPath"
     }
@@ -205,9 +213,15 @@ if ($isDatedReview) {
 elseif ($preparedArchivePath) {
     $temporaryRoot = Split-Path -LiteralPath $preparedArchivePath
 }
-$marketHubCommit = Get-PinnedCommit $marketHubRoot
-$quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot
-$quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot
+$gitReviewOptions = @()
+if ($isDatedReview) {
+    # Use actual local commit objects. Git otherwise accepts replacement refs and
+    # can fetch missing promisor objects even during a read-only archive operation.
+    $gitReviewOptions = @("--no-lazy-fetch", "--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false")
+}
+$marketHubCommit = Get-PinnedCommit $marketHubRoot -GitOptions $gitReviewOptions
+$quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot -GitOptions $gitReviewOptions
+$quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot -GitOptions $gitReviewOptions
 $stagingRoot = Join-Path $temporaryRoot "$releaseName-source-$([guid]::NewGuid().ToString('N'))"
 $stagingRoot = (New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop).FullName
 $archiveSnapshotPath = ""
@@ -224,7 +238,10 @@ try {
         @{ Path = $quoteMuxPackagesRoot; Commit = $quoteMuxPackagesCommit; Name = "QuoteMux_Packages" }
     )) {
         $sourceArchive = Join-Path $stagingRoot ("$($source.Name).tar")
-        Invoke-NativeCommand -FilePath "git" -Arguments @("-C", $source.Path, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", "--prefix=$($source.Name)/", "--output=$sourceArchive", $source.Commit)
+        Invoke-NativeCommand -FilePath "git" -Arguments ($gitReviewOptions + @(
+            "-C", $source.Path, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar",
+            "--prefix=$($source.Name)/", "--output=$sourceArchive", $source.Commit
+        ))
         Invoke-NativeCommand -FilePath "tar.exe" -Arguments @("-xf", $sourceArchive, "-C", $stagingRoot)
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $sourceArchive -Force
     }
@@ -300,9 +317,10 @@ try {
         )
     }
     if ($isDatedReview) {
+        $reviewProfile = if ($FormalDatedRecovery) { "--review-formal-dated-recovery" } else { "--review-dated-rehearsal" }
         $reviewArgs = @(
             "-I", "-B", (Join-Path $stagingRoot "MarketHub/migrations/stock_catalog_authority_v2/lifecycle_review.py"),
-            "--review-dated-rehearsal", "--target-trade-date", $DatedCatalogTargetTradeDate,
+            $reviewProfile, "--target-trade-date", $DatedCatalogTargetTradeDate,
             "--approval-sha256", $DatedCatalogApprovalSha256.ToLowerInvariant(),
             "--release-approval-sha256", $DatedCatalogReleaseApprovalSha256.ToLowerInvariant(),
             "--release-archive", $archivePath
@@ -312,7 +330,8 @@ try {
         }
         $reviewOutput = & python @reviewArgs
         $reviewExit = $LASTEXITCODE
-        $review = ($reviewOutput -join "`n") | ConvertFrom-Json
+        $reviewJson = $reviewOutput -join "`n"
+        $review = $reviewJson | ConvertFrom-Json
         if ($reviewExit -ne 0 -or $review.decision -cne "evidence-verified" -or
             $review.production_admission -ne $false -or -not $review.ordinary_facts_review) {
             $reasons = $review.blockers | ForEach-Object { $_.reason }
@@ -340,30 +359,13 @@ try {
                 throw "Dated release approval differs from the pinned Git commit: $($inputCommit.Key)"
             }
         }
-        $datedReviewReceipt = [ordered]@{
-            format = "markethub-dated-stock-catalog-release-review-v1"
-            decision = "dated-release-verified"
-            target_trade_date = $review.target_trade_date
-            cutoff = $review.cutoff
-            archive_sha256 = $approvedRelease.archive_sha256
-            approval_sha256 = $review.approval_sha256
-            release_approval_sha256 = $approvedRelease.release_approval_sha256
-            release_receipt_sha256 = $approvedRelease.release_receipt_sha256
-            runtime_replay_sha256 = $approvedRelease.runtime_replay_sha256
-            ordinary_facts_review_sha256 = $approvedRelease.ordinary_facts_review_sha256
-            release_inputs = $releaseInputs
-            membership_sha256 = $review.membership_sha256
-            roster_sha256 = $review.ordinary_facts_review.roster_sha256
-            markets = [ordered]@{
-                SHSE = $review.markets.SHSE.counts
-                SZSE = $review.markets.SZSE.counts
-            }
-            scope_counts = $review.ordinary_facts_review.scope_counts
-            unpriced_listed_security_count = @($review.ordinary_facts_review.unpriced_listed_securities).Count
-            production_admission = $false
-        }
-        if ($catalogOriginalsSha256) {
-            $datedReviewReceipt["catalog_source_provenance_sha256"] = $catalogOriginalsSha256
+        if ($FormalDatedRecovery -and (
+            $review.formal_dated_recovery_reviewed -isnot [bool] -or -not $review.formal_dated_recovery_reviewed -or
+            $review.production_admission -isnot [bool] -or
+            $approvedRelease.ordinary_recovery_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+            $approvedRelease.ordinary_adjustment_basis_sha256 -cnotmatch '^[0-9a-f]{64}$'
+        )) {
+            throw "Dated stock catalog release review is missing formal recovery evidence"
         }
     }
     else {
@@ -384,6 +386,36 @@ finally {
 }
 
 if ($isDatedReview) {
+    if ($FormalDatedRecovery) {
+        # Recovery checks the review itself. Keep the verifier's JSON intact.
+        $reviewJson
+        return
+    }
+    $datedReviewReceipt = [ordered]@{
+        format = "markethub-dated-stock-catalog-release-review-v1"
+        decision = "dated-release-verified"
+        target_trade_date = $review.target_trade_date
+        cutoff = $review.cutoff
+        archive_sha256 = $approvedRelease.archive_sha256
+        approval_sha256 = $review.approval_sha256
+        release_approval_sha256 = $approvedRelease.release_approval_sha256
+        release_receipt_sha256 = $approvedRelease.release_receipt_sha256
+        runtime_replay_sha256 = $approvedRelease.runtime_replay_sha256
+        ordinary_facts_review_sha256 = $approvedRelease.ordinary_facts_review_sha256
+        release_inputs = $releaseInputs
+        membership_sha256 = $review.membership_sha256
+        roster_sha256 = $review.ordinary_facts_review.roster_sha256
+        markets = [ordered]@{
+            SHSE = $review.markets.SHSE.counts
+            SZSE = $review.markets.SZSE.counts
+        }
+        scope_counts = $review.ordinary_facts_review.scope_counts
+        unpriced_listed_security_count = @($review.ordinary_facts_review.unpriced_listed_securities).Count
+        production_admission = $false
+    }
+    if ($catalogOriginalsSha256) {
+        $datedReviewReceipt["catalog_source_provenance_sha256"] = $catalogOriginalsSha256
+    }
     $datedReviewReceipt | ConvertTo-Json -Depth 4 -Compress
     return
 }
