@@ -1,15 +1,22 @@
 """Verify the independent source review for the formal dated stock backfill."""
 
+import csv
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from gzip import GzipFile
 from hashlib import file_digest, sha256
+from io import BytesIO, StringIO
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
+from zlib import error as ZlibError
 
 from backfill_contracts import (
     MARKET_SCOPE,
+    MAX_FILE_INPUT_BYTES,
     MONEY_FLOW_FIELDS,
     active_stock_universe,
     require_non_tushare_source_package,
@@ -22,12 +29,23 @@ APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
 # MarketHub #41 records the ordinary SH/SZ traded roster for this exact recovery.
 TARGET_STOCK_UNIVERSE_SHA256 = "f46a35f56e840f2855a544fe9bd02db28215c5d7de6f4d190dbacf351f865cf3"
-APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v1"
+APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v2"
+ORIGINAL_INDEX_FORMAT = "markethub-stock-backfill-originals-index-v1"
 APPROVAL_PATH_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL"
 APPROVAL_PIN_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL_SHA256"
 APPROVAL_RAW_ENV = "MARKETHUB_BACKFILL_SOURCE_RAW_DIRECTORY"
 MAX_APPROVAL_BYTES = 1024 * 1024
+MAX_ORIGINAL_INDEX_BYTES = 32 * 1024 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}")
+CSV_JSON_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+JSON_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
+VENUE_NAMES = {
+    "SHSE": {"SH", "SHSE", "SSE", "XSHG", "SHANGHAI", "上海", "沪", "沪市", "上交所", "上海证券交易所"},
+    "SZSE": {"SZ", "SZSE", "XSHE", "SHENZHEN", "深圳", "深", "深市", "深交所", "深圳证券交易所"},
+}
+MARKET_COLUMNS = {"market", "exchange", "venue"}
+DATE_COLUMNS = {"trade_date", "tradeDate", "trading_date"}
+CODE_COLUMNS = {"code", "symbol", "ticker", "stock_code", "stockCode", "security_code", "sec_code", "ts_code"}
 STAGE_UNITS = {
     "money_flow": dict.fromkeys(MONEY_FLOW_FIELDS, "yuan"),
     "market_indicators": {
@@ -63,7 +81,22 @@ def _has_fields(value: object, fields: set[str]) -> bool:
 
 
 def _reject_constant(constant: str) -> None:
-    raise ValueError(f"invalid JSON constant in source approval: {constant}")
+    raise ValueError(f"invalid JSON constant in source evidence: {constant}")
+
+
+def _json(data: bytes) -> object:
+    try:
+        return json.loads(
+            data, object_pairs_hook=unique_json_keys, parse_constant=_reject_constant, parse_float=Decimal,
+        )
+    except InvalidOperation as exc:
+        raise ValueError("original JSON contains an invalid numeric value") from exc
+
+
+def _canonical_sha256(value: object) -> str:
+    return sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    ).encode("ascii")).hexdigest()
 
 
 def _read_approval(path: Path, pin: str) -> dict:
@@ -75,16 +108,17 @@ def _read_approval(path: Path, pin: str) -> dict:
         data = stream.read(MAX_APPROVAL_BYTES + 1)
     if len(data) > MAX_APPROVAL_BYTES or sha256(data).hexdigest() != pin:
         raise ValueError("stock backfill source approval size or SHA-256 disagrees")
-    return json.loads(data, object_pairs_hook=unique_json_keys, parse_constant=_reject_constant)
+    return _json(data)
 
 
 def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -> dict[str, int]:
-    expected = {"provider", "raw_sha256", "raw_objects", "effective_trade_date", "source_published_at",
+    expected = {"provider", "raw_sha256", "raw_objects", "original_index_sha256",
+                "effective_trade_date", "source_published_at",
                 "license_or_entitlement", "normalization", "fields"}
     if not _has_fields(review, expected):
         raise ValueError(f"invalid source approval stage: {stage}")
     if (review["effective_trade_date"] != TARGET_TRADE_DATE or review["provider"] != entry["provider"]
-            or review["raw_sha256"] != entry["raw_sha256"]
+            or review["raw_sha256"] != entry["raw_sha256"] or not _digest(review["original_index_sha256"])
             or not all(_text(review[key]) for key in ("license_or_entitlement", "normalization"))):
         raise ValueError(f"source approval does not match the dated input provenance: {stage}")
     require_non_tushare_source_package(review["provider"])
@@ -122,19 +156,253 @@ def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -
     return result
 
 
-def _require_raw_objects(directory: Path, objects: dict[str, int]) -> None:
-    if not directory.is_absolute():
-        raise ValueError("stock backfill raw evidence directory must be absolute")
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+def _open_evidence(directory_fd: int, name: str):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    return os.fdopen(fd, "rb")
+
+
+def _read_evidence(
+    directory_fd: int, name: str, pin: str, limit: int, *, size: int | None = None,
+) -> bytes:
+    with _open_evidence(directory_fd, name) as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                or (size is not None and info.st_size != size)):
+            raise ValueError(f"stock backfill originals evidence has an invalid size or type: {name}")
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size or sha256(data).hexdigest() != pin:
+        raise ValueError(f"stock backfill originals evidence size or SHA-256 disagrees: {name}")
+    return data
+
+
+def _require_raw_objects(directory_fd: int, objects: dict[str, int]) -> None:
+    for pin, size in objects.items():
+        with _open_evidence(directory_fd, f"{pin}.raw") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_size != size
+                    or file_digest(stream, "sha256").hexdigest() != pin):
+                raise ValueError(f"approved stock backfill raw evidence size or SHA-256 disagrees: {pin}")
+
+
+def _pointer_tokens(location: object) -> tuple[str, ...]:
+    if not isinstance(location, str):
+        raise ValueError("an original JSON locator must be a JSON Pointer string")
+    if not location:
+        return ()
+    if not location.startswith("/") or re.search(r"~(?![01])", location):
+        raise ValueError("invalid original JSON Pointer")
+    return tuple(token.replace("~1", "/").replace("~0", "~") for token in location[1:].split("/"))
+
+
+def _follow_pointer(document: object, tokens: tuple[str, ...]) -> object:
+    for token in tokens:
+        if isinstance(document, dict) and token in document:
+            document = document[token]
+        elif isinstance(document, list) and JSON_ARRAY_INDEX.fullmatch(token):
+            position = int(token)
+            if position >= len(document):
+                raise ValueError("original JSON Pointer position is absent")
+            document = document[position]
+        else:
+            raise ValueError("original JSON Pointer member is absent")
+    return document
+
+
+def _read_csv_records(payload: bytes) -> list[dict[str, str]]:
+    reader = csv.reader(StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
     try:
-        for pin, size in objects.items():
-            raw = os.open(f"{pin}.raw", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-            with os.fdopen(raw, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_size != size or file_digest(stream, "sha256").hexdigest() != pin:
-                    raise ValueError(f"approved stock backfill raw evidence size or SHA-256 disagrees: {pin}")
-    finally:
-        os.close(fd)
+        headers = next(reader, [])
+        if not headers or any(not _text(header) for header in headers) or len(set(headers)) != len(headers):
+            raise ValueError("original CSV requires unique nonempty headers")
+        rows = []
+        for values in reader:
+            if len(values) != len(headers):
+                raise ValueError("original CSV record width differs from its headers")
+            rows.append(dict(zip(headers, values, strict=True)))
+    except csv.Error as exc:
+        raise ValueError("malformed original CSV") from exc
+    return rows
+
+
+def _date_matches(value: object) -> bool:
+    if type(value) is int:
+        return str(value) == APPROVED_DAY
+    if not isinstance(value, str):
+        return False
+    return value.strip() in (
+        APPROVED_DAY, TARGET_TRADE_DATE, f"{TARGET_TRADE_DATE} 00:00:00", f"{TARGET_TRADE_DATE}T00:00:00",
+    )
+
+
+def _code_matches(value: object, code: str, market: str) -> bool:
+    if type(value) is int:
+        return f"{value:06d}" == code
+    if not isinstance(value, str):
+        return False
+    token = value.strip().upper()
+    return token == code or any(
+        token in (venue + code, f"{venue}.{code}", f"{code}.{venue}") for venue in VENUE_NAMES[market]
+    )
+
+
+def _market_matches(value: object, market: str) -> bool:
+    return isinstance(value, str) and value.strip().upper() in VENUE_NAMES[market]
+
+
+def _populated(value: object) -> bool:
+    return value is not None and (not isinstance(value, str) or bool(value.strip()))
+
+
+def _source_number(value: object) -> bool:
+    if type(value) is int:
+        return True
+    if isinstance(value, Decimal):
+        return value.is_finite()
+    if not isinstance(value, str) or not CSV_JSON_NUMBER.fullmatch(value.strip()):
+        return False
+    try:
+        return Decimal(value.strip()).is_finite()
+    except InvalidOperation:
+        return False
+
+
+def _unpack_original(payload: bytes) -> bytes:
+    if not payload.startswith(b"\x1f\x8b"):
+        return payload
+    try:
+        with GzipFile(fileobj=BytesIO(payload), mode="rb") as compressed:
+            data = compressed.read(MAX_FILE_INPUT_BYTES + 1)
+    except (EOFError, OSError, ZlibError) as exc:
+        raise ValueError("stock backfill gzip original is malformed or incomplete") from exc
+    if len(data) > MAX_FILE_INPUT_BYTES:
+        raise ValueError("decompressed stock backfill original exceeds the size limit")
+    return data
+
+
+def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tuple[dict, object, tuple[str, ...] | None]:
+    row_date_fields = {"format", "code_field", "date_field"}
+    file_date_fields = {"format", "code_field", "date_pointer"}
+    if not isinstance(spec, dict) or not _text(spec.get("code_field")):
+        raise ValueError(f"invalid stock backfill originals object declaration: {pin}")
+    market_column = spec.get("market_field")
+    if "market_field" in spec and (not _text(market_column) or market_column in (
+        spec["code_field"], spec.get("date_field"),
+    )):
+        raise ValueError(f"invalid stock backfill original market column: {pin}")
+    columns = spec.keys() - {"market_field"}
+    format_name = spec.get("format")
+    if (format_name in ("json", "csv") and columns == row_date_fields
+            and _text(spec["date_field"]) and spec["code_field"] != spec["date_field"]):
+        date_pointer = None
+    elif format_name == "json" and columns == file_date_fields:
+        date_pointer = _pointer_tokens(spec["date_pointer"])
+    else:
+        raise ValueError(f"invalid stock backfill originals object schema: {pin}")
+    payload = _unpack_original(_read_evidence(directory_fd, f"{pin}.raw", pin, MAX_FILE_INPUT_BYTES, size=size))
+    document = _json(payload) if format_name == "json" else _read_csv_records(payload)
+    if date_pointer is not None and not _date_matches(_follow_pointer(document, date_pointer)):
+        raise ValueError(f"original stock backfill file date differs from the target: {pin}")
+    return spec, document, date_pointer
+
+
+def _source_cell(reference: object, originals: dict, code: str, market: str) -> tuple:
+    if (not _has_fields(reference, {"raw_sha256", "record", "field"})
+            or not _digest(reference["raw_sha256"]) or not _text(reference["field"])):
+        raise ValueError("invalid stock backfill original field reference")
+    pin, location, field = reference["raw_sha256"], reference["record"], reference["field"]
+    if pin not in originals:
+        raise ValueError("stock backfill field refers to an unindexed original")
+    spec, document, date_pointer = originals[pin]
+    if spec["format"] == "json":
+        position = _pointer_tokens(location)
+        record = _follow_pointer(document, position)
+        date_field_at_location = position + (field,) == date_pointer
+    else:
+        if type(location) is not int or not 0 <= location < len(document):
+            raise ValueError("original CSV record number is absent")
+        position = location
+        record = document[position]
+        date_field_at_location = False
+    if not isinstance(record, dict) or not _code_matches(record.get(spec["code_field"]), code, market):
+        raise ValueError("stock backfill original record has a different security code")
+    for column in CODE_COLUMNS & record.keys():
+        if _populated(record[column]) and not _code_matches(record[column], code, market):
+            raise ValueError("stock backfill original record has a different security code")
+    market_column = spec.get("market_field")
+    if market_column is not None and not _market_matches(record.get(market_column), market):
+        raise ValueError("stock backfill original record market differs from the stock")
+    for column in MARKET_COLUMNS & record.keys():
+        if _populated(record[column]) and not _market_matches(record[column], market):
+            raise ValueError("stock backfill original record market differs from the stock")
+    if date_pointer is None and not _date_matches(record.get(spec["date_field"])):
+        raise ValueError("stock backfill original record date differs from the target")
+    for column in DATE_COLUMNS & record.keys():
+        if _populated(record[column]) and not _date_matches(record[column]):
+            raise ValueError("stock backfill original record date differs from the target")
+    identity_columns = CODE_COLUMNS | MARKET_COLUMNS | DATE_COLUMNS | {
+        spec["code_field"], spec.get("date_field"), market_column,
+    }
+    if field in identity_columns or date_field_at_location:
+        raise ValueError("stock backfill original identity cannot supply a financial field")
+    if not _source_number(record.get(field)):
+        raise ValueError("stock backfill original reference has no numeric financial field")
+    return pin, position, field
+
+
+def _verify_index(
+    directory_fd: int, stage: str, entry: dict, input_sha256: str, pin: str, approved_objects: dict[str, int],
+) -> set[str]:
+    index = _json(_read_evidence(directory_fd, f"{pin}.index.json", pin, MAX_ORIGINAL_INDEX_BYTES))
+    if (not _has_fields(index, {"format", "stage", "provider", "effective_trade_date", "input_sha256",
+                                "objects", "rows"})
+            or index["format"] != ORIGINAL_INDEX_FORMAT or index["stage"] != stage
+            or index["provider"] != entry["provider"] or index["effective_trade_date"] != TARGET_TRADE_DATE
+            or index["input_sha256"] != input_sha256):
+        raise ValueError(f"stock backfill originals index differs from the approved stage: {stage}")
+    schemas = index["objects"]
+    if not isinstance(schemas, dict) or not schemas or not schemas.keys() <= approved_objects.keys():
+        raise ValueError(f"stock backfill originals index contains undeclared or missing objects: {stage}")
+    rows = {row["code"]: row for row in entry["rows"]}
+    if not _has_fields(index["rows"], set(rows)):
+        raise ValueError(f"stock backfill originals index has incomplete or unexpected stock keys: {stage}")
+    originals = {
+        raw_pin: _read_original(directory_fd, raw_pin, approved_objects[raw_pin], spec)
+        for raw_pin, spec in schemas.items()
+    }
+    used_pins: set[str] = set()
+    for code, row in rows.items():
+        try:
+            used_pins.update(_verify_index_row(index["rows"][code], row, set(STAGE_UNITS[stage]), originals))
+        except ValueError as exc:
+            raise ValueError(f"stock backfill originals index {stage}.{code}: {exc}") from exc
+    if used_pins != schemas.keys():
+        raise ValueError(f"stock backfill originals index includes unused objects: {stage}")
+    return used_pins
+
+
+def _verify_index_row(binding: object, row: dict, fields: set[str], originals: dict) -> set[str]:
+    if (not _has_fields(binding, {"normalized_row_sha256", "fields"})
+            or binding["normalized_row_sha256"] != _canonical_sha256(row)):
+        raise ValueError("normalized row SHA-256 disagrees")
+    if not fields <= row.keys() or not _has_fields(binding["fields"], fields):
+        raise ValueError("originals index has incomplete or unexpected field coverage")
+    for field in fields:
+        value = row[field]
+        if type(value) is not int and not (isinstance(value, float) and math.isfinite(value)):
+            raise ValueError(f"invalid normalized financial number: {field}")
+    used_pins: set[str] = set()
+    assigned_cell_groups = set()
+    for field, refs in binding["fields"].items():
+        if not isinstance(refs, list) or not refs:
+            raise ValueError(f"original financial field has no references: {field}")
+        cells = frozenset(_source_cell(ref, originals, row["code"], row["market"]) for ref in refs)
+        if len(cells) != len(refs):
+            raise ValueError(f"duplicate original financial field reference: {field}")
+        if cells in assigned_cell_groups:
+            raise ValueError(f"original cell group reused for distinct financial fields: {field}")
+        assigned_cell_groups.add(cells)
+        used_pins.update(pin for pin, _, _ in cells)
+    return used_pins
 
 
 def review_source_approval(
@@ -142,6 +410,8 @@ def review_source_approval(
 ) -> str:
     """Return the roster digest accepted for this exact dated input and raw delivery."""
     review = _read_approval(approval_path, approval_sha256)
+    if isinstance(review, dict) and review.get("format") == "markethub-stock-backfill-source-approval-v1":
+        raise ValueError("formal stock backfill requires a v2 independent approval with original field indexes")
     fields = {"format", "target_trade_date", "market_scope", "stock_universe_sha256", "input_sha256",
               "independent_source_review", "reviewed_by", "stages"}
     if (not _has_fields(review, fields) or review["format"] != APPROVAL_FORMAT
@@ -152,12 +422,26 @@ def review_source_approval(
             or not _has_fields(review["stages"], set(STAGE_UNITS))):
         raise ValueError("source approval does not match the formal dated stock backfill")
     universe_pin = review["stock_universe_sha256"]
+    if not _has_fields(days[APPROVED_DAY], set(STAGE_UNITS)):
+        raise ValueError("stock backfill input requires both formal finance stages")
+    stage_objects = {}
     objects: dict[str, int] = {}
     for stage, entry in days[APPROVED_DAY].items():
-        for pin, size in _require_stage(stage, review["stages"][stage], entry, universe_pin).items():
+        stage_objects[stage] = _require_stage(stage, review["stages"][stage], entry, universe_pin)
+        for pin, size in stage_objects[stage].items():
             if objects.setdefault(pin, size) != size:
                 raise ValueError(f"inconsistent approved raw evidence size: {pin}")
-    _require_raw_objects(raw_directory, objects)
+    if not raw_directory.is_absolute():
+        raise ValueError("stock backfill raw evidence directory must be absolute")
+    fd = os.open(raw_directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        used_pins: set[str] = set()
+        for stage, entry in days[APPROVED_DAY].items():
+            pin = review["stages"][stage]["original_index_sha256"]
+            used_pins.update(_verify_index(fd, stage, entry, input_sha256, pin, stage_objects[stage]))
+        _require_raw_objects(fd, {pin: size for pin, size in objects.items() if pin not in used_pins})
+    finally:
+        os.close(fd)
     return universe_pin
 
 

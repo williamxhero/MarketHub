@@ -112,6 +112,20 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 该日的正式金融预检、配对写入和新金融读取凭证也要求完整的定日行情及目录发行审核。旧金融回执可作原事实的只读核对。隔离定日导出和有界导出仍用于复演与检查。
 
+### 2026-11-19 沪深正式金融来源原件
+
+在已安装的金融配对维护入口使用 `--source-approval`、`--source-approval-sha256` 和 `--source-raw-directory`。预检加 `--check-input`，并给出同一份 `--input-bundle` 和 `--input-sha256`。独立审查方应另行提供审批固定摘要。新配对审批使用 `markethub-stock-backfill-source-approval-v2`。审批沿用目标日、归一输入、沪深证券键及字段定义，并在资金流、市场指标两段分别加入 `original_index_sha256`。
+
+在原件目录放置 `<原件摘要>.raw` 和 `<索引摘要>.index.json`。索引的 `format` 为 `markethub-stock-backfill-originals-index-v1`，`stage` 为 `money_flow` 或 `market_indicators`。另填该段的 `provider`、`effective_trade_date`、完整归一输入的 `input_sha256`、`objects` 和 `rows`。
+
+| 索引字段 | 填写方式 |
+| --- | --- |
+| `objects` | 以审批固定的原件摘要为键。每项的 `format` 为 `json` 或 `csv`，支持 gzip 原件。填写原始行的 `code_field`、`date_field`，也可用 `market_field` 声明市场列。JSON 文件统一在外层声明交易日时，使用从文件根开始的 `date_pointer` 代替 `date_field`。行内明确的交易日也须一致。 |
+| `rows` | 以六位归一证券代码为键，填入 `normalized_row_sha256` 和 `fields`。行摘要对读入后的归一行用 ASCII 转义、排序键及紧凑分隔符序列化，再计算 SHA-256。完整输入摘要继续固定原文件字节的数值写法。 |
+| `fields` | 每字段填出一条或多条来源引用。每条含 `raw_sha256`、`record`、`field`。JSON 的 `record` 是从文件根到原始行的 JSON Pointer，CSV 则从表头后的第一行按 0 开始计数。`field` 是该行的原始数值字段名。 |
+
+两个索引均须覆盖沪深 5,216 个交易证券键。资金流索引逐证券覆盖 `main_inflow`、`main_outflow`、`net_inflow`、`active_buy_amount`，市场指标索引覆盖 `turnover_rate`、`total_mv`、`float_mv`、`total_share`、`float_share`、`free_share`、`dv_ratio`、`dv_ttm`。入口核对原件字节、键、明确声明的市场、交易日期和引用的数值字段，每个归一字段须有不同的单元格引用集合。独立审查仍须确认日期口径、字段含义、单位换算、计算和来源权益。原有 `--inspect` 入口可只读回查历史收据。
+
 ### 沪深实时目录发布
 
 从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟及北京时间 15:30 确定核验截止日。在锁定 `ref.trade_calendar` 后，逐日比对两份官方日历与数据库的开休市状态，从共同最新交易日核对至截止日。事务结束前重验。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`live_calendar_approval.sql`、`dated_rehearsal.sql`、`QuoteMux_Packages/packages/exchange_official/calendar.py` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。日历直接从与归档字节相符的已安装模块重放。
