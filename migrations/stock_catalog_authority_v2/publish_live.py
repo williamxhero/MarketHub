@@ -10,20 +10,26 @@ import os
 import re
 import sys
 import tarfile
-from dataclasses import asdict
-from datetime import date, datetime
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta
 from hashlib import sha256
+from importlib.machinery import PathFinder
 from pathlib import Path
 from types import ModuleType
 
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATION = "MarketHub/migrations/stock_catalog_authority_v2/"
 SERVICES = "MarketHub/services/markethub_api/src/services/"
-APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v1"
+APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v2"
 REVIEWER = MIGRATION + "lifecycle_review.py"
 REHEARSAL_SCHEMA = MIGRATION + "rehearsal.sql"
 DATED_SCHEMA = MIGRATION + "dated_rehearsal.sql"
 LIVE_SCHEMA = MIGRATION + "live_publication.sql"
+CALENDAR_SCHEMA = MIGRATION + "live_calendar_approval.sql"
+CALENDAR_MEMBER = "QuoteMux_Packages/packages/exchange_official/calendar.py"
+CALENDAR_FORMAT = "quotemux-exchange-calendar-report-v1"
+CALENDAR_MODULE = "quotemux_packages.exchange_official.calendar"
+MARKETS = ("SHSE", "SZSE")
 MODULES = (
     "stock_catalog_candidate",
     "stock_name_history_publication",
@@ -35,6 +41,8 @@ RELEASE_MEMBERS = frozenset(
         MIGRATION + "publish_live.py",
         DATED_SCHEMA,
         LIVE_SCHEMA,
+        CALENDAR_SCHEMA,
+        CALENDAR_MEMBER,
         *(SERVICES + name + ".py" for name in ("__init__", *MODULES)),
     }
 )
@@ -61,15 +69,25 @@ with checked as (
            max(trade_date) filter (where market = 'SZSE' and is_open) as sz_day
     from calendar
 )
-select instant, sh_day, sz_day, (day - sh_day + 1) * 2 as expected_dates,
+select instant, day as cutoff_day, sh_day, sz_day, (day - sh_day + 1) * 2 as expected_dates,
        (select count(*) from calendar
-        where trade_date >= latest.sh_day and consistent) as verified_dates
+        where trade_date >= latest.sh_day and consistent) as verified_dates,
+       (select jsonb_agg(jsonb_build_array(market, to_char(trade_date, 'YYYY-MM-DD'), is_open)
+                         order by market, trade_date)
+        from calendar where trade_date >= latest.sh_day and consistent) as calendar_rows
 from latest, boundary
 """
 
 
 class LivePublicationError(ValueError):
     """The live operation lacks an approved, current candidate."""
+
+
+@dataclass(frozen=True)
+class CalendarReview:
+    reviewed_at: datetime
+    reviewed_through: date | None
+    days: tuple[bool, ...]
 
 
 def _release_path(member: str) -> Path:
@@ -169,6 +187,7 @@ def _inspect(args, lifecycle):
             "catalog_approval_sha256",
             "release_approval_sha256",
             "membership_sha256",
+            "calendar_approval_sha256",
             "independent_live_publication_review",
         },
         "live publication approval",
@@ -223,9 +242,129 @@ def _inspect(args, lifecycle):
     return target, approval, live_pin, release, review, observed
 
 
+def _load_calendar_replayer(pin: str):
+    locations = None
+    for component_count in range(1, len(CALENDAR_MODULE.split(".")) + 1):
+        name = ".".join(CALENDAR_MODULE.split(".")[:component_count])
+        # Unlike importlib.util.find_spec on a dotted name, this does not import
+        # either parent package before the approved file has been verified.
+        spec = PathFinder.find_spec(name, locations)
+        if spec is None:
+            raise LivePublicationError("the approved official calendar module is not installed")
+        locations = spec.submodule_search_locations
+        if locations is None and name != CALENDAR_MODULE:
+            raise LivePublicationError("the official calendar parent is not an installed package")
+    if spec.origin is None or spec.submodule_search_locations is not None:
+        raise LivePublicationError("the installed official calendar must be a Python source file")
+    path = Path(spec.origin)
+    if path.name != "calendar.py":
+        raise LivePublicationError("the installed official calendar must be a Python source file")
+    content = _pinned_content(path, pin, limit=32 * 1024 * 1024)
+    module = _load_verified_module("_markethub_official_calendar", path, content)
+    replay = getattr(module, "replay_official_trading_calendar", None)
+    if not callable(replay):
+        raise LivePublicationError("the approved official calendar module does not export replay")
+    return replay
+
+
+def _read_calendar_reviews(
+    lifecycle, evidence_root: Path, approval: dict, release: dict
+) -> dict[tuple[str, int], CalendarReview]:
+    pins = lifecycle._members(
+        approval["calendar_approval_sha256"], set(MARKETS), "calendar approvals"
+    )
+    replay = _load_calendar_replayer(release["publication_member_sha256"][CALENDAR_MEMBER])
+    reviews = {}
+    seen_pins = set()
+    annual_notices = set()
+    for market in MARKETS:
+        market_pins = pins[market]
+        if not isinstance(market_pins, list) or not market_pins:
+            raise LivePublicationError(f"{market} needs at least one independent calendar approval")
+        for supplied_pin in market_pins:
+            pin = lifecycle._digest(supplied_pin, f"{market} calendar approval")
+            if pin in seen_pins:
+                raise LivePublicationError("an official calendar approval was reused")
+            seen_pins.add(pin)
+            report = lifecycle._members(
+                replay(evidence_root, pin),
+                {
+                    "format",
+                    "exchange",
+                    "year",
+                    "approval_sha256",
+                    "annual_notice_sha256",
+                    "reviewed_through",
+                    "reviewed_at_utc",
+                    "rows",
+                },
+                f"{market} official calendar",
+            )
+            year = report["year"]
+            if (
+                report["format"] != CALENDAR_FORMAT
+                or report["exchange"] != market
+                or report["approval_sha256"] != pin
+                or type(year) is not int
+                or not 1 <= year <= 9999
+            ):
+                raise LivePublicationError(
+                    f"{market} received a mismatched official calendar report"
+                )
+            annual_pin = lifecycle._digest(
+                report["annual_notice_sha256"], f"{market} annual notice"
+            )
+            if annual_pin in annual_notices or (market, year) in reviews:
+                raise LivePublicationError(
+                    "official calendars must use distinct notices and market years"
+                )
+            annual_notices.add(annual_pin)
+            reviewed_at = lifecycle._utc(
+                report["reviewed_at_utc"], f"{market} calendar observation"
+            )
+            reviewed_through = report["reviewed_through"]
+            if reviewed_through is not None:
+                reviewed_through = lifecycle._day(
+                    reviewed_through, f"{market} reviewed-through day"
+                )
+                if (
+                    reviewed_through.year != year
+                    or lifecycle._cutoff(reviewed_through) > reviewed_at
+                ):
+                    raise LivePublicationError(f"{market} calendar claims coverage before review")
+            reviews[market, year] = CalendarReview(
+                reviewed_at, reviewed_through, _calendar_days(lifecycle, report, market, year)
+            )
+    return reviews
+
+
+def _calendar_days(lifecycle, report: dict, market: str, year: int) -> tuple[bool, ...]:
+    start = date(year, 1, 1)
+    rows = report["rows"]
+    if not isinstance(rows, list) or len(rows) != (date(year, 12, 31) - start).days + 1:
+        raise LivePublicationError(f"{market} calendar does not cover the entire approved year")
+    days = []
+    for offset, raw in enumerate(rows):
+        row = lifecycle._members(
+            raw, {"exchange", "trade_date", "is_open"}, f"{market} calendar date"
+        )
+        if (
+            row["trade_date"] != (start + timedelta(days=offset)).isoformat()
+            or row["exchange"] != market
+            or type(row["is_open"]) is not bool
+        ):
+            raise LivePublicationError(f"{market} calendar dates or trading flags are inconsistent")
+        days.append(row["is_open"])
+    return tuple(days)
+
+
 def _read_release_members(release):
     paths = release["publication_member_sha256"]
-    members = {member: _pinned_content(_release_path(member), pin) for member, pin in paths.items()}
+    members = {
+        member: _pinned_content(_release_path(member), pin)
+        for member, pin in paths.items()
+        if member != CALENDAR_MEMBER
+    }
     members[REHEARSAL_SCHEMA] = _pinned_content(
         _release_path(REHEARSAL_SCHEMA), release["rehearsal_schema_sha256"]
     )
@@ -261,7 +400,42 @@ def _check_database(connection, expected_name: str) -> None:
         )
 
 
-def _check_freshness(connection, target: date, observed: datetime) -> None:
+def _official_calendar_rows(
+    reviews: dict[tuple[str, int], CalendarReview], cutoff: date, target: date
+) -> list[list[object]]:
+    verified_rows = []
+    for market in MARKETS:
+        day = cutoff
+        market_rows = []
+        while True:
+            review = reviews.get((market, day.year))
+            if review is None or review.reviewed_through is None or review.reviewed_through < day:
+                raise LivePublicationError(
+                    f"{market} official calendar does not prove {day.isoformat()}"
+                )
+            is_open = review.days[(day - date(day.year, 1, 1)).days]
+            market_rows.append([market, day.isoformat(), is_open])
+            if is_open:
+                break
+            if day <= target:
+                raise LivePublicationError(
+                    f"{market} official calendar does not open on the target day"
+                )
+            day -= timedelta(days=1)
+        if day != target:
+            raise LivePublicationError(
+                f"target is not the latest completed {market} official trading date"
+            )
+        verified_rows.extend(reversed(market_rows))
+    return verified_rows
+
+
+def _check_freshness(
+    connection,
+    target: date,
+    observed: datetime,
+    calendar_reviews: dict[tuple[str, int], CalendarReview],
+) -> date:
     latest = connection.execute(LATEST_TRADING_DAY).fetchone()
     if (
         latest["sh_day"] is None
@@ -277,12 +451,21 @@ def _check_freshness(connection, target: date, observed: datetime) -> None:
         )
     if observed > latest["instant"]:
         raise LivePublicationError("catalog evidence was observed after the current database clock")
+    if any(review.reviewed_at > latest["instant"] for review in calendar_reviews.values()):
+        raise LivePublicationError("official calendar review is after the current database clock")
+    cutoff = latest["cutoff_day"]
+    if _official_calendar_rows(calendar_reviews, cutoff, target) != latest["calendar_rows"]:
+        raise LivePublicationError(
+            "database trading dates differ from the independently reviewed calendars"
+        )
+    return cutoff
 
 
 def _install_schema(connection, lifecycle, members, tuple_row) -> None:
     rehearsal = members[REHEARSAL_SCHEMA].decode("utf-8")
     dated = members[DATED_SCHEMA].decode("utf-8")
     live = members[LIVE_SCHEMA].decode("utf-8")
+    calendar = members[CALENDAR_SCHEMA].decode("utf-8")
     with connection.cursor(row_factory=tuple_row) as cursor:
         if (
             cursor.execute(
@@ -306,7 +489,19 @@ def _install_schema(connection, lifecycle, members, tuple_row) -> None:
         ):
             lifecycle._verify_dated_catalog_schema(cursor, dated)
             cursor.execute(live)
-        lifecycle._verify_live_catalog_schema(cursor, dated, live, rehearsal)
+        upgraded = cursor.execute("""
+            select exists (
+                select 1 from pg_catalog.pg_constraint
+                where conrelid = pg_catalog.to_regclass('readmodel.stock_catalog_live_admission')
+                  and conname = 'stock_catalog_live_admission_calendar_check'
+            )
+        """).fetchone()[0]
+        if not upgraded:
+            lifecycle._verify_live_catalog_schema(cursor, dated, live, rehearsal)
+            cursor.execute(calendar)
+        lifecycle._verify_live_catalog_schema(
+            cursor, dated, live, rehearsal, calendar_approval=True
+        )
 
 
 def _build_candidate(candidate_module, lifecycle, target, approval_pin, review, observed):
@@ -350,6 +545,9 @@ def _build_candidate(candidate_module, lifecycle, target, approval_pin, review, 
 def _publish(args, lifecycle):
     target, approval, live_pin, release, review, observed = _inspect(args, lifecycle)
     members = _read_release_members(release)
+    calendar_reviews = _read_calendar_reviews(
+        lifecycle, args.calendar_evidence_root, approval, release
+    )
     mode = approval["mode"]
     rehearsal = mode == "rehearsal"
     dsn_key = lifecycle.REHEARSAL_DSN_ENV if rehearsal else "MARKETHUB_CATALOG_V2_LIVE_DSN"
@@ -384,7 +582,7 @@ def _publish(args, lifecycle):
                 "pg_catalog.hashtext('markethub:stock-catalog-publication'))"
             )
             connection.execute("lock table ref.trade_calendar in share mode")
-            _check_freshness(connection, target, observed)
+            _check_freshness(connection, target, observed, calendar_reviews)
             publisher._prepare_publication(connection)
             _install_schema(connection, lifecycle, members, tuple_row)
             publication, created = publisher.publish_live_stock_catalog_candidate(
@@ -394,7 +592,7 @@ def _publish(args, lifecycle):
                 approval=approval,
                 expected_previous_catalog_version=approval["expected_previous_catalog_version"],
             )
-            _check_freshness(connection, target, observed)
+            cutoff = _check_freshness(connection, target, observed, calendar_reviews)
     except psycopg.Error as exc:
         raise LivePublicationError(
             "database rejected live stock catalog publication"
@@ -406,6 +604,8 @@ def _publish(args, lifecycle):
         "mode": mode,
         "target_trade_date": target.isoformat(),
         "live_approval_sha256": live_pin,
+        "calendar_approval_sha256": approval["calendar_approval_sha256"],
+        "calendar_checked_through": cutoff.isoformat(),
         "membership_sha256": review["membership_sha256"],
         "release": release,
         "publication": {**asdict(publication), "created": created},
@@ -419,6 +619,7 @@ def main() -> int:
     for name in (
         "approval",
         "evidence-root",
+        "calendar-evidence-root",
         "release-archive",
         "release-receipt",
         "runtime-replay",

@@ -719,7 +719,7 @@ def validate_ordinary_facts(review: object, target: date, membership: list[dict]
             "unpriced_listed_securities": [list(key) for key in sorted(halted)]}
 
 
-def _catalog_schema_checks(cursor, constraints: dict[tuple[str, str], str]) -> bool:
+def _catalog_schema_checks(cursor, constraints: dict[tuple[str, str], str], *, validated: bool = True) -> bool:
     actual = cursor.execute(
         """
         select relation.relname, rule.conname, pg_catalog.pg_get_constraintdef(rule.oid)
@@ -727,10 +727,10 @@ def _catalog_schema_checks(cursor, constraints: dict[tuple[str, str], str]) -> b
         join pg_catalog.pg_class relation on relation.oid = rule.conrelid
         join pg_catalog.pg_namespace namespace on namespace.oid = relation.relnamespace
         where namespace.nspname = 'readmodel' and relation.relkind = 'r' and relation.relpersistence = 'p'
-          and rule.contype = 'c' and rule.convalidated and not rule.connoinherit
+          and rule.contype = 'c' and rule.convalidated = %s and not rule.connoinherit
           and coalesce((pg_catalog.to_jsonb(rule)->>'conenforced')::boolean, true)
           and rule.conname = any(%s)
-        """, ([name for _, name in constraints],),
+        """, (validated, [name for _, name in constraints]),
     ).fetchall()
     return {(table, name): definition for table, name, definition in actual} == constraints
 
@@ -818,10 +818,18 @@ def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
         raise EvidenceError("dated catalog schema does not enforce the approved immutability guards")
 
 
-def _verify_live_catalog_schema(cursor, dated_ddl: str, live_ddl: str, audit_ddl: str) -> None:
+def _verify_live_catalog_schema(
+    cursor, dated_ddl: str, live_ddl: str, audit_ddl: str, *, calendar_approval: bool = False,
+) -> None:
     """Verify the existing schema before publishing another live catalog."""
     _verify_dated_catalog_schema(cursor, dated_ddl)
     _lock_standalone_catalog_relations(cursor, "readmodel.stock_catalog_live_admission")
+    approval_format = (
+        "(((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v1'::text, "
+        "'markethub-live-stock-catalog-approval-v2'::text])) IS TRUE)"
+        if calendar_approval else
+        "(NOT ((approval ->> 'format'::text) IS DISTINCT FROM 'markethub-live-stock-catalog-approval-v1'::text))"
+    )
     expected = {
         ("stock_catalog_version", "stock_catalog_version_live_admitted_check"):
             "CHECK (((NOT live_admitted) OR (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text)))",
@@ -834,8 +842,7 @@ def _verify_live_catalog_schema(cursor, dated_ddl: str, live_ddl: str, audit_ddl
         ("stock_catalog_live_admission", "stock_catalog_live_admission_data_version_check"):
             "CHECK ((data_version ~ '^mhf-v1-[0-9a-f]{64}$'::text))",
         ("stock_catalog_live_admission", "stock_catalog_live_admission_check"):
-            "CHECK (((jsonb_typeof(approval) = 'object'::text) AND "
-            "(NOT ((approval ->> 'format'::text) IS DISTINCT FROM 'markethub-live-stock-catalog-approval-v1'::text)) AND "
+            f"CHECK (((jsonb_typeof(approval) = 'object'::text) AND {approval_format} AND "
             "(NOT ((approval ->> 'target_trade_date'::text) IS DISTINCT FROM "
             "to_char((target_trade_date)::timestamp without time zone, 'YYYY-MM-DD'::text))) AND "
             "(((approval ->> 'mode'::text) = ANY (ARRAY['rehearsal'::text, 'production'::text])) IS TRUE) AND "
@@ -843,6 +850,17 @@ def _verify_live_catalog_schema(cursor, dated_ddl: str, live_ddl: str, audit_ddl
     }
     if not _catalog_schema_checks(cursor, expected):
         raise EvidenceError("live catalog schema does not enforce the approved data constraints")
+    if calendar_approval and not _catalog_schema_checks(cursor, {
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_calendar_check"):
+            "CHECK (((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v2'::text) IS TRUE) AND "
+            "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SHSE'::text)) = 'array'::text) IS TRUE) AND "
+            "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SZSE'::text)) = 'array'::text) IS TRUE) AND "
+            "(((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
+            "(((approval #>> '{calendar_approval_sha256,SZSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
+            "((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) IS DISTINCT FROM "
+            "(approval #>> '{calendar_approval_sha256,SZSE,0}'::text[])))) NOT VALID",
+    }, validated=False):
+        raise EvidenceError("live catalog schema does not require independent approvals for new admissions")
 
     admission_fields = cursor.execute(
         """
