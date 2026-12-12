@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import anyio.to_thread
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field, StrictBool
 
 from services import adj_factor_warmup, admin_runtime, stocks
 
 
 router = APIRouter()
+_DUE_OWNER_PATTERN = r"^due-owner\.[A-Za-z0-9]{10}$"
 
 
 @router.get("/api/admin/futures-1m-completeness-rebuilds")
@@ -411,8 +412,25 @@ async def api_admin_get_data_repair(repair_task_id: int) -> dict[str, object]:
 
 
 @router.post("/api/admin/capture/run-due")
-async def api_admin_run_due_captures() -> list[dict[str, object]]:
-    return await anyio.to_thread.run_sync(admin_runtime.run_due_captures)
+async def api_admin_run_due_captures(
+    due_owner: str | None = Query(None, pattern=_DUE_OWNER_PATTERN),
+) -> list[dict[str, object]]:
+    if due_owner is None:
+        return await anyio.to_thread.run_sync(admin_runtime.run_due_captures)
+    return await anyio.to_thread.run_sync(admin_runtime.run_due_captures, due_owner)
+
+
+@router.get("/api/admin/capture-runs/{run_id}/terminal")
+async def api_admin_get_due_concept_quote_run(
+    response: Response,
+    run_id: int = Path(..., ge=1, le=2**63 - 1),
+    due_owner: str = Query(..., pattern=_DUE_OWNER_PATTERN),
+) -> dict[str, object]:
+    run = await anyio.to_thread.run_sync(admin_runtime.get_due_concept_quote_run, run_id, due_owner)
+    if run is None:
+        raise HTTPException(status_code=404, detail="未确认当前待办对应的概念行情成功终态")
+    response.headers["Cache-Control"] = "no-store"
+    return run
 
 
 @router.post("/api/admin/capture/run-due-async")

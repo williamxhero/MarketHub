@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 from datetime import datetime
+from functools import partial
 from io import BytesIO
 import json
 import os
@@ -1413,11 +1414,18 @@ def get_data_repair(repair_task_id: int) -> dict[str, object]:
     }
 
 
-def run_due_captures() -> list[dict[str, object]]:
+def run_due_captures(due_owner: str = "") -> list[dict[str, object]]:
     capture_admin = _capture_admin()
-    results = list(run_with_memory_log("capture.run_due", {"source": "admin_runtime"}, capture_admin.run_due_captures))
+    dispatch = capture_admin.run_due_captures
+    if due_owner:
+        dispatch = partial(dispatch, due_owner=due_owner)
+    results = list(run_with_memory_log("capture.run_due", {"source": "admin_runtime"}, dispatch))
     _finalize_capture_read_models(results)
     return results
+
+
+def get_due_concept_quote_run(run_id: int, due_owner: str) -> dict[str, object] | None:
+    return _capture_admin().get_due_concept_quote_run(run_id, due_owner)
 
 
 def _finalize_capture_read_models(results: tuple[dict[str, object], ...] | list[dict[str, object]]) -> None:

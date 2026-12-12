@@ -308,6 +308,7 @@ core_execute() {
             ;;
         1)
             log "capture_event=due_enqueue_started endpoint=$MARKETHUB_CAPTURE_ENDPOINT timeout_seconds=${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-60}"
+            local capture_url="$MARKETHUB_BASE_URL$MARKETHUB_CAPTURE_ENDPOINT"
             if [ -n "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ]; then
                 local owner_dir
                 owner_dir=$(dirname "$MARKETHUB_DUE_CAPTURE_PENDING_PATH")
@@ -316,11 +317,12 @@ core_execute() {
                 printf '%s\n' "${receipt_dir##*/}" > "$receipt_dir/owner"
                 ln -T -- "$receipt_dir/owner" "$MARKETHUB_DUE_CAPTURE_PENDING_PATH"
                 RESULT_PATH="$receipt_dir/response.tmp"
+                capture_url+="?due_owner=${receipt_dir##*/}"
             fi
             local response_status
             status=0
             response_status=$(curl --disable --globoff --fail-with-body --silent --show-error --connect-timeout 10 \
-                --max-time "${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-60}" -X POST "$MARKETHUB_BASE_URL$MARKETHUB_CAPTURE_ENDPOINT" \
+                --max-time "${MARKETHUB_CAPTURE_TIMEOUT_SECONDS:-60}" -X POST "$capture_url" \
                 -o "$RESULT_PATH" --write-out '%{http_code}') || status=$?
             if [ -n "$receipt_dir" ]; then
                 printf '%s\n' "$response_status" > "$receipt_dir/http-status"
@@ -357,6 +359,7 @@ validate_capture_response() {
     "$MARKETHUB_PYTHON" - "$@" <<'PY'
 import json
 import re
+import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -380,6 +383,28 @@ def run_identity(row):
     if not isinstance(capability, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", capability):
         raise SystemExit("invalid capture capability")
     return row["id"], capability
+
+
+def verify_concept_quote_terminal(row, owner, base_url):
+    detail = row.get("detail_json")
+    if not isinstance(detail, dict) or detail.get("due_capture_owner") != owner:
+        raise SystemExit("概念日行情回执与当前待办标记不匹配")
+    endpoint = f"{base_url}/api/admin/capture-runs/{row['id']}/terminal?due_owner={owner}"
+    try:
+        result = subprocess.run(
+            ["curl", "--disable", "--globoff", "--fail", "--silent", "--connect-timeout", "5",
+             "--max-time", "10", "--header", "Cache-Control: no-cache",
+             "--write-out", "\n%{http_code}", endpoint],
+            capture_output=True, timeout=12, check=True,
+        )
+        content, status = result.stdout.rsplit(b"\n", 1)
+        if status != b"200":
+            raise ValueError("unexpected HTTP response")
+        ledger = json.loads(content.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=reject_constant)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("无法核对概念日行情账本终态")
+    if ledger != row:
+        raise SystemExit("概念日行情回执与已提交的终态不一致")
 
 
 mode = sys.argv[1]
@@ -416,6 +441,10 @@ elif isinstance(payload, list):
             raise SystemExit("duplicate due capture identity")
         if any(row.get("status") != "success" for row in payload):
             raise SystemExit("到期采集未完全成功")
+        if mode == "due":
+            for row in payload:
+                if row["capability_id"] == "concepts.quotes.daily":
+                    verify_concept_quote_terminal(row, sys.argv[4], sys.argv[5])
     elif any(not isinstance(row, dict) or row.get("status") == "failed" for row in payload):
         raise SystemExit("到期采集失败")
     print(f"due_capture_completed=true runs={len(payload)}")
@@ -450,7 +479,8 @@ recover_due_owner() (
         [[ -f "$evidence" && ! -L "$evidence" && "$(stat -c %h:%s -- "$evidence")" == 1:4 &&
            "$(cat -- "$evidence")" =~ ^2[0-9]{2}$ ]] || return 75
     fi
-    validate_capture_response due "$receipt_dir/response.json" "$receipt_dir/response-complete" || return 75
+    validate_capture_response due "$receipt_dir/response.json" "$receipt_dir/response-complete" \
+        "$owner" "$MARKETHUB_BASE_URL" || return 75
     [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" ]] || return 75
     save_once "$marker" "$receipt_dir/completed-owner" || return 75
     log "capture_event=due_owner_recovered result=$receipt_dir/response.json"
