@@ -91,6 +91,8 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 归一明细记录 `format=markethub-adjustment-basis-session-v1`、`market`、`trade_date`、`basis_id` 和 `rows`，每行提供 `code` 和十进制字符串 `adj_factor`。每个截面列全目标恢复的沪深因子键，上海存托凭证保留其独立身份。相邻日缺交易的键显式填 `null` 并经库内实际行情复验。库内相邻日期、因子或可比较价格区间发生不一致时，正式恢复在写入前退出。普通股导出仍沿用其自身覆盖规则。
 
+带审批的定日恢复还会在事务中记录实际入库的沪深日线键及数值摘要。已有基准审核的目标日可以用同一份审批和同一份事实清单重放，补齐这个摘要。完整日线发布的范围涵盖 2026-11-19 时，会在构建快照和提交公共版本前两次核对审核及当前数值，并将摘要写入正式清单的 `dated_recovery_review`。该日期的公共清单和文件通过已提交的数据库发布映射读回。隔离定日导出和有界导出仍用于复演与检查。
+
 ### 沪深实时目录发布
 
 从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟及北京时间 15:30 确定核验截止日。在锁定 `ref.trade_calendar` 后，逐日比对两份官方日历与数据库的开休市状态，从共同最新交易日核对至截止日。事务结束前重验。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`live_calendar_approval.sql`、`dated_rehearsal.sql`、`QuoteMux_Packages/packages/exchange_official/calendar.py` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。日历直接从与归档字节相符的已安装模块重放。

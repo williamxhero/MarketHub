@@ -5,12 +5,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import psycopg
 import pyarrow as pa
@@ -49,6 +50,8 @@ except ModuleNotFoundError:  # pragma: no cover - used by the standalone deploye
 DATASET_ID = "stock_daily_1d"
 SCHEMA_VERSION = "markethub-stock-daily-parquet-v1"
 PUBLISH_LOCK_NAME = "markethub-stock-daily-parquet-publish"
+DATED_RECOVERY_DATE = date(2026, 11, 19)
+DATED_RECOVERY_PINS = ("approval_sha256", "fact_rehearsal_sha256", "daily_values_sha256")
 LOGGER = logging.getLogger(__name__)
 _SOURCE_FLOAT_FIELDS = frozenset(
     {
@@ -600,9 +603,26 @@ def _bars_identity_with_normalizer(
 
 
 def _record_mapping(
-    dataset_version: str, market_version: str, manifest_sha256: str, relative_root: str
+    dataset_version: str, market_version: str, manifest_sha256: str | None, relative_root: str,
+    *, dated_recovery_review: dict[str, str] | None = None, publish_files: Callable[[], str] | None = None,
 ) -> None:
-    with _connect(autocommit=True) as connection, connection.cursor() as cursor:
+    protected = dated_recovery_review is not None
+    if (publish_files is not None and not protected) or (manifest_sha256 is None and publish_files is None):
+        raise RuntimeError("stock daily publication mapping requires a verified manifest digest")
+    with _connect(autocommit=not protected) as connection, connection.cursor() as cursor:
+        if protected:
+            # Use the ordering taken by stock writers and catalog publication,
+            # then keep the trigger-backed market generation fixed until commit.
+            cursor.execute("set local lock_timeout = '5s'")
+            for lock in ("markethub:stock-fact-publication", "markethub:stock-catalog-publication"):
+                cursor.execute("select pg_advisory_xact_lock(hashtext(%s))", (lock,))
+            locked = cursor.execute("select audit.lock_stock_catalog_market_data_version() as locked").fetchone()
+            if not locked or locked["locked"] is not True:
+                raise RuntimeError("stock daily publication could not lock the market generation")
+            _require_version_unchanged("dataset", dataset_version, _dataset_state(connection)[2])
+            _require_version_unchanged("market data version", market_version, _market_version(connection))
+            if _dated_recovery_review(connection) != dated_recovery_review:
+                raise RuntimeError("dated stock recovery proof changed during publication")
         cursor.execute(
             "select dataset_version,manifest_sha256,relative_root from audit.dataset_version_publication where dataset_id=%s and market_data_version=%s",
             (DATASET_ID, market_version),
@@ -615,10 +635,30 @@ def _record_mapping(
         }
         if existing is not None and dict(existing) != expected:
             raise RuntimeError(f"market version mapping conflict: {existing}")
+        if publish_files is not None:
+            written_sha256 = publish_files()
+            if manifest_sha256 is not None and written_sha256 != manifest_sha256:
+                raise RuntimeError("dated stock daily publication manifest changed during promotion")
+            manifest_sha256 = written_sha256
+            expected["manifest_sha256"] = manifest_sha256
         cursor.execute(
             "insert into audit.dataset_version_publication(dataset_id,market_data_version,dataset_version,manifest_sha256,relative_root) values(%s,%s,%s,%s,%s) on conflict(dataset_id,market_data_version) do nothing",
             (DATASET_ID, market_version, dataset_version, manifest_sha256, relative_root),
         )
+        if protected:
+            stored = cursor.execute(
+                "select dataset_version,manifest_sha256,relative_root from audit.dataset_version_publication "
+                "where dataset_id=%s and market_data_version=%s", (DATASET_ID, market_version),
+            ).fetchone()
+            if stored is None or dict(stored) != expected:
+                raise RuntimeError("committed stock daily publication mapping differs from its manifest")
+            online = cursor.execute(
+                "update readmodel.dataset_build_state set status='online',updated_at_utc=clock_timestamp() "
+                "where dataset_id=%s and dataset_version=%s and coverage_ready and complete",
+                (DATASET_ID, dataset_version),
+            )
+            if online.rowcount != 1:
+                raise RuntimeError(f"complete coverage state unavailable for publication: {dataset_version}")
 
 
 def _staged_month(
@@ -740,6 +780,21 @@ def _verify_reviewed_days(snapshot: psycopg.Connection[Any]) -> set[date]:
     return dates
 
 
+def _dated_recovery_review(connection: psycopg.Connection[Any]) -> dict[str, str]:
+    try:
+        review = connection.execute(
+            "select * from audit.stock_daily_recovery_publication_review(%s::date)", (DATED_RECOVERY_DATE,),
+        ).fetchone()
+    except psycopg.errors.UndefinedFunction as exc:
+        raise RuntimeError("dated stock daily publication requires the recovery proof migration") from exc
+    if review is None or not all(
+        isinstance(review.get(field), str) and re.fullmatch(r"[0-9a-f]{64}", review[field])
+        for field in DATED_RECOVERY_PINS
+    ):
+        raise RuntimeError(f"dated stock daily publication proof is missing or stale for {DATED_RECOVERY_DATE}")
+    return {"trade_date": DATED_RECOVERY_DATE.isoformat(), **{field: review[field] for field in DATED_RECOVERY_PINS}}
+
+
 def _scoped_reusable_partitions(parent: Path, dataset_version: str) -> list[dict[str, Any]]:
     # Discovery verifies file digests. Also verify each source publication as a
     # whole so a lone scope tag cannot make a mixed manifest eligible for reuse.
@@ -814,6 +869,9 @@ def _publish_locked(
         last = min(bounds["last"], end) if end is not None else bounds["last"]
         if first > last:
             raise RuntimeError(f"empty publication range: {first}..{last}")
+        dated_recovery_review = (
+            _dated_recovery_review(snapshot) if full_publication and first <= DATED_RECOVERY_DATE <= last else None
+        )
         reviewed_days = _verify_reviewed_days(snapshot)
         if full_publication:
             _require_available_mapping(snapshot, dataset_version, market_version_start)
@@ -828,6 +886,8 @@ def _publish_locked(
         if final_root.is_dir():
             manifest_path = final_root / "manifest.json"
             existing_manifest = _read_published_manifest(manifest_path, dataset_version)
+            if dated_recovery_review is not None and existing_manifest.get("dated_recovery_review") != dated_recovery_review:
+                raise RuntimeError("existing stock daily manifest lacks the exact dated recovery proof")
             _verify_existing_publication(snapshot, final_root, existing_manifest, first, last)
             current_dataset, market_version = _current_versions()
             _require_version_unchanged("dataset", dataset_version, current_dataset)
@@ -836,6 +896,18 @@ def _publish_locked(
                 if existing_manifest.get("market_data_version") != market_version:
                     raise RuntimeError(f"bounded manifest market version mismatch: {manifest_path}")
                 return existing_manifest
+            if dated_recovery_review is not None:
+                def rebind() -> str:
+                    _rebind_existing_manifest(final_root, existing_manifest, market_version)
+                    return _sha256(manifest_path)
+
+                same_market_version = existing_manifest.get("market_data_version") == market_version
+                _record_mapping(
+                    dataset_version, market_version, _sha256(manifest_path) if same_market_version else None,
+                    final_root.relative_to(export_root).as_posix(), dated_recovery_review=dated_recovery_review,
+                    publish_files=None if same_market_version else rebind,
+                )
+                return _read_published_manifest(manifest_path, dataset_version)
             manifest = _rebind_existing_manifest(final_root, existing_manifest, market_version)
             manifest_sha = _sha256(manifest_path)
             _record_mapping(
@@ -1083,6 +1155,8 @@ def _publish_locked(
                 "published_at_utc": datetime.now(UTC),
                 "publication_stats": publication_stats,
             }
+            if dated_recovery_review is not None:
+                manifest["dated_recovery_review"] = dated_recovery_review
             if not full_publication:
                 manifest["relative_root"] = final_root.relative_to(export_root).as_posix()
                 for item in files:
@@ -1096,6 +1170,16 @@ def _publish_locked(
                 encoding="utf-8",
             )
             manifest_sha = _sha256(manifest_path)
+            if dated_recovery_review is not None:
+                def promote() -> str:
+                    os.replace(staging, final_root)
+                    return _sha256(final_root / "manifest.json")
+
+                _record_mapping(
+                    dataset_version, market_version, manifest_sha, final_root.relative_to(export_root).as_posix(),
+                    dated_recovery_review=dated_recovery_review, publish_files=promote,
+                )
+                return manifest
             os.replace(staging, final_root)
             if not full_publication:
                 return manifest
