@@ -239,6 +239,15 @@ def _reject_live_original(payload: bytes, pin: str) -> None:
             if ((key == "format_version" and value == "exchange-official-stock-authority-capture-v1")
                     or (key == "observation_kind" and value == "bounded_paged_observation_not_atomic_source_snapshot")):
                 raise EvidenceError(f"live directory manifest cannot serve as dated source original: {pin}")
+        fields = dict(pairs)
+        live_sse = fields.get("sqlId") == "COMMON_SSE_CP_GPJCTPZ_GPLB_GP_L" and "pageHelp" in fields
+        live_szse = (
+            fields.get("catalogid") in ("1110", "1793_ssgs")
+            and fields.get("tabkey") in ("tab1", "tab2")
+            and {"pageno", "pagecount", "recordcount"} <= fields.keys()
+        )
+        if live_sse or live_szse:
+            raise EvidenceError(f"live directory response page cannot serve as dated source original: {pin}")
 
     try:
         json.loads(payload, object_pairs_hook=check_markers)
