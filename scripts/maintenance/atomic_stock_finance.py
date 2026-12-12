@@ -165,6 +165,12 @@ def apply_approved_finance(
         current = {**identity, **quote, **_read_financial_digests(cursor, markets, days)}
         if stored != current:
             raise RuntimeError("committed stock financial review no longer matches the database")
+        identity_status = cursor.execute("""
+            select audit.stock_daily_financial_readable(trade_date) as readable
+            from audit.stock_daily_financial_read_identity where trade_date = %s::date
+        """, (APPROVED_DAY,)).fetchone()
+        if identity_status is not None and not identity_status["readable"]:
+            raise RuntimeError("committed stock financial read identity no longer matches the database")
         return stored
 
     funds, funding_source = backfill_file_rows(days, APPROVED_DAY, "money_flow", markets)
@@ -182,4 +188,9 @@ def apply_approved_finance(
     ).fetchone()
     if saved != receipt:
         raise RuntimeError("stored stock financial review differs from its approved inputs")
+    proof = cursor.execute("""
+        select audit.stock_daily_financial_readable(%s::date) as readable
+    """, (APPROVED_DAY,)).fetchone()
+    if not proof["readable"]:
+        raise RuntimeError("stored stock financial read identity differs from the approved facts")
     return receipt

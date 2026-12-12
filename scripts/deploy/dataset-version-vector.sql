@@ -146,6 +146,12 @@ create table if not exists audit.stock_daily_financial_review (
     recorded_at_utc timestamptz not null default clock_timestamp()
 );
 
+create table if not exists audit.stock_daily_financial_read_identity (
+    trade_date date primary key references audit.stock_daily_financial_review (trade_date),
+    read_identity_sha256 text not null check (read_identity_sha256 ~ '^[0-9a-f]{64}$'),
+    recorded_at_utc timestamptz not null default clock_timestamp()
+);
+
 -- Binary64 encodings keep the recovered values independent of text formatting.
 -- Loaded timestamps are metadata and do not change the reviewed quote values.
 create or replace function audit.stock_daily_recovery_value_sha256(reviewed_day date)
@@ -184,6 +190,108 @@ as $$
       and identity.fact_rehearsal_sha256 = scope.fact_rehearsal_sha256
       and identity.daily_values_sha256 = audit.stock_daily_recovery_value_sha256(reviewed_day);
 $$;
+
+-- Bind the original receipt format to values encoded identically on write and
+-- read in PostgreSQL. The existing signed input and Python digests stay intact.
+create or replace function audit.stock_daily_financial_read_identity_sha256(reviewed_day date)
+returns text language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+    approved_basis jsonb;
+    money_values jsonb;
+    indicator_values jsonb;
+begin
+    if reviewed_day is distinct from date '2026-11-19' then
+        return null;
+    end if;
+
+    select jsonb_build_array(to_jsonb(receipt) - 'recorded_at_utc', to_jsonb(scope) - 'recorded_at_utc')
+    into approved_basis
+    from audit.stock_daily_financial_review receipt
+    join audit.stock_daily_recovery_scope scope using (trade_date)
+    where receipt.trade_date = reviewed_day
+      and receipt.fact_rehearsal_sha256 = scope.fact_rehearsal_sha256
+      and receipt.quote_values_sha256 = audit.stock_daily_recovery_value_sha256(reviewed_day);
+
+    if approved_basis is null or exists (
+        select from fact.stock_daily_1d
+        where trade_date = reviewed_day and amount > 0
+          and coalesce(market, '') not in ('SHSE', 'SZSE', 'BJSE', 'BSE', 'BJ')
+    ) then
+        return null;
+    end if;
+
+    select jsonb_agg(jsonb_build_array(
+        market, code, source,
+        encode(float8send(main_inflow), 'hex'), encode(float8send(main_outflow), 'hex'),
+        encode(float8send(net_inflow), 'hex'), encode(float8send(active_buy_amount), 'hex')
+    ) order by market collate "C", code collate "C")
+    into money_values
+    from fact.stock_money_flow_daily
+    where trade_date = reviewed_day and coalesce(market, '') not in ('BJSE', 'BSE', 'BJ');
+
+    select jsonb_agg(jsonb_build_array(
+        market, code, source,
+        encode(float8send(turnover_rate), 'hex'), encode(float8send(total_share), 'hex'),
+        encode(float8send(float_share), 'hex'), encode(float8send(free_share), 'hex'),
+        encode(float8send(dv_ratio), 'hex'), encode(float8send(dv_ttm), 'hex'),
+        encode(float8send(total_mv), 'hex'), encode(float8send(float_mv), 'hex')
+    ) order by market collate "C", code collate "C")
+    into indicator_values
+    from fact.stock_market_indicators_daily
+    where trade_date = reviewed_day and coalesce(market, '') not in ('BJSE', 'BSE', 'BJ');
+
+    if money_values is null or indicator_values is null then
+        return null;
+    end if;
+    return encode(sha256(convert_to(jsonb_build_array(
+        approved_basis, money_values, indicator_values
+    )::text, 'UTF8')), 'hex');
+end;
+$$;
+
+-- Call within the same SQL statement that reads financial facts.
+create or replace function audit.stock_daily_financial_readable(reviewed_day date)
+returns boolean language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+    select exists (
+        select from audit.stock_daily_financial_read_identity stored
+        where stored.trade_date = reviewed_day
+          and stored.read_identity_sha256 = audit.stock_daily_financial_read_identity_sha256(reviewed_day)
+    );
+$$;
+
+create or replace function audit.capture_stock_daily_financial_read_identity()
+returns trigger language plpgsql security definer
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+    insert into audit.stock_daily_financial_read_identity (trade_date, read_identity_sha256)
+    values (new.trade_date, audit.stock_daily_financial_read_identity_sha256(new.trade_date));
+    return null;
+end;
+$$;
+
+revoke execute on function audit.capture_stock_daily_financial_read_identity() from public;
+
+-- A previously committed financial review cannot mint a new read identity.
+create or replace trigger markethub_capture_financial_read_identity
+after insert on audit.stock_daily_financial_review
+for each row when (new.trade_date = date '2026-11-19')
+execute function audit.capture_stock_daily_financial_read_identity();
+
+-- Invalidate an existing research dataset once, before creating new state or
+-- replacing managed dependencies.
+update audit.dataset_version_state
+set generation = generation + 1, updated_at_utc = clock_timestamp()
+where dataset_id = 'stock_research_daily'
+  and not exists (
+      select from audit.dataset_version_dependency
+      where dataset_id = 'stock_research_daily'
+        and source_schema = 'audit' and source_table = 'stock_daily_financial_read_identity'
+  );
 
 insert into audit.dataset_version_state(dataset_id,baseline_id,generation)
 select dataset_id,md5(dataset_id || clock_timestamp()::text || random()::text || txid_current()::text),1
@@ -259,11 +367,14 @@ values
     ('concept_daily_1d','ref','concept','query_read_v3'),
     ('concept_daily_1d','ref','concept_stock_membership','query_read_v3'),
     ('concept_daily_1d','fact','stock_daily_1d','query_read_v3'),
+    ('stock_research_daily','fact','stock_daily_1d','query_read_v3'),
     ('stock_research_daily','fact','stock_financial_pit_factor','query_read_v3'),
     ('stock_research_daily','fact','stock_listing_board_history','query_read_v3'),
     ('stock_research_daily','fact','stock_market_indicators_daily','query_read_v3'),
     ('stock_research_daily','fact','stock_money_flow_daily','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_financial_review','query_read_v3'),
+    ('stock_research_daily','audit','stock_daily_recovery_scope','query_read_v3'),
+    ('stock_research_daily','audit','stock_daily_financial_read_identity','query_read_v3'),
     ('stock_research_daily','fact','stock_price_band_daily','query_read_v3')
 on conflict (dataset_id,source_schema,source_table) do update set managed_by=excluded.managed_by;
 
@@ -361,6 +472,7 @@ begin
             to_regclass('audit.stock_daily_recovery_scope'),
             to_regclass('audit.stock_daily_reviewed_fact_identity'),
             to_regclass('audit.stock_daily_financial_review'),
+            to_regclass('audit.stock_daily_financial_read_identity'),
             to_regclass('ref.stock_code_migration')
         ] loop
             if target is not null and not exists (
