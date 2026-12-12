@@ -164,8 +164,9 @@ def review_source_approval(
 def require_approved_stock_quote(cursor) -> dict[str, str]:
     quote = cursor.execute(
         """
-        select approval_sha256, fact_rehearsal_sha256, daily_values_sha256 as quote_values_sha256
-        from audit.stock_daily_recovery_publication_review(%s::date)
+        select approval_sha256, fact_rehearsal_sha256, daily_values_sha256 as quote_values_sha256,
+               catalog_release_review_sha256, catalog_recovery_identity_sha256
+        from audit.stock_daily_formal_publication_review(%s::date)
         """,
         (TARGET_TRADE_DATE,),
     ).fetchone()

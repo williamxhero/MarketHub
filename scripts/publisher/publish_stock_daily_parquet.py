@@ -22,7 +22,12 @@ from services.daily_coverage_read_model import (
     inspect_stock_daily_day,
     mark_stock_daily_publication_online,
 )
-from services.dataset_versions import STOCK_DAILY_SCOPE, dataset_version_from_state, has_current_stock_daily_scope
+from services.dataset_versions import (
+    DATED_RECOVERY_FORMAL_PINS,
+    STOCK_DAILY_SCOPE,
+    dataset_version_from_state,
+    has_current_stock_daily_scope,
+)
 from services.market_data_version import current_market_data_version
 
 try:
@@ -51,7 +56,6 @@ DATASET_ID = "stock_daily_1d"
 SCHEMA_VERSION = "markethub-stock-daily-parquet-v1"
 PUBLISH_LOCK_NAME = "markethub-stock-daily-parquet-publish"
 DATED_RECOVERY_DATE = date(2026, 11, 19)
-DATED_RECOVERY_PINS = ("approval_sha256", "fact_rehearsal_sha256", "daily_values_sha256")
 LOGGER = logging.getLogger(__name__)
 _SOURCE_FLOAT_FIELDS = frozenset(
     {
@@ -783,16 +787,17 @@ def _verify_reviewed_days(snapshot: psycopg.Connection[Any]) -> set[date]:
 def _dated_recovery_review(connection: psycopg.Connection[Any]) -> dict[str, str]:
     try:
         review = connection.execute(
-            "select * from audit.stock_daily_recovery_publication_review(%s::date)", (DATED_RECOVERY_DATE,),
+            "select * from audit.stock_daily_formal_publication_review(%s::date)", (DATED_RECOVERY_DATE,),
         ).fetchone()
-    except psycopg.errors.UndefinedFunction as exc:
+    except (psycopg.errors.UndefinedFunction, psycopg.errors.UndefinedTable,
+            psycopg.errors.UndefinedColumn, psycopg.errors.InsufficientPrivilege) as exc:
         raise RuntimeError("dated stock daily publication requires the recovery proof migration") from exc
     if review is None or not all(
         isinstance(review.get(field), str) and re.fullmatch(r"[0-9a-f]{64}", review[field])
-        for field in DATED_RECOVERY_PINS
+        for field in DATED_RECOVERY_FORMAL_PINS
     ):
         raise RuntimeError(f"dated stock daily publication proof is missing or stale for {DATED_RECOVERY_DATE}")
-    return {"trade_date": DATED_RECOVERY_DATE.isoformat(), **{field: review[field] for field in DATED_RECOVERY_PINS}}
+    return {"trade_date": DATED_RECOVERY_DATE.isoformat(), **{field: review[field] for field in DATED_RECOVERY_FORMAL_PINS}}
 
 
 def _scoped_reusable_partitions(parent: Path, dataset_version: str) -> list[dict[str, Any]]:

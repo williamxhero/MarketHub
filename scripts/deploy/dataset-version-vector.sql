@@ -186,20 +186,39 @@ begin
 end;
 $$;
 
-create or replace function audit.stock_daily_recovery_publication_review(reviewed_day date)
-returns table(approval_sha256 text, fact_rehearsal_sha256 text, daily_values_sha256 text)
+create or replace function audit.stock_daily_formal_publication_review(reviewed_day date)
+returns table(approval_sha256 text, fact_rehearsal_sha256 text, daily_values_sha256 text,
+              catalog_release_review_sha256 text, catalog_recovery_identity_sha256 text)
 language sql stable
 set search_path = pg_catalog, pg_temp
 as $$
-    select identity.approval_sha256, identity.fact_rehearsal_sha256, identity.daily_values_sha256
+    select identity.approval_sha256, identity.fact_rehearsal_sha256, identity.daily_values_sha256,
+           catalog.catalog_release_review_sha256,
+           encode(sha256(convert_to(jsonb_build_array(
+               'stock_daily_catalog_recovery_identity_v1',
+               catalog.catalog_release_review_sha256, catalog.release_archive_sha256,
+               catalog.catalog_approval_sha256, catalog.release_approval_sha256,
+               catalog.ordinary_facts_review_sha256, catalog.membership_sha256
+           )::text, 'UTF8')), 'hex')
     from audit.stock_daily_reviewed_fact_identity identity
     join audit.stock_daily_adjustment_basis_review basis using (trade_date)
     join audit.stock_daily_recovery_scope scope using (trade_date)
+    join audit.stock_daily_catalog_recovery_review catalog using (trade_date)
     where identity.trade_date = reviewed_day
       and identity.approval_sha256 = basis.approval_sha256
       and identity.fact_rehearsal_sha256 = basis.fact_rehearsal_sha256
       and identity.fact_rehearsal_sha256 = scope.fact_rehearsal_sha256
       and identity.daily_values_sha256 = audit.stock_daily_recovery_value_sha256(reviewed_day);
+$$;
+
+-- Keep the existing caller shape while requiring the complete formal review.
+create or replace function audit.stock_daily_recovery_publication_review(reviewed_day date)
+returns table(approval_sha256 text, fact_rehearsal_sha256 text, daily_values_sha256 text)
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+    select review.approval_sha256, review.fact_rehearsal_sha256, review.daily_values_sha256
+    from audit.stock_daily_formal_publication_review(reviewed_day) review;
 $$;
 
 -- Bind the financial receipt to the independently approved quote publication.
@@ -219,7 +238,7 @@ begin
 
     begin
         select jsonb_build_array(
-            'stock_daily_financial_read_with_quote_review_v1',
+            'stock_daily_financial_read_with_formal_quote_review_v2',
             to_jsonb(receipt) - 'recorded_at_utc',
             to_jsonb(scope) - 'recorded_at_utc',
             to_jsonb(quote)
@@ -227,7 +246,7 @@ begin
         into approved_basis
         from audit.stock_daily_financial_review receipt
         join audit.stock_daily_recovery_scope scope using (trade_date)
-        cross join audit.stock_daily_recovery_publication_review(reviewed_day) quote
+        cross join audit.stock_daily_formal_publication_review(reviewed_day) quote
         where receipt.trade_date = reviewed_day
           and receipt.fact_rehearsal_sha256 = quote.fact_rehearsal_sha256
           and receipt.quote_values_sha256 = quote.daily_values_sha256;
@@ -303,16 +322,35 @@ after insert on audit.stock_daily_financial_review
 for each row when (new.trade_date = date '2026-11-19')
 execute function audit.capture_stock_daily_financial_read_identity();
 
--- Invalidate the old research version once when the quote review starts
--- governing financial reads.
-update audit.dataset_version_state
+-- Advance existing versions when formal eligibility changes. An older daily
+-- dataset without the scope dependency is already advanced below.
+update audit.dataset_version_state state
 set generation = generation + 1, updated_at_utc = clock_timestamp()
-where dataset_id = 'stock_research_daily'
+where (state.dataset_id = 'stock_research_daily' or (
+    state.dataset_id = 'stock_daily_1d' and exists (
+        select from audit.dataset_version_dependency
+        where dataset_id = state.dataset_id and source_schema = 'audit' and source_table = 'stock_daily_recovery_scope'
+    )
+))
   and not exists (
       select from audit.dataset_version_dependency
-      where dataset_id = 'stock_research_daily'
-        and source_schema = 'audit' and source_table = 'stock_daily_adjustment_basis_review'
+      where dataset_id = state.dataset_id
+        and source_schema = 'audit' and source_table = 'stock_daily_catalog_recovery_review'
   );
+
+do $$
+begin
+    if to_regclass('audit.market_data_version_state') is not null and not exists (
+        select from audit.dataset_version_dependency
+        where dataset_id = 'stock_daily_1d' and source_schema = 'audit'
+          and source_table = 'stock_daily_catalog_recovery_review'
+    ) then
+        update audit.market_data_version_state
+        set generation = generation + 1, updated_at_utc = clock_timestamp()
+        where singleton;
+    end if;
+end;
+$$;
 
 insert into audit.dataset_version_state(dataset_id,baseline_id,generation)
 select dataset_id,md5(dataset_id || clock_timestamp()::text || random()::text || txid_current()::text),1
@@ -364,7 +402,9 @@ values
     ('stock_daily_1d','ref','trade_calendar','query_read_v3'),
     ('stock_daily_1d','ref','stock_code_migration','query_read_v3'),
     ('stock_daily_1d','audit','stock_daily_recovery_scope','query_read_v3'),
+    ('stock_daily_1d','audit','stock_daily_adjustment_basis_review','query_read_v3'),
     ('stock_daily_1d','audit','stock_daily_reviewed_fact_identity','query_read_v3'),
+    ('stock_daily_1d','audit','stock_daily_catalog_recovery_review','query_read_v3'),
     ('stock_bar_1m','audit','stock_bar_1m_write_event','query_read_v3'),
     ('stock_bar_1m','fact','stock_daily_1d','query_read_v3'),
     ('stock_bar_1m','fact','stock_suspension_history','query_read_v3'),
@@ -395,6 +435,7 @@ values
     ('stock_research_daily','fact','stock_money_flow_daily','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_adjustment_basis_review','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_reviewed_fact_identity','query_read_v3'),
+    ('stock_research_daily','audit','stock_daily_catalog_recovery_review','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_financial_review','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_recovery_scope','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_financial_read_identity','query_read_v3'),
@@ -495,6 +536,7 @@ begin
             to_regclass('audit.stock_daily_recovery_scope'),
             to_regclass('audit.stock_daily_adjustment_basis_review'),
             to_regclass('audit.stock_daily_reviewed_fact_identity'),
+            to_regclass('audit.stock_daily_catalog_recovery_review'),
             to_regclass('audit.stock_daily_financial_review'),
             to_regclass('audit.stock_daily_financial_read_identity'),
             to_regclass('ref.stock_code_migration')
