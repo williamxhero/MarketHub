@@ -12,13 +12,14 @@ import pyarrow as pa
 
 from quotemux import QuoteMuxPublicReader
 from quotemux.infra.db.read_client import QueryBatch, ReadOnlyClient
+from quotemux.stock_scope import scoped_stock_code, stock_market_condition
 from routers.stock_quote_models import StockQuotesQueryPayload
-from services.dataset_versions import require_dataset_version
+from services.dataset_versions import STOCK_1M_DATASET_ID, require_dataset_version
+from services.minute_coverage_read_model import CONFIRMED_STOCK_1M_SUSPENSION
 from services.request_timing import record_stage_ms
 from services.stock_quotes_arrow import ARROW_MEDIA_TYPE, ARROW_SCHEMA, ARROW_SCHEMA_VERSION
 
 
-STOCK_1M_DATASET_ID = "stock_bar_1m"
 ARROW_RECORD_BATCH_ROWS = 8_192
 
 
@@ -78,6 +79,17 @@ def _bounds(payload: StockQuotesQueryPayload) -> tuple[datetime, datetime]:
     return start, end
 
 
+def _scoped_payload(payload: StockQuotesQueryPayload) -> StockQuotesQueryPayload:
+    try:
+        codes = list(dict.fromkeys(scoped_stock_code(code) for code in payload.codes))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "STOCK_CODE_SCOPE_INVALID", "message": "股票代码必须属于沪深市场且与市场标记一致"},
+        ) from exc
+    return payload.model_copy(update={"codes": codes})
+
+
 def _expected_minutes(start: datetime, end: datetime) -> tuple[datetime, ...]:
     rows: list[datetime] = []
     current = start.date()
@@ -110,16 +122,11 @@ def _confirmed_suspension_codes(codes: list[str], trade_date: date) -> set[str]:
     if not codes:
         return set()
     batch = _READ_CLIENT.query_batch(
-        """select distinct btrim(daily.code) as code
+        f"""select distinct btrim(daily.code) as code
            from fact.stock_daily_1d daily
            where daily.trade_date=%s and daily.code=any(%s::text[])
-             and daily.is_suspended is true and daily.volume=0 and daily.amount=0
-             and exists (
-                 select 1 from fact.stock_suspension_history suspension
-                 where suspension.market=daily.market and suspension.code=daily.code
-                   and suspension.status='suspended'
-                   and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-             )""",
+             and {stock_market_condition("daily")}
+             and {CONFIRMED_STOCK_1M_SUSPENSION}""",
         (trade_date, codes),
         stage="stock_1m_suspensions",
     )
@@ -299,6 +306,7 @@ def _body(stream, schema: pa.Schema, expected_rows: int, limit: int | None) -> I
 def prepare_arrow(payload: StockQuotesQueryPayload) -> PreparedStock1mArrow:
     if payload.freq != "1m" or payload.count is not None:
         raise ValueError("stock 1m Arrow fast path requires freq=1m and count omitted")
+    payload = _scoped_payload(payload)
     started = time.perf_counter()
     start, end = _bounds(payload)
     dataset_version = require_dataset_version(STOCK_1M_DATASET_ID, payload.dataset_version, payload.data_version)
@@ -344,6 +352,7 @@ def prepare_arrow(payload: StockQuotesQueryPayload) -> PreparedStock1mArrow:
 def build_json(payload: StockQuotesQueryPayload) -> dict[str, object]:
     if payload.freq != "1m" or payload.count is not None:
         raise ValueError("stock 1m JSON fast path requires freq=1m and count omitted")
+    payload = _scoped_payload(payload)
     start, end = _bounds(payload)
     dataset_version = require_dataset_version(STOCK_1M_DATASET_ID, payload.dataset_version, payload.data_version)
     stream = _READER.open_stock_1m_batch_stream(payload.codes, start, end, batch_size=ARROW_RECORD_BATCH_ROWS)

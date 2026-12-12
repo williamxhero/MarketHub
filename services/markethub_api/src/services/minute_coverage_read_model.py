@@ -10,10 +10,22 @@ import psycopg
 from psycopg.rows import dict_row
 
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
-from services.dataset_versions import dataset_version_from_state
+from quotemux.stock_scope import stock_market_condition
+from services.dataset_versions import STOCK_1M_DATASET_ID, dataset_version_from_state
 
 
-DATASET_ID = "stock_bar_1m"
+DATASET_ID = STOCK_1M_DATASET_ID
+CONFIRMED_STOCK_1M_SUSPENSION = """
+    daily.is_suspended is true
+    and daily.volume is not distinct from 0
+    and daily.amount is not distinct from 0
+    and exists (
+        select 1 from fact.stock_suspension_history suspension
+        where suspension.market=daily.market and suspension.code=daily.code
+          and suspension.status='suspended'
+          and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
+    )
+"""
 
 
 def _connect() -> psycopg.Connection[Any]:
@@ -46,23 +58,25 @@ def _require_generation(connection: psycopg.Connection[Any], expected: dict[str,
 def inspect_stock_1m_daily_coverage(
     connection: psycopg.Connection[Any], start: date | None = None, end: date | None = None,
 ) -> dict[str, Any]:
-    """Check the entire retained minute horizon in the caller's repeatable-read snapshot."""
+    """Check the retained SH/SZ minute horizon in the caller's repeatable-read snapshot."""
     # Bind the bounds before scanning the hypertable so Timescale can plan
     # chunk access with concrete dates. Both queries use the same snapshot.
     totals = connection.execute(
         "select count(*)::bigint groups,coalesce(sum(row_count),0)::bigint rows,"
         "min(trade_date) first,max(trade_date) last,"
-        "least(%s::date,min(trade_date),(select min(bar_time)::date from fact.stock_bar_1m)) validation_first,"
-        "greatest(%s::date,max(trade_date),(select max(bar_time)::date from fact.stock_bar_1m),"
-        "(select max(trade_date) from fact.stock_daily_1d)) validation_last "
-        "from readmodel.stock_bar_1m_daily_coverage",
+        f"least(%s::date,min(trade_date),(select min(bar_time)::date from fact.stock_bar_1m bars "
+        f"where {stock_market_condition('bars')})) validation_first,"
+        f"greatest(%s::date,max(trade_date),(select max(bar_time)::date from fact.stock_bar_1m bars "
+        f"where {stock_market_condition('bars')}),"
+        f"(select max(trade_date) from fact.stock_daily_1d daily where {stock_market_condition('daily')})) validation_last "
+        f"from readmodel.stock_bar_1m_daily_coverage coverage where {stock_market_condition('coverage')}",
         (start, end),
     ).fetchone()
     summary = dict(totals or {})
     first, last = summary.pop("validation_first"), summary.pop("validation_last")
     grid = list(EXPECTED_INTRADAY_BAR_TIMES["1m"])
     validation = connection.execute(
-        """
+        f"""
         with bounds as (
             select %s::date as first, %s::date as last
         ), open_dates as (
@@ -72,12 +86,7 @@ def inspect_stock_1m_daily_coverage(
         ), expected as (
             select daily.market, daily.code, daily.trade_date
             from open_dates join fact.stock_daily_1d daily using (trade_date)
-            where not daily.is_suspended and not exists (
-                select 1 from fact.stock_suspension_history suspension
-                where suspension.market=daily.market and suspension.code=daily.code
-                  and suspension.status='suspended' and daily.volume=0 and daily.amount=0
-                  and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-            )
+            where {stock_market_condition("daily")} and not ({CONFIRMED_STOCK_1M_SUSPENSION})
         ), actual as (
             select market, code, bar_time::date as trade_date, count(*) as total,
                    min(bar_time) as first_bar, max(bar_time) as last_bar,
@@ -87,26 +96,32 @@ def inspect_stock_1m_daily_coverage(
                        and low > 0 and high < 'Infinity'::float8
                        and open between low and high and close between low and high
                        and volume >= 0 and amount >= 0 and amount < 'Infinity'::float8) as valid
-            from fact.stock_bar_1m
-            where bar_time >= %s::date and bar_time < %s::date + 1
+            from fact.stock_bar_1m bars
+            where {stock_market_condition("bars")} and bar_time >= %s::date and bar_time < %s::date + 1
             group by market, code, bar_time::date
+        ), scoped_coverage as (
+            select market, code, trade_date, row_count, first_bar_time, last_bar_time
+            from readmodel.stock_bar_1m_daily_coverage coverage
+            where {stock_market_condition("coverage")}
         )
         select counts.eligible,
                (select count(*) from open_dates d where not exists (
                    select 1 from expected e where e.trade_date=d.trade_date
                )) as missing_daily_dates,
                (select count(distinct daily.trade_date) from fact.stock_daily_1d daily, bounds
-                where daily.trade_date between bounds.first and bounds.last and not exists (
+                where {stock_market_condition("daily")}
+                  and daily.trade_date between bounds.first and bounds.last and not exists (
                     select 1 from open_dates d where d.trade_date=daily.trade_date
                 )) as missing_calendar_dates,
                (select count(*) from fact.stock_daily_1d daily, bounds
-                where daily.trade_date between bounds.first and bounds.last and daily.is_suspended
+                where {stock_market_condition("daily")}
+                  and daily.trade_date between bounds.first and bounds.last and daily.is_suspended
                   and (daily.volume <> 0 or daily.amount <> 0)) as conflicting_suspensions,
                -- A group-count mismatch proves incompleteness without scanning
                -- all bars. Equal counts still require the exact key comparison.
                case when counts.eligible <> %s::bigint then null::bigint else (
                    select count(*) from expected e full join actual a using (market,code,trade_date)
-                   full join readmodel.stock_bar_1m_daily_coverage c using (market,code,trade_date)
+                   full join scoped_coverage c using (market,code,trade_date)
                    where e.code is null or a.valid is distinct from %s::bigint
                       or a.total is distinct from a.valid or c.row_count is distinct from a.valid
                       or c.first_bar_time is distinct from a.first_bar or c.last_bar_time is distinct from a.last_bar
@@ -175,7 +190,8 @@ def build_stock_1m_daily_coverage(start: date | None = None, end: date | None = 
         connection.execute("set transaction isolation level repeatable read")
         state = _dataset_state(connection)
         bounds = connection.execute(
-            "select min(bar_time)::date first,max(bar_time)::date last from fact.stock_bar_1m"
+            "select min(bar_time)::date first,max(bar_time)::date last from fact.stock_bar_1m bars "
+            f"where {stock_market_condition('bars')}"
         ).fetchone()
     first = start or bounds["first"]
     last = end or bounds["last"]
@@ -220,13 +236,16 @@ def _rebuild_months(first: date, last: date, state: dict[str, Any]) -> dict[str,
             connection.execute("set local statement_timeout='0'")
             _require_generation(connection, state)
             connection.execute(
-                "delete from readmodel.stock_bar_1m_daily_coverage where trade_date >= %s and trade_date < %s",
+                "delete from readmodel.stock_bar_1m_daily_coverage coverage "
+                f"where {stock_market_condition('coverage')} and trade_date >= %s and trade_date < %s",
                 (chunk_start, chunk_end),
             )
             inserted = connection.execute(
                 "insert into readmodel.stock_bar_1m_daily_coverage(market,code,trade_date,row_count,first_bar_time,last_bar_time,updated_at) "
-                "select market,btrim(code),bar_time::date,count(*)::int,min(bar_time),max(bar_time),clock_timestamp() from fact.stock_bar_1m "
-                "where bar_time >= %s::date and bar_time < %s::date group by market,btrim(code),bar_time::date",
+                "select market,btrim(code),bar_time::date,count(*)::int,min(bar_time),max(bar_time),clock_timestamp() "
+                "from fact.stock_bar_1m bars "
+                f"where {stock_market_condition('bars')} and bar_time >= %s::date and bar_time < %s::date "
+                "group by market,btrim(code),bar_time::date",
                 (chunk_start, chunk_end),
             ).rowcount
         month_results.append({"start": chunk_start.isoformat(), "end_exclusive": chunk_end.isoformat(), "groups": inserted})
