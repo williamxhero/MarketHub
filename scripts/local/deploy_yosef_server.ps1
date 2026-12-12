@@ -175,8 +175,12 @@ if ($isDatedReview) {
         "--release-approval" = Get-LocalDatedReviewPath $DatedCatalogReleaseApproval
         "--ordinary-facts-review" = Get-LocalDatedReviewPath $DatedCatalogOrdinaryFactsReview
     }
+    $datedEvidenceSuffix = 'json|evidence'
+    if ($DatedCatalogTargetTradeDate -ceq '2026-11-19') {
+        $datedEvidenceSuffix += '|raw'
+    }
     foreach ($item in Get-ChildItem -LiteralPath $datedReviewPaths["--evidence-root"] -Force) {
-        if ($item.Name -match '^[0-9a-f]{64}\.(json|evidence)$' -and
+        if ($item.Name -match "^[0-9a-f]{64}\.($datedEvidenceSuffix)$" -and
             ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
             throw "Dated release review rejects linked catalog evidence: $($item.Name)"
         }

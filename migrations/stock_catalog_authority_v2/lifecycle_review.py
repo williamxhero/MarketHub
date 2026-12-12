@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tarfile
 import unicodedata
 
@@ -225,12 +226,13 @@ def _check_receipt(
 def _local_evidence(directory: Path, name: str) -> Path:
     path = directory / name
     try:
-        resolved = path.resolve(strict=True)
-        if resolved != directory.resolve(strict=True) / name:
-            raise EvidenceError(f"dated source evidence must be a direct local file: {name}")
-    except (OSError, RuntimeError) as exc:
+        info = path.lstat()
+    except OSError as exc:
         raise EvidenceError(f"cannot resolve dated source evidence: {name}") from exc
-    return resolved
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise EvidenceError(f"dated source evidence must be a direct local file: {name}")
+    return path
 
 
 def _reject_live_original(payload: bytes, pin: str) -> None:
