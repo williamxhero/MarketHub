@@ -43,6 +43,62 @@ EFFECTIVE_DATE_SEMANTICS = (
     "membership eligibility uses the stored valid_from/valid_to interval on the trade date; "
     "knowledge_time is neither read nor inferred"
 )
+OUTSIDE_SCOPE_BARS = "CONCEPT_DAILY_BAR_MARKET_SCOPE_UNAVAILABLE"
+
+
+def _stock_membership_scope(alias: str) -> str:
+    return f"""coalesce((
+        ({alias}.stock_market = 'SHSE' and {alias}.stock_code ~ '^(6[0-9]{{5}}|900[0-9]{{3}}|5[0-9]{{5}})$')
+        or ({alias}.stock_market = 'SZSE' and {alias}.stock_code ~ '^[01237][0-9]{{5}}$')
+    ), false)"""
+
+
+def _catalog_market_scope(alias: str) -> str:
+    return (
+        f"upper(btrim(coalesce({alias}.market, ''))) "
+        "not in ('BJ', 'BSE', 'BJSE', 'XBEI', 'BEIJING', '北交所', '北京证券交易所')"
+    )
+
+
+def _concept_market_scope(concept_id: str) -> str:
+    return (
+        "not exists (select 1 from ref.concept market_catalog "
+        f"where market_catalog.concept_id = {concept_id} and not ({_catalog_market_scope('market_catalog')}))"
+    )
+
+
+def _membership_exists(concept_id: str, trade_day: str = "", *, outside: bool = False) -> str:
+    date_scope = (
+        f"and effective_membership.valid_from <= {trade_day} "
+        f"and (effective_membership.valid_to is null or effective_membership.valid_to >= {trade_day})"
+        if trade_day else ""
+    )
+    condition = _stock_membership_scope("effective_membership")
+    return (
+        "exists (select 1 from ref.concept_stock_membership effective_membership "
+        f"where effective_membership.concept_id = {concept_id} "
+        f"and {'not ' if outside else ''}{condition} {date_scope})"
+    )
+
+
+def _observed_concept_scope(concept_id: str, trade_day: str = "", *, require_in_scope: bool = False) -> str:
+    inside = _membership_exists(concept_id, trade_day)
+    if require_in_scope:
+        return inside
+    outside = _membership_exists(concept_id, trade_day, outside=True)
+    return f"({inside} or not {outside})"
+
+
+def _daily_concept_scope(alias: str, pit_mode: PITMode) -> str:
+    concept_id = f"{alias}.concept_id"
+    effective_date = _uses_effective_date(pit_mode)
+    conditions = [
+        _concept_market_scope(concept_id),
+        _observed_concept_scope(concept_id, f"{alias}.trade_date", require_in_scope=effective_date),
+    ]
+    if not effective_date:
+        conditions.append(_observed_concept_scope(concept_id))
+    return " and ".join(conditions)
 
 
 def _uses_effective_date(pit_mode: PITMode) -> bool:
@@ -153,7 +209,18 @@ def _snapshot_catalog_rows(concept_ids: list[str], trade_date: str) -> int | Non
     """
     if concept_ids or not trade_date:
         return None
-    frame = query_dataframe("select count(*) as catalog_rows from ref.concept where concept_id <> '000000'")
+    frame = query_dataframe(
+        f"""
+        with target as (select %s::date as trade_date)
+        select count(*) as catalog_rows
+        from ref.concept catalog cross join target
+        where catalog.concept_id <> '000000'
+          and {_catalog_market_scope('catalog')}
+          and {_observed_concept_scope('catalog.concept_id')}
+          and {_observed_concept_scope('catalog.concept_id', 'target.trade_date')}
+        """,
+        (trade_date,),
+    )
     return int(frame.iloc[0]["catalog_rows"]) if not frame.empty else 0
 
 
@@ -161,24 +228,17 @@ def _snapshot_effective_membership_rows(concept_ids: list[str], trade_date: str)
     if concept_ids or not trade_date:
         return None
     frame = query_dataframe(
-        """
-        select count(distinct concept_id) as expected_rows
-        from ref.concept_stock_membership
-        where valid_from <= %s::date
-          and (valid_to is null or valid_to >= %s::date)
+        f"""
+        select count(distinct membership.concept_id) as expected_rows
+        from ref.concept_stock_membership membership
+        where membership.valid_from <= %s::date
+          and (membership.valid_to is null or membership.valid_to >= %s::date)
+          and {_stock_membership_scope('membership')}
+          and {_concept_market_scope('membership.concept_id')}
         """,
         (trade_date, trade_date),
     )
     return int(frame.iloc[0]["expected_rows"]) if not frame.empty else 0
-
-
-def _effective_membership_exists(daily_alias: str) -> str:
-    return (
-        "exists (select 1 from ref.concept_stock_membership effective_membership "
-        f"where effective_membership.concept_id = {daily_alias}.concept_id "
-        f"and effective_membership.valid_from <= {daily_alias}.trade_date "
-        f"and (effective_membership.valid_to is null or effective_membership.valid_to >= {daily_alias}.trade_date))"
-    )
 
 
 def _pit_columns_available() -> bool:
@@ -201,18 +261,18 @@ def _pit_quality_issues(columns_available: bool, unknown_count: int, not_visible
 
 def get_catalog_research(category: str, market: str, status: str, limit: int, offset: int, data_version: str) -> ConceptCatalogEnvelope:
     version = require_market_data_version(data_version)
-    clauses = ["concept_id <> '000000'"]
+    clauses = ["concept_id <> '000000'", _catalog_market_scope("concept"), _observed_concept_scope("concept.concept_id")]
     params: list[object] = []
     for column, value in (("concept_type", category), ("market", market), ("status", status)):
         if value:
             clauses.append(f"{column} = %s")
             params.append(value)
-    count_frame = query_dataframe(f"select count(*) as total_rows from ref.concept where {' and '.join(clauses)}", tuple(params))
+    count_frame = query_dataframe(f"select count(*) as total_rows from ref.concept concept where {' and '.join(clauses)}", tuple(params))
     frame = query_dataframe(
         f"""
         select concept_id, coalesce(concept_type, '') as concept_type, coalesce(name, '') as name,
                coalesce(market, '') as market, coalesce(status, '') as status
-        from ref.concept
+        from ref.concept concept
         where {' and '.join(clauses)}
         order by concept_id
         limit %s offset %s
@@ -225,7 +285,7 @@ def get_catalog_research(category: str, market: str, status: str, limit: int, of
     issues = [] if total > 0 else ["CONCEPT_CATALOG_EMPTY"]
     return ConceptCatalogEnvelope(
         items=[ConceptCatalogResearchItem(**row) for row in rows],
-        meta=_meta(version=version, rows=len(rows), total_rows=total, issues=issues, sources={"ref.concept"}),
+        meta=_meta(version=version, rows=len(rows), total_rows=total, issues=issues, sources={"ref.concept", "ref.concept_stock_membership"}),
     )
 
 
@@ -242,7 +302,7 @@ def get_daily_bars_research(
 ) -> ConceptDailyBarsEnvelope:
     _validate_date_range(trade_date, start_date, end_date)
     version = require_market_data_version(data_version)
-    clauses: list[str] = []
+    clauses = [_daily_concept_scope("daily", pit_mode)]
     params: list[object] = []
     if concept_ids:
         clauses.append("daily.concept_id = any(%s)")
@@ -256,28 +316,36 @@ def get_daily_bars_research(
     if end_date:
         clauses.append("daily.trade_date <= %s::date")
         params.append(end_date)
-    if _uses_effective_date(pit_mode):
-        clauses.append(_effective_membership_exists("daily"))
-    where_sql = f"where {' and '.join(clauses)}" if clauses else ""
+    outside_scope = _membership_exists("daily.concept_id", "daily.trade_date", outside=True)
+    where_sql = f"where {' and '.join(clauses)}"
     count_frame = query_dataframe(
         f"""
         select count(*) as total_rows,
-               count(*) filter (where open is null or high is null or low is null or close is null) as missing_ohlc
+               count(*) filter (where open is null or high is null or low is null or close is null) as missing_ohlc,
+               count(*) filter (where {outside_scope}) as outside_scope_bars
         from fact.concept_daily_1d daily
         {where_sql}
         """,
         tuple(params),
     )
+    quote_fields = ", ".join(
+        f"case when not scoped.outside_scope then scoped.{field} end as {field}"
+        for field in ("open", "high", "low", "close", "volume", "amount")
+    )
     frame = query_dataframe(
         f"""
-        select daily.concept_id, coalesce(concept.name, '') as concept_name,
-               daily.trade_date::text as trade_date, daily.open, daily.high, daily.low, daily.close,
-               daily.volume, daily.amount
-        from fact.concept_daily_1d daily
-        left join ref.concept concept on concept.concept_id = daily.concept_id
-        {where_sql}
-        order by daily.concept_id, daily.trade_date
-        limit %s offset %s
+        with scoped as materialized (
+            select daily.*, {outside_scope} as outside_scope
+            from fact.concept_daily_1d daily
+            {where_sql}
+            order by daily.concept_id, daily.trade_date
+            limit %s offset %s
+        )
+        select scoped.concept_id, coalesce(concept.name, '') as concept_name,
+               scoped.trade_date::text as trade_date, {quote_fields}
+        from scoped
+        left join ref.concept concept on concept.concept_id = scoped.concept_id
+        order by scoped.concept_id, scoped.trade_date
         """,
         tuple(params + [limit, offset]),
     )
@@ -285,6 +353,7 @@ def get_daily_bars_research(
     _validate_after_read(version)
     total = int(count_frame.iloc[0]["total_rows"]) if not count_frame.empty else 0
     missing_ohlc = int(count_frame.iloc[0]["missing_ohlc"]) if not count_frame.empty else 0
+    outside_scope_bars = int(count_frame.iloc[0].get("outside_scope_bars", 0)) if not count_frame.empty else 0
     catalog_rows = _snapshot_catalog_rows(concept_ids, trade_date) if pit_mode == "strict" else None
     effective_rows = _snapshot_effective_membership_rows(concept_ids, trade_date) if _uses_effective_date(pit_mode) else None
     issues: list[str] = []
@@ -292,12 +361,16 @@ def get_daily_bars_research(
         issues.append("CONCEPT_DAILY_BARS_EMPTY")
     if missing_ohlc:
         issues.append(f"CONCEPT_DAILY_OHLC_UNAVAILABLE:{missing_ohlc}")
+    if outside_scope_bars:
+        issues.append(f"{OUTSIDE_SCOPE_BARS}:{outside_scope_bars}")
     if catalog_rows is not None and total != catalog_rows:
         issues.append(f"CONCEPT_DAILY_CATALOG_COVERAGE_INCOMPLETE:{total}/{catalog_rows}")
     if effective_rows is not None and total != effective_rows:
         issues.append(f"CONCEPT_DAILY_EFFECTIVE_MEMBERSHIP_COVERAGE_INCOMPLETE:{total}/{effective_rows}")
     if len(rows) != total:
         issues.append(f"CONCEPT_DAILY_BARS_TRUNCATED:{len(rows)}/{total}")
+    if _uses_effective_date(pit_mode):
+        issues.append(_effective_date_issue(pit_mode))
     result = ConceptDailyBarsEnvelope(
         items=[ConceptDailyBarResearchItem(**row) for row in rows],
         meta=_meta(
@@ -305,32 +378,22 @@ def get_daily_bars_research(
             rows=len(rows),
             total_rows=total,
             issues=issues,
-            unavailable=missing_ohlc > 0 or (catalog_rows is not None and total != catalog_rows) or (effective_rows is not None and total != effective_rows),
-            sources={"fact.concept_daily_1d", "ref.concept"} | ({"ref.concept_stock_membership"} if _uses_effective_date(pit_mode) else set()),
+            unavailable=bool(missing_ohlc or outside_scope_bars)
+            or (catalog_rows is not None and total != catalog_rows)
+            or (effective_rows is not None and total != effective_rows),
+            sources={"fact.concept_daily_1d", "ref.concept", "ref.concept_stock_membership"},
             source_semantics={
                 "ohlc": "stored fact values only; pct_chg is never used to synthesize OHLC",
+                "market_scope": "native concept bars are withheld for known out-of-scope membership",
                 **({"concept_universe": "valid_from <= trade_date and (valid_to is null or trade_date <= valid_to)"} if _uses_effective_date(pit_mode) else {}),
             },
+            pit_mode=pit_mode,
         ),
     )
     if include_stats:
         stats = get_daily_stats_research(concept_ids, trade_date, start_date, end_date, limit, offset, data_version, pit_mode)
         result.daily_stats = stats.items
         result.daily_stats_meta = stats.meta
-    if _uses_effective_date(pit_mode):
-        result.meta = _meta(
-            version=version,
-            rows=len(rows),
-            total_rows=total,
-            issues=issues + [_effective_date_issue(pit_mode)],
-            unavailable=missing_ohlc > 0 or (effective_rows is not None and total != effective_rows),
-            sources={"fact.concept_daily_1d", "ref.concept", "ref.concept_stock_membership"},
-            source_semantics={
-                "ohlc": "stored fact values only; pct_chg is never used to synthesize OHLC",
-                "concept_universe": "valid_from <= trade_date and (valid_to is null or trade_date <= valid_to)",
-            },
-            pit_mode=pit_mode,
-        )
     return result
 
 
@@ -340,7 +403,11 @@ def _membership_rows(
     pit_columns = _pit_columns_available()
     knowledge_time = "membership.knowledge_time::text" if pit_columns else "null::text"
     knowledge_status = "coalesce(membership.knowledge_time_status, 'unknown')" if pit_columns else "'unavailable'"
-    clauses = ["membership.concept_id = %s"]
+    clauses = [
+        "membership.concept_id = %s",
+        _stock_membership_scope("membership"),
+        _concept_market_scope("membership.concept_id"),
+    ]
     params: list[object] = [concept_id]
     if trade_date:
         clauses.extend(["membership.valid_from <= %s::date", "(membership.valid_to is null or membership.valid_to >= %s::date)"])
@@ -513,16 +580,18 @@ def get_daily_stats_research(
     )
     clauses, params = _research_range_clauses(concept_id, trade_date, start_date, end_date)
     where_sql = f"where {' and '.join(clauses)}" if clauses else ""
-    spine_filter = f"where {_effective_membership_exists('concept_daily')}" if _uses_effective_date(pit_mode) else ""
+    outside_scope = _membership_exists("concept_daily.concept_id", "concept_daily.trade_date", outside=True)
     base_sql = f"""
         with spine as (
-            select concept_daily.concept_id, concept_daily.trade_date, concept_daily.amount as turnover_amount
+            select concept_daily.concept_id, concept_daily.trade_date,
+                   case when not ({outside_scope}) then concept_daily.amount end as turnover_amount,
+                   {outside_scope} as outside_scope
             from fact.concept_daily_1d concept_daily
-            {spine_filter}
+            where {_daily_concept_scope('concept_daily', pit_mode)}
         ), scoped as (
             select * from spine {where_sql}
         ), member_facts as (
-            select scoped.concept_id, scoped.trade_date, scoped.turnover_amount,
+            select scoped.concept_id, scoped.trade_date, scoped.turnover_amount, scoped.outside_scope,
                    membership.stock_market, membership.stock_code,
                    ({pit_visible}) as pit_visible,
                    stock_ref.code is not null
@@ -535,6 +604,7 @@ def get_daily_stats_research(
             from scoped
             left join ref.concept_stock_membership membership
               on membership.concept_id = scoped.concept_id
+             and {_stock_membership_scope('membership')}
              and membership.valid_from <= scoped.trade_date
              and (membership.valid_to is null or membership.valid_to >= scoped.trade_date)
             left join fact.stock_daily_1d stock_daily
@@ -549,7 +619,7 @@ def get_daily_stats_research(
               on money_flow.market = membership.stock_market and money_flow.code = membership.stock_code
              and money_flow.trade_date = scoped.trade_date
         ), aggregated as (
-            select concept_id, trade_date, max(turnover_amount) as turnover_amount,
+            select concept_id, trade_date, max(turnover_amount) as turnover_amount, bool_or(outside_scope) as outside_scope,
                    count(stock_code) filter (where pit_visible and stock_eligible)::int as member_count,
                    count(*) filter (
                        where pit_visible and stock_eligible and not coalesce(is_suspended, false)
@@ -581,6 +651,7 @@ def get_daily_stats_research(
         base_sql
         + """
         select count(*) as total_rows,
+               count(*) filter (where outside_scope) as outside_scope_bars,
                coalesce(sum(missing_price_band_count), 0)::bigint as missing_price_band_count,
                coalesce(sum(missing_money_flow_count), 0)::bigint as missing_money_flow_count,
                coalesce(sum(unknown_knowledge_count), 0)::bigint as unknown_knowledge_count,
@@ -615,6 +686,9 @@ def get_daily_stats_research(
         issues.append(f"CONCEPT_DAILY_STATS_PRICE_BAND_INCOMPLETE:{missing_price}")
     if missing_flow:
         issues.append(f"CONCEPT_DAILY_STATS_MONEY_FLOW_INCOMPLETE:{missing_flow}")
+    outside_scope_bars = int(count_frame.iloc[0].get("outside_scope_bars", 0)) if not count_frame.empty else 0
+    if outside_scope_bars:
+        issues.append(f"{OUTSIDE_SCOPE_BARS}:{outside_scope_bars}")
     if unknown_knowledge:
         issues.append(f"CONCEPT_MEMBERSHIP_KNOWLEDGE_TIME_UNKNOWN:{unknown_knowledge}")
     if no_visible_members:
@@ -642,7 +716,7 @@ def get_daily_stats_research(
             },
             source_semantics={
                 "main_net_inflow_amount": "sum of non-suspended member stock fact values in CNY",
-                "turnover_amount": "stored concept daily amount in CNY",
+                "turnover_amount": "stored concept daily amount in CNY, withheld for known out-of-scope membership",
                 "limit_up_count": "member close equals stored upper_limit within 0.001; no synthetic limit price",
                 "price_band_coverage": "both source-native limits, or explicit source-evidenced no_price_limit; one-sided, zero, and unknown states remain incomplete",
             },
@@ -660,7 +734,6 @@ def get_money_flow_research(
     pit_columns = _pit_columns_available()
     clauses, params = _research_range_clauses(concept_id, trade_date, start_date, end_date)
     where_sql = f"where {' and '.join(clauses)}" if clauses else ""
-    spine_filter = f"where {_effective_membership_exists('concept_daily')}" if _uses_effective_date(pit_mode) else ""
     pit_visible = (
         "membership.stock_code is not null"
         if _uses_effective_date(pit_mode)
@@ -675,7 +748,7 @@ def get_money_flow_research(
         with spine as (
             select concept_daily.concept_id, concept_daily.trade_date
             from fact.concept_daily_1d concept_daily
-            {spine_filter}
+            where {_daily_concept_scope('concept_daily', pit_mode)}
         ), scoped as (
             select * from spine {where_sql}
         ), member_flows as (
@@ -689,6 +762,7 @@ def get_money_flow_research(
             from scoped
             left join ref.concept_stock_membership membership
               on membership.concept_id = scoped.concept_id
+             and {_stock_membership_scope('membership')}
              and membership.valid_from <= scoped.trade_date
              and (membership.valid_to is null or membership.valid_to >= scoped.trade_date)
             left join fact.stock_money_flow_daily flow
