@@ -44,6 +44,8 @@ EFFECTIVE_DATE_SEMANTICS = (
     "knowledge_time is neither read nor inferred"
 )
 OUTSIDE_SCOPE_BARS = "CONCEPT_DAILY_BAR_MARKET_SCOPE_UNAVAILABLE"
+FORMAL_FINANCE_DAY = date(2026, 11, 19)
+FORMAL_FINANCE_REVIEW_UNAVAILABLE = f"CONCEPT_DATED_FINANCE_REVIEW_UNAVAILABLE:{FORMAL_FINANCE_DAY}"
 
 
 def _stock_membership_scope(alias: str) -> str:
@@ -561,6 +563,50 @@ def _research_range_clauses(concept_id: str | list[str], trade_date: str, start_
     return clauses, params
 
 
+def _finance_review_sql(trade_date: str, start_date: str, end_date: str) -> str:
+    could_include_reviewed_day = (
+        (not trade_date or date.fromisoformat(trade_date) == FORMAL_FINANCE_DAY)
+        and (not start_date or date.fromisoformat(start_date) <= FORMAL_FINANCE_DAY)
+        and (not end_date or date.fromisoformat(end_date) >= FORMAL_FINANCE_DAY)
+    )
+    readable = "false"
+    if could_include_reviewed_day:
+        # Old deployments cannot parse a reference to a function they do not have.
+        # This probe checks availability only. The fact statement reads the approval.
+        availability = query_dataframe("""
+            select exists (
+                select from pg_catalog.pg_namespace n
+                where n.nspname = 'audit'
+                  and pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+                  and pg_catalog.has_function_privilege(
+                      pg_catalog.to_regprocedure('audit.stock_daily_financial_readable(pg_catalog.date)'), 'EXECUTE'
+                  )
+            ) as available
+        """)
+        if not availability.empty and bool(availability.iloc[0]["available"]):
+            readable = f"audit.stock_daily_financial_readable(date '{FORMAL_FINANCE_DAY}')"
+    return f"""finance_review as materialized (
+        select coalesce({readable}, false) as readable
+        where exists (select from scoped where trade_date = date '{FORMAL_FINANCE_DAY}')
+    )"""
+
+
+def _finance_fact_allowed(day: str) -> str:
+    return f"({day} <> date '{FORMAL_FINANCE_DAY}' or (select readable from finance_review) is true)"
+
+
+def _finance_page_result(frame: pd.DataFrame) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    if frame.empty:
+        return [], {}
+    summary_columns = [column for column in frame.columns if column.startswith("summary_")]
+    summary = {
+        column.removeprefix("summary_"): _plain(frame.iloc[0][column]) for column in summary_columns
+    }
+    # The summary survives an empty or out-of-range page as one row with no concept.
+    page = frame.loc[frame["concept_id"].notna()].drop(columns=summary_columns)
+    return _records(page), summary
+
+
 def get_daily_stats_research(
     concept_id: str | list[str], trade_date: str, start_date: str, end_date: str, limit: int, offset: int, data_version: str,
     pit_mode: PITMode = "strict",
@@ -581,7 +627,8 @@ def get_daily_stats_research(
     clauses, params = _research_range_clauses(concept_id, trade_date, start_date, end_date)
     where_sql = f"where {' and '.join(clauses)}" if clauses else ""
     outside_scope = _membership_exists("concept_daily.concept_id", "concept_daily.trade_date", outside=True)
-    base_sql = f"""
+    frame = query_dataframe(
+        f"""
         with spine as (
             select concept_daily.concept_id, concept_daily.trade_date,
                    case when not ({outside_scope}) then concept_daily.amount end as turnover_amount,
@@ -590,7 +637,7 @@ def get_daily_stats_research(
             where {_daily_concept_scope('concept_daily', pit_mode)}
         ), scoped as (
             select * from spine {where_sql}
-        ), member_facts as (
+        ), {_finance_review_sql(trade_date, start_date, end_date)}, member_facts as (
             select scoped.concept_id, scoped.trade_date, scoped.turnover_amount, scoped.outside_scope,
                    membership.stock_market, membership.stock_code,
                    ({pit_visible}) as pit_visible,
@@ -600,7 +647,7 @@ def get_daily_stats_research(
                      as stock_eligible,
                     stock_daily.close, stock_daily.is_suspended,
                     price_band.upper_limit, price_band.lower_limit, price_band.price_band_status,
-                   money_flow.main_inflow, money_flow.main_outflow, money_flow.net_inflow
+                   money_flow.net_inflow
             from scoped
             left join ref.concept_stock_membership membership
               on membership.concept_id = scoped.concept_id
@@ -618,7 +665,8 @@ def get_daily_stats_research(
             left join fact.stock_money_flow_daily money_flow
               on money_flow.market = membership.stock_market and money_flow.code = membership.stock_code
              and money_flow.trade_date = scoped.trade_date
-        ), aggregated as (
+             and {_finance_fact_allowed('scoped.trade_date')}
+        ), aggregated as materialized (
             select concept_id, trade_date, max(turnover_amount) as turnover_amount, bool_or(outside_scope) as outside_scope,
                    count(stock_code) filter (where pit_visible and stock_eligible)::int as member_count,
                    count(*) filter (
@@ -645,48 +693,46 @@ def get_daily_stats_research(
                    )::int as unknown_knowledge_count
             from member_facts
             group by concept_id, trade_date
+        ), summary as (
+            select count(*) as summary_total_rows,
+                   count(*) filter (where outside_scope) as summary_outside_scope_bars,
+                   coalesce(sum(missing_price_band_count), 0)::bigint as summary_missing_price_band_count,
+                   coalesce(sum(missing_money_flow_count), 0)::bigint as summary_missing_money_flow_count,
+                   coalesce(sum(unknown_knowledge_count), 0)::bigint as summary_unknown_knowledge_count,
+                   count(*) filter (where member_count = 0)::bigint as summary_no_visible_member_count,
+                   coalesce((select not readable from finance_review), false) as summary_finance_review_missing
+            from aggregated
+        ), page as (
+            select concept_id, trade_date::text as trade_date, member_count, limit_up_count,
+                   main_net_inflow_amount, turnover_amount, missing_price_band_count, missing_money_flow_count,
+                   unknown_knowledge_count
+            from aggregated
+            order by concept_id, trade_date
+            limit %s offset %s
         )
-    """
-    count_frame = query_dataframe(
-        base_sql
-        + """
-        select count(*) as total_rows,
-               count(*) filter (where outside_scope) as outside_scope_bars,
-               coalesce(sum(missing_price_band_count), 0)::bigint as missing_price_band_count,
-               coalesce(sum(missing_money_flow_count), 0)::bigint as missing_money_flow_count,
-               coalesce(sum(unknown_knowledge_count), 0)::bigint as unknown_knowledge_count,
-               count(*) filter (where member_count = 0)::bigint as no_visible_member_count
-        from aggregated
-        """,
-        tuple(params),
-    )
-    frame = query_dataframe(
-        base_sql
-        + """
-        select concept_id, trade_date::text as trade_date, member_count, limit_up_count,
-               main_net_inflow_amount, turnover_amount, missing_price_band_count, missing_money_flow_count
-               , unknown_knowledge_count
-        from aggregated
-        order by concept_id, trade_date
-        limit %s offset %s
+        select summary.*, page.*
+        from summary left join page on true
+        order by page.concept_id, page.trade_date
         """,
         tuple(params + [limit, offset]),
     )
-    rows = _records(frame)
+    rows, summary = _finance_page_result(frame)
     _validate_after_read(version)
-    total = int(count_frame.iloc[0]["total_rows"]) if not count_frame.empty else 0
+    total = int(summary.get("total_rows", 0))
     issues: list[str] = []
     if total == 0:
         issues.append("CONCEPT_DAILY_STATS_EMPTY")
-    missing_price = int(count_frame.iloc[0]["missing_price_band_count"]) if not count_frame.empty else 0
-    missing_flow = int(count_frame.iloc[0]["missing_money_flow_count"]) if not count_frame.empty else 0
-    unknown_knowledge = int(count_frame.iloc[0]["unknown_knowledge_count"]) if not count_frame.empty else 0
-    no_visible_members = int(count_frame.iloc[0]["no_visible_member_count"]) if not count_frame.empty else 0
+    missing_price = int(summary.get("missing_price_band_count", 0))
+    missing_flow = int(summary.get("missing_money_flow_count", 0))
+    unknown_knowledge = int(summary.get("unknown_knowledge_count", 0))
+    no_visible_members = int(summary.get("no_visible_member_count", 0))
     if missing_price:
         issues.append(f"CONCEPT_DAILY_STATS_PRICE_BAND_INCOMPLETE:{missing_price}")
     if missing_flow:
         issues.append(f"CONCEPT_DAILY_STATS_MONEY_FLOW_INCOMPLETE:{missing_flow}")
-    outside_scope_bars = int(count_frame.iloc[0].get("outside_scope_bars", 0)) if not count_frame.empty else 0
+    if summary.get("finance_review_missing"):
+        issues.append(FORMAL_FINANCE_REVIEW_UNAVAILABLE)
+    outside_scope_bars = int(summary.get("outside_scope_bars", 0))
     if outside_scope_bars:
         issues.append(f"{OUTSIDE_SCOPE_BARS}:{outside_scope_bars}")
     if unknown_knowledge:
@@ -744,14 +790,15 @@ def get_money_flow_research(
         if pit_columns
         else "false"
     )
-    base_sql = f"""
+    frame = query_dataframe(
+        f"""
         with spine as (
             select concept_daily.concept_id, concept_daily.trade_date
             from fact.concept_daily_1d concept_daily
             where {_daily_concept_scope('concept_daily', pit_mode)}
         ), scoped as (
             select * from spine {where_sql}
-        ), member_flows as (
+        ), {_finance_review_sql(trade_date, start_date, end_date)}, member_flows as (
             select scoped.concept_id, scoped.trade_date, membership.stock_code, ({pit_visible}) as pit_visible,
                    stock_ref.code is not null
                      and stock_ref.listed_date <= scoped.trade_date
@@ -768,12 +815,13 @@ def get_money_flow_research(
             left join fact.stock_money_flow_daily flow
               on flow.market = membership.stock_market and flow.code = membership.stock_code
              and flow.trade_date = scoped.trade_date
+             and {_finance_fact_allowed('scoped.trade_date')}
             left join fact.stock_daily_1d stock_daily
               on stock_daily.market = membership.stock_market and stock_daily.code = membership.stock_code
              and stock_daily.trade_date = scoped.trade_date
             left join ref.stock stock_ref
               on stock_ref.market = membership.stock_market and stock_ref.code = membership.stock_code
-        ), aggregated as (
+        ), aggregated as materialized (
             select concept_id, trade_date,
                    sum(main_inflow) filter (
                        where pit_visible and stock_eligible and not coalesce(is_suspended, false)
@@ -797,51 +845,39 @@ def get_money_flow_research(
                    )::int as unknown_knowledge_count
             from member_flows
             group by concept_id, trade_date
+        ), summary as (
+            select count(*) as summary_total_rows,
+                   coalesce(sum(missing_flow_count), 0)::bigint as summary_missing_flow_count,
+                   coalesce(sum(unknown_knowledge_count), 0)::bigint as summary_unknown_knowledge_count,
+                   count(*) filter (where visible_member_count = 0)::bigint as summary_no_visible_member_count,
+                   coalesce((select not readable from finance_review), false) as summary_finance_review_missing
+            from aggregated
+        ), page as (
+            select concept_id, trade_date::text as trade_date, 'concept' as scope, inflow, outflow, net_inflow
+            from aggregated
+            order by concept_id, trade_date
+            limit %s offset %s
         )
-    """
-    count_frame = query_dataframe(
-        base_sql
-        + """
-        select count(*) as total_rows,
-               coalesce(sum(missing_flow_count), 0)::bigint as missing_flow_count,
-               coalesce(sum(unknown_knowledge_count), 0)::bigint as unknown_knowledge_count,
-               count(*) filter (where visible_member_count = 0)::bigint as no_visible_member_count
-        from aggregated
-        """,
-        tuple(params),
-    )
-    frame = query_dataframe(
-        base_sql
-        + """
-        select concept_id, trade_date::text as trade_date, 'concept' as scope,
-               inflow, outflow, net_inflow, visible_member_count, missing_flow_count, unknown_knowledge_count
-        from aggregated
-        order by concept_id, trade_date
-        limit %s offset %s
+        select summary.*, page.*
+        from summary left join page on true
+        order by page.concept_id, page.trade_date
         """,
         tuple(params + [limit, offset]),
     )
-    raw_rows = _records(frame)
-    items = [
-        ConceptMoneyFlowResearchItem(
-            **{
-                key: value
-                for key, value in row.items()
-                if key not in {"visible_member_count", "missing_flow_count", "unknown_knowledge_count"}
-            }
-        )
-        for row in raw_rows
-    ]
+    rows, summary = _finance_page_result(frame)
+    items = [ConceptMoneyFlowResearchItem(**row) for row in rows]
     _validate_after_read(version)
-    total = int(count_frame.iloc[0]["total_rows"]) if not count_frame.empty else 0
-    missing_flow = int(count_frame.iloc[0]["missing_flow_count"]) if not count_frame.empty else 0
-    unknown_knowledge = int(count_frame.iloc[0]["unknown_knowledge_count"]) if not count_frame.empty else 0
-    no_visible_members = int(count_frame.iloc[0]["no_visible_member_count"]) if not count_frame.empty else 0
+    total = int(summary.get("total_rows", 0))
+    missing_flow = int(summary.get("missing_flow_count", 0))
+    unknown_knowledge = int(summary.get("unknown_knowledge_count", 0))
+    no_visible_members = int(summary.get("no_visible_member_count", 0))
     issues: list[str] = []
     if total == 0:
         issues.append("CONCEPT_MONEY_FLOW_EMPTY")
     if missing_flow:
         issues.append(f"CONCEPT_MONEY_FLOW_INCOMPLETE:{missing_flow}")
+    if summary.get("finance_review_missing"):
+        issues.append(FORMAL_FINANCE_REVIEW_UNAVAILABLE)
     if unknown_knowledge:
         issues.append(f"CONCEPT_MEMBERSHIP_KNOWLEDGE_TIME_UNKNOWN:{unknown_knowledge}")
     if no_visible_members:
