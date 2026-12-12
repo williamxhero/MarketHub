@@ -515,6 +515,196 @@ if [ -n "$reuse_package_venv_root" ]; then
   fi
   package_venv_root="$reuse_package_venv_root"
 fi
+check_reused_provider_root() {
+  python3 -I -S - "$package_venv_root" "$service_name.service" "$1" <<'PY'
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shlex
+import stat
+import subprocess
+import sys
+
+root, service, rollback_file = sys.argv[1:]
+names = {"QUOTEMUX_PACKAGE_VENV_ROOT", "QUOTEMUX_RUNTIME_ROOT", "HOME"}
+manager = "org.freedesktop.systemd1"
+
+
+def bus(*arguments):
+    output = subprocess.check_output(["busctl", "--system", "--json=short", *arguments], stderr=subprocess.DEVNULL)
+    return [json.loads(line)["data"] for line in output.splitlines()]
+
+
+def directory(path, *, must_exist=False):
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"provider root must be an absolute directory: {path}")
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if must_exist:
+            raise
+        return directory(path.parent) / path.name
+    resolved = path.resolve(strict=True)
+    if not resolved.is_dir():
+        raise ValueError(f"provider root is not a directory: {path}")
+    return resolved
+
+
+def provider_root(environment, user_home):
+    if root := environment.get("QUOTEMUX_PACKAGE_VENV_ROOT"):
+        return directory(root)
+    if runtime := environment.get("QUOTEMUX_RUNTIME_ROOT"):
+        return directory(Path(runtime) / "package_venvs")
+    return directory(Path(environment.get("HOME", user_home)) / ".quotemux/runtime/package_venvs")
+
+
+def overlaps(left, right):
+    return left == right or left in right.parents or right in left.parents
+
+
+def system_interpreter(path):
+    if path.parent not in (Path("/usr/bin"), Path("/usr/local/bin")) or not re.fullmatch(
+        r"python(?:[0-9]+(?:\.[0-9]+)?)?", path.name
+    ):
+        return False
+    info = path.stat()
+    return stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022
+
+
+def inspect_tree(root, other_roots, candidate_entries=None):
+    inventory = {}
+    directories = set()
+    pending = []
+
+    def record(path, info):
+        identity = (info.st_dev, info.st_ino)
+        if candidate_entries is None:
+            inventory.setdefault(identity, path)
+        elif identity in candidate_entries:
+            raise ValueError(f"provider environment entry is shared with {path}: {candidate_entries[identity]}")
+        if stat.S_ISDIR(info.st_mode):
+            if identity in directories:
+                raise ValueError(f"provider environment directory is mounted more than once: {path}")
+            directories.add(identity)
+            pending.append(path)
+
+    try:
+        initial = root.stat()
+    except FileNotFoundError:
+        return inventory  # A resolved legacy root may not exist yet.
+    if not stat.S_ISDIR(initial.st_mode):
+        raise ValueError(f"provider root is not a directory: {root}")
+    # A bind mount shares a device/inode without changing the path or link count.
+    record(root, initial)
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    target = Path(entry.path).resolve(strict=True)
+                    if any(overlaps(target, other) for other in other_roots):
+                        raise ValueError(f"provider environment link overlaps another provider root: {entry.path}")
+                    if root not in target.parents and target != root:
+                        # A normal venv can link to its system interpreter. A
+                        # link to any other outside file or subtree can share
+                        # writes with an otherwise disjoint provider root.
+                        if not system_interpreter(target):
+                            raise ValueError(f"provider environment link leaves its root: {entry.path}")
+                        identity = target.stat()
+                        if candidate_entries is not None and (identity.st_dev, identity.st_ino) in candidate_entries:
+                            raise ValueError(f"provider environment interpreter shares a candidate file: {entry.path}")
+                else:
+                    record(entry.path, entry.stat(follow_symlinks=False))
+    return inventory
+
+
+def env_assignments(entries):
+    settings = {}
+    for entry in entries:
+        key, _, value = entry.partition("=")
+        if key in names:
+            settings[key] = value
+    return settings
+
+
+def env_file(path, optional):
+    if not Path(path).is_absolute() or any(character in path for character in "*?["):
+        raise ValueError(f"cannot establish the previous service environment file: {path}")
+    try:
+        lines = Path(path).read_bytes().decode("utf-8").split("\n")
+    except FileNotFoundError:
+        if optional:
+            return {}
+        raise
+    settings = {}
+    for line in lines:
+        if not (line := line.strip(" \t\r")) or line.startswith(("#", ";")):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or value.endswith("\\"):
+            raise ValueError(f"cannot determine provider settings in {path}")
+        key, value = key.strip(" \t\r"), value.strip(" \t\r")
+        if key not in names:
+            shlex.split(value)  # Reject unterminated quotes on the preceding line.
+            continue
+        # Use only literals whose systemd interpretation is unambiguous.
+        # Python shlex preserves some escapes that EnvironmentFile removes.
+        if value[:1] in {"'", '"'}:
+            if len(value) < 2 or value[-1] != value[0] or value[0] in value[1:-1] or "\\" in value:
+                raise ValueError(f"cannot determine {key} in {path}")
+            value = value[1:-1]
+        elif any(character in value for character in "\\\"'"):
+            raise ValueError(f"cannot determine {key} in {path}")
+        settings[key] = value
+    return settings
+
+
+try:
+    candidate = directory(root, must_exist=True)
+    (unit,) = bus("call", manager, "/org/freedesktop/systemd1", manager + ".Manager", "GetUnit", "s", service)[0]
+    properties = ("get-property", manager, unit, manager + ".Service")
+    pid, user, configured, files, passed, unset = bus(
+        *properties, "MainPID", "User", "Environment", "EnvironmentFiles", "PassEnvironment", "UnsetEnvironment"
+    )
+    if not isinstance(pid, int) or pid <= 1 or names.intersection(passed):
+        raise ValueError("cannot establish the previous service provider environment")
+    (needs_reload,) = bus("get-property", manager, unit, manager + ".Unit", "NeedDaemonReload")
+    if needs_reload is not False:
+        raise ValueError("previous service configuration needs daemon-reload")
+    user_home = (pwd.getpwuid(int(user)) if user.isdecimal() else pwd.getpwnam(user or "root")).pw_dir
+    proc_env = Path(f"/proc/{pid}/environ")
+    try:
+        active_bytes = proc_env.read_bytes()
+    except PermissionError:
+        active_bytes = subprocess.check_output(["sudo", "-n", "cat", "--", str(proc_env)], stderr=subprocess.DEVNULL)
+    active = env_assignments(os.fsdecode(active_bytes).split("\0"))
+    if not active_bytes or bus(*properties, "MainPID") != [pid]:
+        raise ValueError("previous service process changed during provider environment review")
+    previous_file = env_file(rollback_file, False)
+    rollback = env_assignments(configured)
+    for path, optional in files:
+        rollback.update(env_file(path, optional))
+    for assignment in unset:
+        key, sep, value = assignment.partition("=")
+        if not sep or rollback.get(key) == value:
+            rollback.pop(key, None)
+    protected = {provider_root(active, user_home), provider_root(rollback, user_home)}
+    if previous_file.get("QUOTEMUX_PACKAGE_VENV_ROOT") or previous_file.get("QUOTEMUX_RUNTIME_ROOT"):
+        protected.add(provider_root(previous_file, user_home))
+    for previous in protected:
+        if overlaps(candidate, previous):
+            raise ValueError(f"reusable provider root overlaps a previous provider root: {previous}")
+    candidate_entries = inspect_tree(candidate, protected)
+    for previous in protected:
+        inspect_tree(previous, (candidate,), candidate_entries)
+except (OSError, KeyError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    print(f"cannot reuse provider environment: {exc}", file=sys.stderr)
+    raise SystemExit(75)
+print(candidate)
+PY
+}
 check_due_owner() {
   # Only ENOENT means absent. Shell -e also returns false for EACCES/ELOOP.
   python3 -I -S - "$runtime_root" "$remote_root" "$env_path" "$package_venv_root" "$global_lock_path" "$maintenance_lock_path" \
@@ -639,6 +829,23 @@ trap 'cleanup_upload_files || true' EXIT
   exit 6
 }
 previous_current="$(readlink -e -- "$remote_root/current")"
+# Review the same environment snapshot that an unsuccessful deployment restores.
+env_backup="$backup_root/env"
+cp -p -- "$env_path" "$env_backup"
+if [ -n "$reuse_package_venv_root" ]; then
+  package_venv_root="$(check_reused_provider_root "$env_backup")"
+  verify_cutover_locks
+else
+  mkdir -p -- "$runtime_root/package_venvs"
+  if ! mkdir -- "$package_venv_root"; then
+    if [[ -e "$package_venv_root" || -L "$package_venv_root" ]]; then
+      echo "cannot reserve a new provider environment: $package_venv_root" >&2
+      exit 6
+    fi
+    sudo -n mkdir -- "$package_venv_root"
+    sudo -n chown "$(id -un):$(id -gn)" -- "$package_venv_root"
+  fi
+fi
 # Refuse reuse before arming rollback or extracting over an editable install.
 mkdir -p -- "$remote_root/releases" "$runtime_root"
 mkdir -- "$release_root" || { echo "cannot reserve a new release: $release_root" >&2; exit 6; }
@@ -653,13 +860,11 @@ peer_runtime_original_group=""
 peer_runtime_original_mode=""
 catalog_recovery_started=0
 catalog_data_version=""
-env_backup="$backup_root/env"
 unit_path="/etc/systemd/system/$service_name.service"
 unit_backup="$backup_root/unit"
 shared_backup="$backup_root/shared"
 [[ ! -L "$unit_path" && ! -L "$env_path" ]] || { echo "refusing symlink deployment target" >&2; exit 64; }
 scripts_existed=0; publisher_existed=0; governance_existed=0
-cp -p -- "$env_path" "$env_backup"
 if sudo -n test -f "$unit_path"; then sudo -n cp "$unit_path" "$unit_backup"; fi
 mkdir -p "$shared_backup"
 if test -d "$runtime_root/scripts"; then cp -a "$runtime_root/scripts" "$shared_backup/scripts"; scripts_existed=1; fi
@@ -853,8 +1058,11 @@ fi
 export PYTHONPATH="$release_root/MarketHub/services/markethub_api:$release_root/QuoteMux/src:$release_root/MarketHub/services/markethub_api/src"
 mkdir -p "$runtime_root/type=cache"
 sudo -n chown -R "$(id -un):$(id -gn)" "$runtime_root/type=cache" || true
-# package_venvs 是部署用户维护的运行时生成目录；清除历史 sudo 安装留下的所有权漂移。
-sudo -n chown -R "$(id -un):$(id -gn)" "$runtime_root/package_venvs" || true
+# Only the candidate is writable during staging. Never recurse over the shared
+# parent, which can still contain environments used by the previous service.
+if [ -n "$reuse_package_venv_root" ]; then
+  sudo -n chown -R "$(id -un):$(id -gn)" -- "$package_venv_root" || true
+fi
 "$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/install_all_packages.py"
 "$api_venv/bin/python" -I -m pip check
 "$api_venv/bin/python" "$release_root/MarketHub/scripts/deploy/bootstrap_database.py"
