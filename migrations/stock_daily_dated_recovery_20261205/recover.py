@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable
 from fractions import Fraction
+from ipaddress import ip_address
 import json
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import psycopg
 from psycopg import sql
@@ -20,6 +23,9 @@ from quotemux.infra.common import stock_market_name
 from quotemux.infra.db import config
 from quotemux.infra.db.locks import STOCK_FACT_PUBLICATION_LOCK
 from quotemux.strict_read import reject_in_strict_public_read
+
+if TYPE_CHECKING:
+    from adjustment_basis import AdjustmentBasis, BasisSession
 
 
 HALF_CENT = Fraction("0.005")
@@ -120,7 +126,9 @@ def adjusted_interval(price, factor) -> tuple[Fraction, Fraction]:
             (price + HALF_CENT) * (factor + HALF_FACTOR_UNIT))
 
 
-def _market_factor_continuity(cursor, day: str, market: str, daily: dict) -> dict:
+def _market_factor_continuity(
+    cursor, day: str, market: str, daily: dict, approved_sessions: dict[str, BasisSession] | None = None,
+) -> dict:
     # Select by calendar, never by the closest available price. Every intervening
     # calendar date must be explicitly closed, including weekends and holidays.
     neighbors = cursor.execute("""
@@ -144,6 +152,12 @@ def _market_factor_continuity(cursor, day: str, market: str, daily: dict) -> dic
         from adjacent cross join target
     """, {"day": day, "market": market}).fetchall()
     target_is_open = neighbors[0]["target_is_open"]
+    if approved_sessions is not None:
+        target = approved_sessions["target"]
+        require(target_is_open is True and target.trade_date == day,
+                f"approved factor target has no matching open session: {market}")
+        require(target.factors == {code: values[-1] for (_, code), values in daily.items()},
+                f"approved target factors differ from recovery: {market}")
     result = {}
     unpaired = set(daily)
     for neighbor in neighbors:
@@ -152,15 +166,28 @@ def _market_factor_continuity(cursor, day: str, market: str, daily: dict) -> dic
         target_index = DAILY_COLUMNS.index("pre_close" if previous else "close")
         compared = 0
         disjoint = []
+        approved = approved_sessions[side] if approved_sessions is not None else None
+        compared_codes = set()
+        if approved is not None:
+            require(date is not None and approved.trade_date == date,
+                    f"approved factor {side} does not match the adjacent open session: {market}")
         if date is not None:
             rows = cursor.execute("""
-                select market, code, close, pre_close, adj_factor from fact.stock_daily_1d
+                select market, code, close, pre_close, adj_factor, amount, volume from fact.stock_daily_1d
                 where trade_date = %s and market = %s and is_suspended is false
             """, (date, market)).fetchall()
             for row in rows:
                 key = row["market"], row["code"]
+                if key not in daily:
+                    continue
                 price, factor = row["close" if previous else "pre_close"], row["adj_factor"]
-                if key not in daily or not all(real_value(x) and x > 0 for x in (price, factor)):
+                usable = all(real_value(x) and x > 0 for x in (price, factor))
+                if approved is not None:
+                    traded = all(real_value(x) and x > 0 for x in (row["amount"], row["volume"]))
+                    require(usable and traded and approved.factors.get(key[1]) == factor,
+                            f"approved factor differs from stored traded quote: {market}:{key[1]} {date}")
+                    compared_codes.add(key[1])
+                elif not usable:
                     continue
                 compared += 1
                 unpaired.discard(key)
@@ -168,6 +195,9 @@ def _market_factor_continuity(cursor, day: str, market: str, daily: dict) -> dic
                 target_lo, target_hi = adjusted_interval(daily[key][target_index], daily[key][-1])
                 if hi < target_lo or target_hi < lo:
                     disjoint.append(list(key))
+        if approved is not None:
+            missing_trades = {code for code, factor in approved.factors.items() if factor is not None} - compared_codes
+            require(not missing_trades, f"approved factor {side} has missing traded quotes: {market} {sorted(missing_trades)[:5]}")
         result[side] = {"trade_date": date, "compared": compared, "missing": len(daily) - compared,
                         "disjoint_keys": sorted(disjoint)}
     status = "incomplete" if target_is_open is not True or unpaired else "consistent"
@@ -177,12 +207,18 @@ def _market_factor_continuity(cursor, day: str, market: str, daily: dict) -> dic
             "unpaired_keys": [list(key) for key in sorted(unpaired)]}
 
 
-def factor_continuity(cursor, day: str, daily: dict, *, markets: Iterable[str] = ()) -> dict:
+def factor_continuity(
+    cursor, day: str, daily: dict, *, markets: Iterable[str] = (), basis: AdjustmentBasis | None = None,
+) -> dict:
     """Compare only observed pairs. Overlap does not certify the absolute factor basis."""
     per_market = {}
-    for market in sorted({market for market, _ in daily}.union(markets)):
+    represented = {market for market, _ in daily}.union(markets)
+    if basis is not None:
+        require(basis.sessions.keys() == represented, "approved factor markets differ from the recovery scope")
+    for market in sorted(represented):
         scoped_daily = {key: row for key, row in daily.items() if key[0] == market}
-        per_market[market] = _market_factor_continuity(cursor, day, market, scoped_daily)
+        sessions = basis.sessions[market] if basis is not None else None
+        per_market[market] = _market_factor_continuity(cursor, day, market, scoped_daily, sessions)
 
     result = {}
     for side in ("previous", "next"):
@@ -261,9 +297,33 @@ def write_coverage_scope(cursor, day: str, scope: dict) -> None:
           Jsonb(scope["expected_priced"]), Jsonb(scope["provisional_keys"])))
 
 
+def _basis_review_exists(cursor, report: dict, basis: AdjustmentBasis) -> bool:
+    installed = cursor.execute("""
+        select to_regclass('audit.stock_daily_adjustment_basis_review') is not null as present
+    """).fetchone()["present"]
+    require(installed, "approved recovery requires the dated adjustment basis review schema")
+    stored = cursor.execute("""
+        select approval_sha256, fact_rehearsal_sha256
+        from audit.stock_daily_adjustment_basis_review where trade_date = %s
+    """, (report["target_trade_date"],)).fetchone()
+    require(stored is None or stored == {
+        "approval_sha256": basis.approval_sha256,
+        "fact_rehearsal_sha256": report["fact_rehearsal_sha256"],
+    }, "a different adjustment basis review already exists for this date")
+    return stored is not None
+
+
 def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expected_database: str, apply: bool,
-            *, require_factor_continuity: bool = False) -> dict:
+            *, require_factor_continuity: bool = False, basis: AdjustmentBasis | None = None) -> dict:
+    from adjustment_basis import FORMAL_FACTOR_DAY
+
     day = report["target_trade_date"]
+    require(basis is None or day == FORMAL_FACTOR_DAY, "adjustment basis approval does not apply to this recovery date")
+    require_strict_continuity = require_factor_continuity or basis is not None
+    rehearsal_only = apply and day == FORMAL_FACTOR_DAY and basis is None
+    if rehearsal_only:
+        require(expected_database.endswith("_rehearsal"),
+                "recovery without adjustment basis approval requires a local *_rehearsal database")
     with conn.transaction(), conn.cursor() as cursor:
         if apply:
             reject_in_strict_public_read("stock_daily_dated_recovery")
@@ -274,6 +334,13 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
         cursor.execute("set local lock_timeout = '2s'")
         database = cursor.execute("select current_database() as name").fetchone()["name"]
         require(database == expected_database, f"connected to a different database: {database}")
+        if rehearsal_only:
+            address = cursor.execute("select pg_catalog.host(pg_catalog.inet_server_addr()) as address").fetchone()["address"]
+            connected_address = conn.info.hostaddr
+            require((address is None and not connected_address) or (
+                address and connected_address and ip_address(address).is_loopback and ip_address(connected_address).is_loopback
+            ),
+                    "recovery without adjustment basis approval requires a loopback server or Unix socket")
         if apply:
             # The normal daily writer and reference reconciliation share this lock.
             locked = cursor.execute("select pg_try_advisory_xact_lock(hashtext(%s)) as locked",
@@ -284,20 +351,21 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
                 lock table ref.stock, fact.stock_suspension_history, fact.stock_daily_1d,
                            fact.stock_price_band_daily, ref.trade_calendar in share row exclusive mode nowait
             """)
-        if not require_factor_continuity:
+        if not require_strict_continuity:
             open_day = cursor.execute("""
                 select exists(select 1 from ref.trade_calendar where exchange = 'SHSE'
                               and trade_date = %s and is_open) as open
             """, (day,)).fetchone()["open"]
             require(open_day, "reviewed recovery date is not an open trading day")
+        basis_exists = _basis_review_exists(cursor, report, basis) if basis is not None else False
         receipt_exists, scope, schema_ready = stored_coverage_scope(cursor, report, snapshot, apply)
         missing_references = check_reference(cursor, snapshot, report)
         current_daily = read_target(cursor, "stock_daily_1d", DAILY_COLUMNS, day)
         current_bands = read_target(cursor, "stock_price_band_daily", BAND_COLUMNS, day)
         check_existing(current_daily, daily, "daily", allow_null_factor=True)
         check_existing(current_bands, bands, "price band")
-        continuity = factor_continuity(cursor, day, daily, markets={market for market, _ in bands})
-        if require_factor_continuity and continuity["status"] != "consistent":
+        continuity = factor_continuity(cursor, day, daily, markets={market for market, _ in bands}, basis=basis)
+        if require_strict_continuity and continuity["status"] != "consistent":
             raise ScopeError("factor continuity required: " + json.dumps(continuity, sort_keys=True))
         factor_gaps = sorted(key for key, row in current_daily.items() if row[-1] is None)
         counts = {"new_provisional_references": len(missing_references),
@@ -326,7 +394,17 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
             check_reference(cursor, snapshot, report)
             if not receipt_exists:
                 write_coverage_scope(cursor, day, scope)
-    return {
+            if basis is not None and not basis_exists:
+                saved = cursor.execute("""
+                    insert into audit.stock_daily_adjustment_basis_review
+                        (trade_date, approval_sha256, fact_rehearsal_sha256)
+                    values (%s, %s, %s)
+                    returning approval_sha256, fact_rehearsal_sha256
+                """, (day, basis.approval_sha256, report["fact_rehearsal_sha256"])).fetchone()
+                require(saved == {"approval_sha256": basis.approval_sha256,
+                                  "fact_rehearsal_sha256": report["fact_rehearsal_sha256"]},
+                        "stored adjustment basis review differs from the approved evidence")
+    result = {
         "format": "markethub-dated-stock-recovery-run-v1",
         "target_trade_date": day,
         "database": database,
@@ -343,25 +421,45 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
         "catalog_authority_granted": False,
         "publication_changed": False,
     }
+    if basis is not None:
+        result.update(
+            adjustment_basis_approval_sha256=basis.approval_sha256,
+            adjustment_basis_review_present=basis_exists or apply,
+            adjustment_basis_review_written=apply and not basis_exists,
+        )
+    return result
 
 
 def main() -> int:
+    from adjustment_basis import FORMAL_FACTOR_DAY, verify_adjustment_basis
+
     parser = argparse.ArgumentParser(description=__doc__)
     add_evidence_arguments(parser)
     parser.add_argument("--expect-database", required=True)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--adjustment-basis-approval", type=Path, help="independent source review for the target factor basis")
+    parser.add_argument("--adjustment-basis-approval-sha256", help="independently retained digest of the factor basis approval")
     parser.add_argument("--require-factor-continuity", action="store_true",
                         help="Require an open target session and comparable adjacent prices on the same exchange "
                              "for every target key. Reject disjoint adjusted prices.")
     args = parser.parse_args()
     try:
+        require((args.adjustment_basis_approval is None) == (args.adjustment_basis_approval_sha256 is None),
+                "supply --adjustment-basis-approval and --adjustment-basis-approval-sha256 together")
+        if args.apply and args.trade_date == FORMAL_FACTOR_DAY and args.adjustment_basis_approval is None:
+            require(args.expect_database.endswith("_rehearsal"),
+                    "recovery without adjustment basis approval requires a local *_rehearsal database")
         report, snapshot, facts = prepare_recovery(args)
+        basis = None
+        if args.adjustment_basis_approval is not None:
+            basis = verify_adjustment_basis(args.adjustment_basis_approval, args.adjustment_basis_approval_sha256,
+                                            report, facts, args.facts)
         daily, bands = checked_payload(facts)
         with psycopg.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
                              user=config.DB_USER, password=config.DB_PASSWORD,
                              connect_timeout=config.DB_CONNECT_TIMEOUT, row_factory=dict_row) as conn:
             result = recover(conn, report, snapshot, daily, bands, args.expect_database, args.apply,
-                             require_factor_continuity=args.require_factor_continuity)
+                             require_factor_continuity=args.require_factor_continuity, basis=basis)
         print(json.dumps(result, sort_keys=True))
     except (ScopeError, OSError, KeyError, TypeError, ValueError, OverflowError, psycopg.Error) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
