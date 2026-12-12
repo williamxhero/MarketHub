@@ -81,13 +81,14 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 ### 沪深实时目录发布
 
-从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟、北京时间 15:30 和本库沪深开市日历确定该日期，两市必须完整且一致。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`dated_rehearsal.sql` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。
+从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟及北京时间 15:30 确定核验截止日。在锁定 `ref.trade_calendar` 后，逐日比对两份官方日历与数据库的开休市状态，从共同最新交易日核对至截止日。事务结束前重验。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`live_calendar_approval.sql`、`dated_rehearsal.sql`、`QuoteMux_Packages/packages/exchange_official/calendar.py` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。日历直接从与归档字节相符的已安装模块重放。
 
-另由独立验收方交付 `markethub-live-stock-catalog-approval-v1` 及单独存放的 SHA-256。审批固定 `target_trade_date`、`database_name`、`expected_previous_catalog_version`、`catalog_approval_sha256`、`release_approval_sha256`、`membership_sha256` 和 `mode`，并明确 `independent_live_publication_review=true`。首次发布时 `expected_previous_catalog_version` 填空字符串，已有目录时填切换前的完整版本。演练用 `mode=rehearsal`，连接配置由 `MARKETHUB_CATALOG_V2_REHEARSAL_DSN` 提供，库名须以 `_rehearsal` 结尾。
+另由独立验收方交付 `markethub-live-stock-catalog-approval-v2` 及单独存放的 SHA-256。审批固定 `target_trade_date`、`database_name`、`expected_previous_catalog_version`、`catalog_approval_sha256`、`release_approval_sha256`、`membership_sha256` 和 `mode`，并明确 `independent_live_publication_review=true`。`calendar_approval_sha256` 的键为 `SHSE` 和 `SZSE`，每项是对应市场不同年份的官方日历审批摘要列表。每份日历保留独立年度公告、补充或变更公告的原文，且须审核到该年份所需的最后一日。跨年休市连续时，两个年份的证明都需提供。`--calendar-evidence-root` 指向按摘要保存这些审批与原件的目录。历史 v1 回执继续保留，新的写入要求 v2 审批。首次发布时 `expected_previous_catalog_version` 填空字符串，已有目录时填切换前的完整版本。演练用 `mode=rehearsal`，连接配置由 `MARKETHUB_CATALOG_V2_REHEARSAL_DSN` 提供，库名须以 `_rehearsal` 结尾。
 
 ```sh
 python -IB migrations/stock_catalog_authority_v2/publish_live.py \
     --target-trade-date YYYY-MM-DD --evidence-root EVIDENCE_DIRECTORY \
+    --calendar-evidence-root CALENDAR_EVIDENCE_DIRECTORY \
     --approval CATALOG_APPROVAL.json --approval-sha256 CATALOG_SHA256 \
     --release-archive RELEASE.tgz --release-receipt NATIVE_RELEASE.json \
     --runtime-replay SOURCE_REPLAY.json --release-approval RELEASE_APPROVAL.json \
@@ -95,6 +96,6 @@ python -IB migrations/stock_catalog_authority_v2/publish_live.py \
     --live-approval LIVE_APPROVAL.json --live-approval-sha256 LIVE_APPROVAL_SHA256
 ```
 
-成功回执给出 `mhc-live-v2-…` 版本和 `data_version`。目录明细、名称历史快照、审批记录、公共版本映射及当前指针同一事务生效。安装后的数据库约束只让已准入的实时 V2 或既有 V1 成为公共目录。使用 `/api/stocks/catalog` 和返回的 `data_version` 固定分页，默认包含 `L/P`，可显式查询 `D`。当前版本再次收到同一审批时读回原验收结果。演练回执记录 `production_admission=false`。
+成功回执给出 `mhc-live-v2-…` 版本、`data_version`、两市日历审批摘要和 `calendar_checked_through`。目录明细、名称历史快照、审批记录、公共版本映射及当前指针同一事务生效。安装后的数据库约束只让已准入的实时 V2 或既有 V1 成为公共目录。使用 `/api/stocks/catalog` 和返回的 `data_version` 固定分页，默认包含 `L/P`，可显式查询 `D`。当前版本再次收到同一审批时读回原验收结果。演练回执记录 `production_admission=false`。
 
 正式切换须另有 `mode=production` 的独立审批和实际部署许可。在获准的服务器本机用 `MARKETHUB_CATALOG_V2_LIVE_DSN` 提供批准库的连接配置，并显式传入 `--apply-production`。连接仅接受本机套接字或数字回环地址，校验会话中的库名。定日复演版和演练审批不可用于正式切换。

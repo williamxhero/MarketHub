@@ -29,6 +29,7 @@ KNOWN_DIRTY_DATA_VERSION = "mhf-v1-02f1aa9d6e2eb0553d88c53e0d0023a070a786e94896a
 _DATA_VERSION = re.compile(r"^mhf-v1-[0-9a-f]{64}$")
 _LIVE_CATALOG_PREFIX = "mhc-live-v2-"
 _LIVE_CATALOG_PROVIDER = "exchange_catalog_live_v2"
+LIVE_CALENDAR_APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v2"
 
 _DDL = """
 create schema if not exists readmodel;
@@ -562,6 +563,21 @@ def _lock_current_catalog_version(connection: psycopg.Connection[Any]) -> str:
     return "" if current is None else str(current["catalog_version"])
 
 
+def _has_independent_calendar_pins(approval: dict) -> bool:
+    calendars = approval.get("calendar_approval_sha256")
+    if not isinstance(calendars, dict) or calendars.keys() != {"SHSE", "SZSE"}:
+        return False
+    seen = set()
+    for pins in calendars.values():
+        if not isinstance(pins, list) or not pins:
+            return False
+        for pin in pins:
+            if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin) or pin in seen:
+                return False
+            seen.add(pin)
+    return True
+
+
 def publish_live_stock_catalog_candidate(
     connection: psycopg.Connection[Any],
     candidate: StockCatalogCandidate,
@@ -588,7 +604,8 @@ def publish_live_stock_catalog_candidate(
     if (
         not re.fullmatch(r"[0-9a-f]{64}", approval_sha256)
         or source.input_id != approval_sha256
-        or approval.get("format") != "markethub-live-stock-catalog-approval-v1"
+        or approval.get("format") != LIVE_CALENDAR_APPROVAL_FORMAT
+        or not _has_independent_calendar_pins(approval)
         or approval.get("target_trade_date") != source.fresh_through.isoformat()
         or approval.get("membership_sha256") != source.content_sha256
         or approval.get("expected_previous_catalog_version") != expected_previous_catalog_version
