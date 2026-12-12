@@ -18,6 +18,7 @@ from starlette.background import BackgroundTask
 
 
 DATASET_ID = "stock_daily_1d"
+DAILY_MANIFEST_SCHEMA = "markethub-stock-daily-parquet-v1"
 DATASET_VERSION_RE = re.compile(r"^mhd-v1-[0-9a-f]{64}$")
 MARKET_VERSION_RE = re.compile(r"^mhf-v1-[0-9a-f]{64}$")
 DATED_RECOVERY_DAY = date(2026, 11, 19)
@@ -72,22 +73,44 @@ def _load_manifest(
     return path, manifest, content
 
 
+def _manifest_date(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.isoformat() == value else None
+
+
+def _partitions_match_range(partitions: object, first: date, last: date) -> bool:
+    if not isinstance(partitions, list) or not partitions:
+        return False
+    expected_start = first
+    for partition in partitions:
+        if not isinstance(partition, dict) or _manifest_date(partition.get("start")) != expected_start:
+            return False
+        end_exclusive = _manifest_date(partition.get("end_exclusive"))
+        if end_exclusive is None or end_exclusive <= expected_start:
+            return False
+        expected_start = end_exclusive
+    return expected_start.toordinal() == last.toordinal() + 1
+
+
 def _includes_dated_recovery(manifest: dict[str, object]) -> bool:
     bounds = manifest.get("range")
-    dates = None
-    if isinstance(bounds, dict):
-        start, end = bounds.get("start"), bounds.get("end")
-        if isinstance(start, str) and isinstance(end, str):
-            try:
-                first, last = date.fromisoformat(start), date.fromisoformat(end)
-                if first <= last and first.isoformat() == start and last.isoformat() == end:
-                    dates = (first, last)
-            except ValueError:
-                pass
+    first = _manifest_date(bounds.get("start")) if isinstance(bounds, dict) else None
+    last = _manifest_date(bounds.get("end")) if isinstance(bounds, dict) else None
     has_review = "dated_recovery_review" in manifest
-    if dates is None and (has_review or "schema_version" in manifest or manifest.get("market_scope") == STOCK_DAILY_SCOPE):
-        raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单日期范围无效"})
-    covers_recovery = dates is not None and dates[0] <= DATED_RECOVERY_DAY <= dates[1]
+    if first is None or last is None or first > last:
+        if has_review or "schema_version" in manifest or manifest.get("market_scope") == STOCK_DAILY_SCOPE:
+            raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单日期范围无效"})
+        return False
+    if manifest.get("schema_version") == DAILY_MANIFEST_SCHEMA and not _partitions_match_range(
+        manifest.get("partitions"), first, last,
+    ):
+        raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "日线分区与发布清单日期范围不一致"})
+    covers_recovery = first <= DATED_RECOVERY_DAY <= last
     if has_review and not covers_recovery:
         raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "定日审核超出发布清单日期范围"})
     return covers_recovery
@@ -111,6 +134,20 @@ def _published_mapping(market_data_version: str) -> dict[str, object] | None:
     return frame.iloc[0].to_dict() if len(frame.index) == 1 else None
 
 
+def _check_manifest_mapping(
+    dataset_version: str, path: Path, market_version: str, digest: str, mapping: dict[str, object],
+) -> None:
+    relative_root = f"{DATASET_ID}/{dataset_version}"
+    root = (export_root() / DATASET_ID).resolve() / dataset_version
+    if (
+        mapping.get("dataset_version") != dataset_version or mapping.get("relative_root") != relative_root
+        or mapping.get("manifest_sha256") != digest
+        or path not in (root / "manifest.json", root / "manifests" / f"{market_version}.json")
+        or path.resolve() != path
+    ):
+        raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单与数据库映射不匹配"})
+
+
 def _check_dated_recovery_mapping(
     dataset_version: str, path: Path, manifest: dict[str, object], digest: str,
     mapping: dict[str, object] | None = None, *, is_current: bool | None = None,
@@ -125,15 +162,7 @@ def _check_dated_recovery_mapping(
         mapping = _published_mapping(market_version)
     if mapping is None:
         raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "市场版本没有发布映射"})
-    relative_root = f"{DATASET_ID}/{dataset_version}"
-    root = (export_root() / DATASET_ID).resolve() / dataset_version
-    if (
-        mapping.get("dataset_version") != dataset_version or mapping.get("relative_root") != relative_root
-        or mapping.get("manifest_sha256") != digest
-        or path not in (root / "manifest.json", root / "manifests" / f"{market_version}.json")
-        or path.resolve() != path
-    ):
-        raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单与数据库映射不匹配"})
+    _check_manifest_mapping(dataset_version, path, market_version, digest, mapping)
     if not has_review:
         if is_current is None:
             is_current = current_market_data_version() == market_version
@@ -141,12 +170,25 @@ def _check_dated_recovery_mapping(
             raise HTTPException(status_code=503, detail={"code": "EXPORT_SCOPE_STALE", "message": "沪深日线尚未发布"})
 
 
+def _check_requested_manifest_mapping(
+    dataset_version: str, path: Path, manifest: dict[str, object], content: bytes, dated_recovery: bool,
+) -> None:
+    if dated_recovery:
+        _check_dated_recovery_mapping(dataset_version, path, manifest, hashlib.sha256(content).hexdigest())
+    elif manifest.get("schema_version") == DAILY_MANIFEST_SCHEMA:
+        market_version = manifest.get("market_data_version")
+        if not isinstance(market_version, str) or MARKET_VERSION_RE.fullmatch(market_version) is None:
+            raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单市场版本无效"})
+        mapping = _published_mapping(market_version)
+        if mapping is not None:
+            _check_manifest_mapping(dataset_version, path, market_version, hashlib.sha256(content).hexdigest(), mapping)
+
+
 def _request_manifest(
     dataset_version: str, expected_market_data_version: str | None = None,
 ) -> tuple[dict[str, object], bytes]:
     path, manifest, content = _load_manifest(dataset_version, expected_market_data_version)
-    if _includes_dated_recovery(manifest):
-        _check_dated_recovery_mapping(dataset_version, path, manifest, hashlib.sha256(content).hexdigest())
+    _check_requested_manifest_mapping(dataset_version, path, manifest, content, _includes_dated_recovery(manifest))
     return manifest, content
 
 
@@ -211,6 +253,8 @@ def resolve_market_version(market_data_version: str) -> dict[str, str]:
     actual_manifest_sha256 = hashlib.sha256(content).hexdigest()
     if dated_recovery:
         _check_dated_recovery_mapping(dataset_version, manifest_path, manifest, actual_manifest_sha256, row, is_current=is_current)
+    elif manifest.get("schema_version") == DAILY_MANIFEST_SCHEMA:
+        _check_manifest_mapping(dataset_version, manifest_path, market_data_version, actual_manifest_sha256, row)
     elif actual_manifest_sha256 != str(row["manifest_sha256"]):
         raise HTTPException(
             status_code=503,
@@ -308,7 +352,7 @@ def file_response(dataset_version: str, relative_path: str, request: Request) ->
             manifest_path, manifest, content = _load_manifest(dataset_version, market_data_version)
             if not _includes_dated_recovery(manifest):
                 raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单日期范围不匹配"})
-        _check_dated_recovery_mapping(dataset_version, manifest_path, manifest, hashlib.sha256(content).hexdigest())
+    _check_requested_manifest_mapping(dataset_version, manifest_path, manifest, content, dated_recovery)
     path = _allowed_file(dataset_version, relative_path, manifest)
     file_row = next((item for item in manifest.get("files", []) if isinstance(item, dict) and str(item.get("path", "")) == relative_path), {})
     content_sha256 = str(file_row.get("sha256", ""))
