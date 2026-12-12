@@ -47,6 +47,22 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 联合复核普通 A 股定日事实时，另传 `--ordinary-facts-review FACT_REVIEW.json`。发布审批同时固定该回执的 `ordinary_facts_review_sha256`，并在 `member_sha256` 中加入归档的 `MarketHub/migrations/stock_daily_dated_recovery_20261205/preflight.py`。验收人复核从同一归档运行定日只读预检得到的回执。两项证据日期必须相同，联合复核检查整份名册的市场与代码，包括 `P` 和 `D` 行。两市均须有上市证券，定日事实的上市证券键摘要必须等于沪深目录的 `L` 摘要。日线与复权因子各覆盖有价证券，涨跌停价覆盖全部上市证券，停牌证据按明确的无价证券键计入。普通 A 股事实回执本身没有证券目录权威，目录仍需提供完整的 `L/P/D` 证据和独立验收。
 
+### 原生发布定日预检
+
+从 MarketHub 工作区用原生发布脚本预检准备包。三仓须检出发布审批中的完整提交。目录审批、发布审批和准备包的摘要均从独立验收材料取得。准备包、回执和证据目录使用本地路径。如果 QuoteMux 或 QuoteMux Packages 的工作树不在默认位置，可以传 `-QuoteMuxSourceRoot` 或 `-QuoteMuxPackagesSourceRoot`。
+
+```powershell
+& .\scripts\local\deploy_yosef_server.ps1 -ReviewDatedStockCatalogRelease `
+    -PreparedReleaseArchive RELEASE.tgz -PreparedReleaseArchiveSha256 ARCHIVE_SHA256 `
+    -DatedCatalogTargetTradeDate YYYY-MM-DD -DatedCatalogEvidenceRoot EVIDENCE_DIRECTORY `
+    -DatedCatalogApproval CATALOG_APPROVAL.json -DatedCatalogApprovalSha256 CATALOG_SHA256 `
+    -DatedCatalogReleaseReceipt NATIVE_RELEASE.json -DatedCatalogRuntimeReplay SOURCE_RUNTIME_REPLAY.json `
+    -DatedCatalogReleaseApproval RELEASE_APPROVAL.json -DatedCatalogReleaseApprovalSha256 RELEASE_APPROVAL_SHA256 `
+    -DatedCatalogOrdinaryFactsReview FACT_REVIEW.json
+```
+
+预检对照当前三仓生成的归档清单，并用归档中固定的 V2 校验器联合核对沪深证据、已安装回放回执和独立确认的普通股事实回执。普通股事实回执须事先按原始行情文件生成，本命令校验其绑定和定日范围。成功后输出一行 `markethub-dated-stock-catalog-release-review-v1` JSON，含三个 Git 提交、各材料摘要、沪深 `L/P/D` 计数、普通股事实计数及 `production_admission=false`。此模式无需远端参数，在任何传输、远端查询或数据库操作前完成。实时发布使用原有参数组。
+
 ### 隔离库接收复演
 
 按原路径额外提取 `rehearsal.sql`。在同一条发布复核命令中加 `--record-rehearsal`，并通过 `MARKETHUB_CATALOG_V2_REHEARSAL_DSN` 提供本机 PostgreSQL 隔离库的连接配置。库名以 `_rehearsal` 结尾，数据库角色须有创建 `audit` 表并写入回执的权限。两个审批和沪深目录证据全部通过后才连接该库。
