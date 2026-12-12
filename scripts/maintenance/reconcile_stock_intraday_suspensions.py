@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 import psycopg
+from quotemux.stock_scope import STOCK_FINANCIAL_MARKET_SCOPE, stock_in_scope, stock_market_condition
 
 
 Candidate = tuple[str, str, str, int, str] | tuple[str, str, str, int, str, str]
@@ -26,6 +27,12 @@ EXCHANGE_TIMEZONE = timezone(timedelta(hours=8))
 
 EASTMONEY_SOURCE = "Eastmoney.RPT_CUSTOM_SUSPEND_DATA_INTERFACE"
 EASTMONEY_SOURCE_MARKER = "suspend_tfp_em_active_on_trade_date"
+EASTMONEY_MARKETS = {"SHSE": "SH", "SZSE": "SZ"}
+EASTMONEY_FIELDS = {
+    "代码": "SECURITY_CODE", "停牌时间": "SUSPEND_START_TIME", "停牌截止时间": "SUSPEND_END_TIME",
+    "停牌期限": "SUSPEND_EXPIRE", "预计复牌时间": "PREDICT_RESUME_DATE", "所属市场": "TRADE_MARKET",
+    "SECUCODE": "SECUCODE",
+}
 
 
 def service_environment() -> None:
@@ -108,6 +115,18 @@ def _session_boundary(value: object) -> tuple[date | None, time | None]:
     return timestamp.date(), timestamp.time() if len(text) > 10 else None
 
 
+def _reconcile_stock(market: object, code: object) -> bool:
+    return (
+        isinstance(market, str) and market in EASTMONEY_MARKETS
+        and isinstance(code, str) and re.fullmatch(r"[0-9]{6}", code) is not None
+        and stock_in_scope(code, market)
+    )
+
+
+def _stock_condition(alias: str) -> str:
+    return f"btrim({alias}.code) ~ '^[0-9]{{6}}$' and {stock_market_condition(alias)}"
+
+
 def _eastmoney_active_codes(records: list[dict[str, object]], target_date: str) -> tuple[str, ...]:
     """Only an interval covering the full exchange session qualifies."""
     target = date.fromisoformat(target_date)
@@ -143,9 +162,13 @@ def _eastmoney_active_codes(records: list[dict[str, object]], target_date: str) 
 
 
 def _eastmoney_identity_matches(row: dict[str, object], market: str, code: str) -> bool:
-    expected = {"SHSE": "SH", "SZSE": "SZ", "BJSE": "BJ"}.get(market)
-    if not expected or str(row.get("代码", "")).strip() != code:
+    if not _reconcile_stock(market, code) or str(row.get("代码", "")).strip() != code:
         return False
+    if "native_record" in row:
+        native = row["native_record"]
+        if not isinstance(native, dict) or any(row.get(key) != native.get(field) for key, field in EASTMONEY_FIELDS.items()):
+            return False
+    expected = EASTMONEY_MARKETS[market]
     secucode = str(row.get("SECUCODE") or "").strip().upper()
     if secucode and secucode != f"{code}.{expected}":
         return False
@@ -155,6 +178,16 @@ def _eastmoney_identity_matches(row: dict[str, object], market: str, code: str) 
     suffixes = {suffix for name, suffix in (("上交所", "SH"), ("深交所", "SZ"), ("北交所", "BJ"), ("北京", "BJ"))
                 if name in market_text}
     return suffixes == {expected}
+
+
+def _scoped_eastmoney_rows(target_date: str) -> list[dict[str, object]]:
+    # The upstream endpoint accepts only a date. Keep native evidence for
+    # confirmed Shanghai and Shenzhen identities from its response.
+    return [
+        row for row in _eastmoney_rows(target_date)
+        if any(_eastmoney_identity_matches(row, market, str(row.get("代码", "")).strip())
+               for market in EASTMONEY_MARKETS)
+    ]
 
 
 def _eastmoney_rows(target_date: str) -> list[dict[str, object]]:
@@ -190,16 +223,13 @@ def _eastmoney_rows(target_date: str) -> list[dict[str, object]]:
         from quotemux_packages.akshare.suspensions import get_stock_suspension_records
 
         return [
-            {"代码": row.get("SECURITY_CODE"), "停牌时间": row.get("SUSPEND_START_TIME"),
-             "停牌截止时间": row.get("SUSPEND_END_TIME"), "停牌期限": row.get("SUSPEND_EXPIRE"),
-             "预计复牌时间": row.get("PREDICT_RESUME_DATE"), "所属市场": row.get("TRADE_MARKET"),
-             "SECUCODE": row.get("SECUCODE"), "native_record": row}
+            {**{key: row.get(field) for key, field in EASTMONEY_FIELDS.items()}, "native_record": row}
             for row in get_stock_suspension_records(target_date)
         ]
 
 
 def _snapshot_shortfall_codes(target_date: str) -> tuple[str, ...]:
-    return _eastmoney_active_codes(_eastmoney_rows(target_date), target_date)
+    return _eastmoney_active_codes(_scoped_eastmoney_rows(target_date), target_date)
 
 
 def candidates(
@@ -214,7 +244,7 @@ def candidates(
     # lag ingestion, so positive evidence from either source must block a write.
     with connection.cursor() as cursor:
         cursor.execute(
-            """select daily.market, btrim(daily.code), daily.trade_date::text,
+            f"""select daily.market, btrim(daily.code), daily.trade_date::text,
                       greatest(coalesce(coverage.row_count, 0), (
                           select count(*) from fact.stock_bar_1m minute
                           where minute.market=daily.market and minute.code=daily.code
@@ -225,7 +255,10 @@ def candidates(
                left join readmodel.stock_bar_1m_daily_coverage coverage
                  on coverage.market=daily.market and coverage.code=daily.code
                 and coverage.trade_date=daily.trade_date
-               where daily.trade_date = coalesce(%s::date, (select max(trade_date) from fact.stock_daily_1d))
+               where daily.trade_date = coalesce(%s::date, (
+                   select max(recent.trade_date) from fact.stock_daily_1d recent where {_stock_condition('recent')}
+               ))
+                 and {_stock_condition('daily')}
                  and daily.volume = 0
                  and daily.amount is not null and abs(daily.amount) <= 1e-12
                  and daily.is_suspended is false
@@ -240,7 +273,7 @@ def candidates(
             shortfall_codes = _snapshot_shortfall_codes(target_date)
             if shortfall_codes:
                 cursor.execute(
-                    """select stock.market, btrim(stock.code), %s::date,
+                    f"""select stock.market, btrim(stock.code), %s::date,
                               greatest(coalesce(coverage.row_count, 0), (
                                   select count(*) from fact.stock_bar_1m minute
                                   where minute.market=stock.market and minute.code=stock.code
@@ -252,6 +285,7 @@ def candidates(
                          on coverage.market=stock.market and coverage.code=stock.code
                         and coverage.trade_date=%s::date
                        where stock.code = any(%s::text[])
+                         and {_stock_condition('stock')}
                          and stock.listed_date <= %s::date
                          and (stock.delisted_date is null or stock.delisted_date > %s::date)
                          and stock.identity_status = 'authoritative'
@@ -276,15 +310,16 @@ def candidates(
 
 
 def source_probe(targets: list[Candidate]) -> tuple[list[dict], list[dict], list[dict]]:
+    targets = [row for row in targets if _reconcile_stock(row[0], row[1])]
     dates = sorted({str(row[2]) for row in targets})
     raw: list[dict] = []
     qualified: list[dict] = []
     residual: list[dict] = []
     for target_date in dates:
         date_arg = target_date.replace("-", "")
-        source_rows = _eastmoney_rows(target_date)
+        source_rows = _scoped_eastmoney_rows(target_date)
         raw.append({"source": EASTMONEY_SOURCE, "target_date": target_date,
-                    "request": {"date": date_arg}, "rows": source_rows})
+                    "request": {"date": date_arg}, "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "rows": source_rows})
         active_by_code: dict[str, list[dict[str, object]]] = {}
         for source_row in source_rows:
             for code in _eastmoney_active_codes([source_row], target_date):
@@ -312,11 +347,21 @@ def source_probe(targets: list[Candidate]) -> tuple[list[dict], list[dict], list
     return raw, qualified, residual
 
 
+def _confirmed_suspension_source(row: dict) -> bool:
+    record = row.get("source_record")
+    return (
+        row.get("source") == EASTMONEY_SOURCE and row.get("source_marker") == EASTMONEY_SOURCE_MARKER
+        and isinstance(record, dict) and _eastmoney_identity_matches(record, row["market"], row["code"])
+        and row["code"] in _eastmoney_active_codes([record], row["trade_date"])
+    )
+
+
 def apply_qualified(connection: psycopg.Connection, qualified: list[dict], data_version: str,
                     captured_at: str) -> tuple[int, int, int]:
-    if any(row.get("source") != EASTMONEY_SOURCE or row.get("source_marker") != EASTMONEY_SOURCE_MARKER
-           for row in qualified):
-        raise ValueError("Missing or unexpected suspension source lineage")
+    if any(not _reconcile_stock(row.get("market"), row.get("code")) for row in qualified):
+        raise ValueError("Suspension write requires a Shanghai or Shenzhen stock identity")
+    if any(not _confirmed_suspension_source(row) for row in qualified):
+        raise ValueError("Suspension write requires matching full-day Eastmoney source evidence")
     if any(row["candidate_kind"] not in ("daily_row", "snapshot_shortfall_no_daily") or
            (row["candidate_kind"] == "daily_row" and not row.get("daily_revision")) for row in qualified):
         raise ValueError("Missing suspension candidate type or daily row revision")
@@ -396,6 +441,7 @@ def apply_qualified(connection: psycopg.Connection, qualified: list[dict], data_
                            from fact.stock_daily_1d daily
                            where gaps.capability_id='stocks.quotes.intraday'
                              and gaps.code=%s and gaps.trade_date=%s::date
+                             and gaps.market=daily.market
                              and gaps.status not in ('resolved', 'ineligible_suspended')
                              and daily.market=%s and daily.code=gaps.code
                              and daily.trade_date=gaps.trade_date
@@ -441,7 +487,7 @@ def apply_if_requested(connection: psycopg.Connection, qualified: list[dict], da
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target-date", default="", help="default: latest daily fact date")
+    parser.add_argument("--target-date", default="", help="default: latest Shanghai or Shenzhen daily fact date")
     parser.add_argument(
         "--include-snapshot-shortfall",
         action="store_true",
@@ -493,6 +539,7 @@ def main() -> int:
         source_names = sorted({str(item["source"]) for item in [*raw, *qualified] if item.get("source")})
         source_markers = sorted({str(item["source_marker"]) for item in qualified if item.get("source_marker")})
         raw_path.write_text(json.dumps({"captured_at_utc": captured_at, "sources": source_names,
+                                        "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
                                         "targets": targets, "responses": raw}, ensure_ascii=False,
                                        indent=2, default=str) + "\n", encoding="utf-8")
         qualified_path = run_dir / "qualified.json"
@@ -504,6 +551,7 @@ def main() -> int:
             for kind in ("daily_row", "snapshot_shortfall_no_daily")
         }
         manifest = {"captured_at_utc": captured_at, "dry_run": args.dry_run,
+                    "market_scope": STOCK_FINANCIAL_MARKET_SCOPE,
                     "source": source_names[0] if len(source_names) == 1 else "mixed",
                     "source_marker": source_markers[0] if len(source_markers) == 1 else "mixed",
                     "sources": source_names, "source_markers": source_markers,
@@ -538,8 +586,8 @@ def main() -> int:
                 cursor.execute(
                     """select status from market_data_capture_gaps
                        where capability_id='stocks.quotes.intraday'
-                         and code=%s and trade_date=%s::date""",
-                    (row["code"], row["trade_date"]),
+                         and market=%s and code=%s and trade_date=%s::date""",
+                    (row["market"], row["code"], row["trade_date"]),
                 )
                 gap = cursor.fetchone()
                 if gap is not None and gap[0] != "ineligible_suspended":
