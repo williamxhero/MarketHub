@@ -319,8 +319,7 @@ where dataset_id='stock_bar_1m' and exists (
         )
     )
 );
-delete from audit.dataset_version_dependency where managed_by='query_read_v3';
-
+-- Existing research datasets gain the dated finance identity on this upgrade.
 update audit.dataset_version_state
 set generation = generation + 1, updated_at_utc = clock_timestamp()
 where dataset_id = 'stock_research_daily'
@@ -334,6 +333,8 @@ where dataset_id = 'stock_research_daily'
       where dataset_id = 'stock_research_daily'
         and source_schema = 'audit' and source_table = 'stock_daily_financial_read_identity'
   );
+
+delete from audit.dataset_version_dependency where managed_by='query_read_v3';
 
 insert into audit.dataset_version_dependency(dataset_id,source_schema,source_table,managed_by)
 values
