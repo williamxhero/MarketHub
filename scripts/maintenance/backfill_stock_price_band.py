@@ -14,8 +14,14 @@ import sys
 import tempfile
 
 from backfill_contracts import (
-    MAX_WORKER_STATE_BYTES, MIN_ACTIVE_BACKFILL_STOCKS, load_backfill_source_handlers,
-    unique_json_keys, validate_completed_trade_dates, validate_source_handlers,
+    EXCLUDE_BEIJING_SQL,
+    MARKET_SCOPE,
+    MAX_WORKER_STATE_BYTES,
+    MIN_ACTIVE_BACKFILL_STOCKS,
+    load_backfill_source_handlers,
+    unique_json_keys,
+    validate_completed_trade_dates,
+    validate_source_handlers,
 )
 
 
@@ -23,7 +29,7 @@ PACKAGE = "a_stock_data"
 CAPABILITY = "stocks.indicators.price_band_snapshot"
 HANDLER = "get_stock_price_band_snapshot"
 SOURCE = "a_stock_data.tdx_md1"
-MARKETS = {"SHSE": "sh", "SZSE": "sz", "BJSE": "bj"}
+MARKETS = {"SHSE": "sh", "SZSE": "sz"}
 
 
 def _load_env_file(path: Path) -> bool:
@@ -128,27 +134,34 @@ def _resolve_source(package: str):
     return instance, handler
 
 
-def _read_completed(path: Path, start: str, end: str) -> dict[str, str]:
+def _read_completed(path: Path, start: str, end: str) -> tuple[dict[str, str], bool]:
     if not path.is_absolute() or path.is_symlink():
         raise ValueError(f"需要独立绝对断点文件路径: {path}")
     if not path.exists():
-        return {}
+        return {}, False
     if not path.is_file() or path.stat().st_size > MAX_WORKER_STATE_BYTES:
         raise ValueError(f"断点文件无效: {path}")
     payload = json.loads(path.read_bytes(), object_pairs_hook=unique_json_keys)
     if not isinstance(payload, dict) or payload.get("source_package_id") != PACKAGE:
         raise ValueError(f"断点来源不匹配，请使用新 state 文件: {path}")
+    legacy = "market_scope" not in payload
+    if not legacy and payload["market_scope"] != MARKET_SCOPE:
+        raise ValueError(f"断点市场范围不匹配。请使用新 state 文件: {path}")
     days = validate_completed_trade_dates(payload.get("completed_trade_dates"), start, end, path)
     receipts = payload.get("completed_price_band_sha256")
     if (not isinstance(receipts, dict) or receipts.keys() != set(days)
             or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v) for v in receipts.values())):
         raise ValueError(f"断点缺少逐日价格带凭据: {path}")
-    return receipts
+    return receipts, legacy
 
 
 def _write_completed(path: Path, completed: dict[str, str]) -> None:
-    payload = {"source_package_id": PACKAGE, "completed_trade_dates": sorted(completed),
-               "completed_price_band_sha256": completed}
+    payload = {
+        "source_package_id": PACKAGE,
+        "market_scope": MARKET_SCOPE,
+        "completed_trade_dates": sorted(completed),
+        "completed_price_band_sha256": completed,
+    }
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = None
     try:
@@ -195,11 +208,11 @@ def _transaction(*, write: bool = False):
 
 
 def _trade_dates(cursor, start: str, end: str) -> list[str]:
-    cursor.execute("""
+    cursor.execute(f"""
         select to_char(trade_date, 'YYYYMMDD') as day from (
             select trade_date from ref.trade_calendar where exchange='SHSE' and is_open
             union select trade_date from audit.stock_daily_recovery_scope
-            union select trade_date from fact.stock_daily_1d
+            union select trade_date from fact.stock_daily_1d where {EXCLUDE_BEIJING_SQL}
         ) dates where trade_date between %s::date and %s::date order by trade_date
     """, (start, end))
     return [row["day"] for row in cursor.fetchall()]
@@ -218,12 +231,19 @@ def _keys(rows: list[dict]) -> dict[str, str]:
     return markets
 
 
+def _reviewed_rows(rows: list[dict]) -> list[dict]:
+    # Compare the Shanghai/Shenzhen projection of the historical receipt.
+    # Its digest still binds the original row.
+    return [row for row in rows if row["market"] not in ("BJSE", "BSE", "BJ")]
+
+
 def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
     cursor.execute("select 1 from ref.trade_calendar where exchange='SHSE' and is_open and trade_date=%s", (day,))
     if not cursor.fetchone():
         raise RuntimeError(f"缺少开市交易日: {day}")
-    cursor.execute("""
-        select market, code, is_suspended, amount from fact.stock_daily_1d where trade_date = %s
+    cursor.execute(f"""
+        select market, code, is_suspended, amount from fact.stock_daily_1d
+        where trade_date = %s and {EXCLUDE_BEIJING_SQL}
     """, (day,))
     daily = cursor.fetchall()
     markets = _keys(daily)
@@ -243,7 +263,7 @@ def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
             where h.market=s.market and h.code=s.code and h.status='suspended'
               and %(day)s::date between h.suspend_start_date and h.suspend_end_date
         ) as halted from ref.stock s
-        where s.identity_status='authoritative' and s.market in ('SHSE','SZSE','BJSE') and s.code <> '000000'
+        where s.identity_status='authoritative' and s.market in ('SHSE','SZSE') and s.code <> '000000'
           and s.listed_date <= %(day)s and (s.delisted_date is null or s.delisted_date > %(day)s)
           and not (s.market='SHSE' and left(s.code,3)='900')
           and not (s.market='SZSE' and left(s.code,3)='200')
@@ -258,7 +278,7 @@ def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
     """, (day,))
     scope = cursor.fetchone()
     if scope is not None:
-        changes = scope["reviewed_changes"]
+        changes = _reviewed_rows(scope["reviewed_changes"])
         _keys(changes)
         target = date.fromisoformat(day)
         for change in changes:
@@ -268,10 +288,11 @@ def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
                 raise RuntimeError(f"定日复核名册生效日无效: {day} {change['code']}")
         added = _keys([r for r in changes if r["action"] == "listed"])
         removed = _keys([r for r in changes if r["action"] == "delisted"])
-        if (listed != _keys(scope["baseline_active"]) or halted != _keys(scope["baseline_halted"])
+        if (listed != _keys(_reviewed_rows(scope["baseline_active"]))
+                or halted != _keys(_reviewed_rows(scope["baseline_halted"]))
                 or len(added) + len(removed) != len(changes) or listed.keys() & added.keys()
                 or not removed.items() <= listed.items() or removed.keys() & halted.keys()
-                or traded != _keys(scope["expected_priced"])):
+                or traded != _keys(_reviewed_rows(scope["expected_priced"]))):
             raise RuntimeError(f"价格带与定日复核名册不符: {day}")
         listed = {code: market for code, market in listed.items() if code not in removed} | added
     # A suspended stock may have a placeholder bar or no bar. A traded bar must never be suspended.
@@ -323,9 +344,9 @@ def _checked_rows(day: str, markets: dict[str, str], items: list[dict]) -> dict[
 
 
 def _read_facts(cursor, day: str) -> dict[tuple, tuple]:
-    cursor.execute("""
+    cursor.execute(f"""
         select market, code, upper_limit, lower_limit, price_band_status, source_evidence_sha256, source
-        from fact.stock_price_band_daily where trade_date = %s
+        from fact.stock_price_band_daily where trade_date = %s and {EXCLUDE_BEIJING_SQL}
     """, (day,))
     rows = cursor.fetchall()
     _keys(rows)
@@ -349,9 +370,9 @@ def _digest(rows: dict[tuple, tuple]) -> str:
 
 
 def _check_daily(cursor, day: str, expected: dict[tuple, tuple]) -> None:
-    cursor.execute("""
+    cursor.execute(f"""
         select market, code, low, high from fact.stock_daily_1d
-        where trade_date = %s and not coalesce(is_suspended, false)
+        where trade_date = %s and not coalesce(is_suspended, false) and {EXCLUDE_BEIJING_SQL}
     """, (day,))
     for row in cursor.fetchall():
         key = row["market"], row["code"]
@@ -384,11 +405,21 @@ def _write_rows(day: str, scope: tuple[dict[str, str], bytes | None], items: lis
         return _digest(stored)
 
 
+def _verify_completed(cursor, completed: dict[str, str]) -> None:
+    for day, digest in completed.items():
+        markets, _ = _day_scope(cursor, day)
+        rows = _read_facts(cursor, day)
+        expected_keys = {(market, code) for code, market in markets.items()}
+        if rows.keys() != expected_keys or _digest(rows) != digest:
+            raise RuntimeError(f"价格带断点与现存沪深事实不符。请保留原断点并使用新 state 文件: {day}")
+        _check_daily(cursor, day, rows)
+
+
 def main() -> int:
     _bootstrap_env()
     args = _parse_args()
     resolved = _resolve_source(args.source_package)
-    completed = _read_completed(args.state_path, args.start_date, args.end_date)
+    completed, legacy = _read_completed(args.state_path, args.start_date, args.end_date)
     from quotemux.strict_read import reject_in_strict_public_read
 
     reject_in_strict_public_read("stock_price_band_backfill")
@@ -397,14 +428,10 @@ def main() -> int:
         if not days or completed.keys() - set(days):
             raise RuntimeError("价格带交易日为空或与断点不符")
         remaining = [day for day in days if day not in completed]
+        if legacy or not remaining:
+            # Reject an incompatible legacy checkpoint before any provider dispatch.
+            _verify_completed(cursor, completed)
         if not remaining:
-            # Recheck the accumulated state once at completion, not once per batch.
-            for day in days:
-                markets, _ = _day_scope(cursor, day)
-                rows = _read_facts(cursor, day)
-                if rows.keys() != {(market, code) for code, market in markets.items()} or _digest(rows) != completed[day]:
-                    raise RuntimeError(f"价格带断点与现存事实不符: {day}")
-                _check_daily(cursor, day, rows)
             print("stock_price_band_backfill=complete")
             return 0
         batch = remaining[:args.batch_days]
