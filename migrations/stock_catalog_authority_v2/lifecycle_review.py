@@ -567,12 +567,16 @@ def _review_archive(path: Path, archive_pin: str, member_pins: dict[str, str]) -
         raise EvidenceError("cannot read candidate release archive or reviewer") from exc
 
 
-def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) -> dict | None:
+def _review_release(
+    args: argparse.Namespace, target: date, catalog_pin: str, *, additional_members: frozenset[str] = frozenset(),
+) -> dict | None:
     supplied = (args.release_archive, args.release_receipt, args.runtime_replay, args.release_approval,
                 args.release_approval_sha256)
     if not any(value is not None for value in supplied):
         if args.review_dated_rehearsal or args.stage_dated_rehearsal:
             raise EvidenceError("dated rehearsal review requires a verified release approval")
+        if additional_members:
+            raise EvidenceError("live publication requires a verified release approval")
         if args.ordinary_facts_review is not None:
             raise EvidenceError("ordinary facts review requires a verified release approval")
         return None
@@ -618,7 +622,7 @@ def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) ->
     installed = _members(runtime.get("provider_module_sha256"), modules, "installed capture modules")
     provider_members = {f"{PROVIDER_ROOT}{name}.py": _digest(value, "installed capture module")
                         for name, value in installed.items()}
-    required_members = RELEASE_MEMBERS | provider_members.keys()
+    required_members = RELEASE_MEMBERS | provider_members.keys() | additional_members
     if ordinary_review:
         required_members.add(ORDINARY_PREFLIGHT_MEMBER)
     dated_review = args.review_dated_rehearsal or args.stage_dated_rehearsal
@@ -649,6 +653,8 @@ def _review_release(args: argparse.Namespace, target: date, catalog_pin: str) ->
         if ordinary_review:
             result["ordinary_recovery_sha256"] = member_pins[ORDINARY_RECOVERY_MEMBER]
             result["ordinary_export_sha256"] = member_pins[ORDINARY_EXPORT_MEMBER]
+    if additional_members:
+        result["publication_member_sha256"] = {name: member_pins[name] for name in sorted(additional_members)}
     return result
 
 
@@ -713,23 +719,7 @@ def validate_ordinary_facts(review: object, target: date, membership: list[dict]
             "unpriced_listed_securities": [list(key) for key in sorted(halted)]}
 
 
-def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
-    cursor.execute(
-        """
-        lock table readmodel.stock_catalog_version, readmodel.stock_catalog_item, readmodel.stock_catalog_current,
-                   readmodel.stock_catalog_data_version, readmodel.stock_catalog_dated_rehearsal
-        in share update exclusive mode
-        """
-    )
-    constraints = {
-        ("stock_catalog_version", "stock_catalog_version_provenance_check"):
-            "CHECK ((((authority_provider = 'tushare'::text) AND (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)) OR "
-            "((authority_provider = 'exchange_catalog_v2'::text) AND (catalog_version ~ '^mhc-v2-[0-9a-f]{64}$'::text))))",
-        ("stock_catalog_current", "stock_catalog_current_live_version_check"):
-            "CHECK ((catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text))",
-        ("stock_catalog_data_version", "stock_catalog_data_version_live_catalog_check"):
-            "CHECK (((catalog_version IS NULL) OR (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)))",
-    }
+def _catalog_schema_checks(cursor, constraints: dict[tuple[str, str], str]) -> bool:
     actual = cursor.execute(
         """
         select relation.relname, rule.conname, pg_catalog.pg_get_constraintdef(rule.oid)
@@ -738,10 +728,61 @@ def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
         join pg_catalog.pg_namespace namespace on namespace.oid = relation.relnamespace
         where namespace.nspname = 'readmodel' and relation.relkind = 'r' and relation.relpersistence = 'p'
           and rule.contype = 'c' and rule.convalidated and not rule.connoinherit
+          and coalesce((pg_catalog.to_jsonb(rule)->>'conenforced')::boolean, true)
           and rule.conname = any(%s)
         """, ([name for _, name in constraints],),
     ).fetchall()
-    if {(table, name): definition for table, name, definition in actual} != constraints:
+    return {(table, name): definition for table, name, definition in actual} == constraints
+
+
+def _lock_standalone_catalog_relations(cursor, *relations: str) -> None:
+    from psycopg import sql
+
+    targets = sql.SQL(", ").join(
+        sql.SQL("only {}").format(sql.Identifier(*relation.split("."))) for relation in relations
+    )
+    cursor.execute(sql.SQL("lock table {} in share update exclusive mode").format(targets))
+    unexpected = cursor.execute(
+        """
+        select expected.name
+        from pg_catalog.unnest(%s::text[]) as expected(name)
+        left join pg_catalog.pg_class relation on relation.oid = pg_catalog.to_regclass(expected.name)
+        where relation.oid is null or relation.relkind <> 'r' or relation.relpersistence <> 'p'
+          or exists (
+              select 1 from pg_catalog.pg_inherits inheritance
+              where relation.oid in (inheritance.inhparent, inheritance.inhrelid)
+          )
+        limit 1
+        """, (list(relations),),
+    ).fetchone()
+    if unexpected:
+        raise EvidenceError(f"catalog schema requires a standalone permanent table: {unexpected[0]}")
+
+
+def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
+    _lock_standalone_catalog_relations(
+        cursor, "readmodel.stock_catalog_version", "readmodel.stock_catalog_item", "readmodel.stock_catalog_current",
+        "readmodel.stock_catalog_data_version", "readmodel.stock_catalog_dated_rehearsal",
+        "audit.stock_catalog_v2_rehearsal",
+    )
+    live_installed = cursor.execute(
+        "select pg_catalog.to_regclass('readmodel.stock_catalog_live_admission') is not null"
+    ).fetchone()[0]
+    live_format = "(catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text)"
+    live_provenance = f" OR ((authority_provider = 'exchange_catalog_live_v2'::text) AND {live_format})"
+    live_branch = f" OR {live_format}" if live_installed else ""
+    current_check = "(catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)"
+    constraints = {
+        ("stock_catalog_version", "stock_catalog_version_provenance_check"):
+            "CHECK ((((authority_provider = 'tushare'::text) AND (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)) OR "
+            "((authority_provider = 'exchange_catalog_v2'::text) AND (catalog_version ~ '^mhc-v2-[0-9a-f]{64}$'::text))"
+            + (live_provenance if live_installed else "") + "))",
+        ("stock_catalog_current", "stock_catalog_current_live_version_check"):
+            f"CHECK (({current_check}{live_branch}))" if live_installed else f"CHECK ({current_check})",
+        ("stock_catalog_data_version", "stock_catalog_data_version_live_catalog_check"):
+            f"CHECK (((catalog_version IS NULL) OR {current_check}{live_branch}))",
+    }
+    if not _catalog_schema_checks(cursor, constraints):
         raise EvidenceError("dated catalog schema does not enforce the approved live catalog constraints")
 
     # The mask encodes BEFORE and the exact event set, including ROW where specified.
@@ -775,6 +816,145 @@ def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
     ).fetchall()
     if set(actual) != guards:
         raise EvidenceError("dated catalog schema does not enforce the approved immutability guards")
+
+
+def _verify_live_catalog_schema(cursor, dated_ddl: str, live_ddl: str, audit_ddl: str) -> None:
+    """Verify the existing schema before publishing another live catalog."""
+    _verify_dated_catalog_schema(cursor, dated_ddl)
+    _lock_standalone_catalog_relations(cursor, "readmodel.stock_catalog_live_admission")
+    expected = {
+        ("stock_catalog_version", "stock_catalog_version_live_admitted_check"):
+            "CHECK (((NOT live_admitted) OR (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text)))",
+        ("stock_catalog_item", "stock_catalog_item_live_exchange_check"):
+            "CHECK (((catalog_version !~ '^mhc-live-v2-[0-9a-f]{64}$'::text) OR (exchange = ANY (ARRAY['SHSE'::text, 'SZSE'::text]))))",
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_catalog_version_check"):
+            "CHECK ((catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text))",
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_approval_sha256_check"):
+            "CHECK ((approval_sha256 ~ '^[0-9a-f]{64}$'::text))",
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_data_version_check"):
+            "CHECK ((data_version ~ '^mhf-v1-[0-9a-f]{64}$'::text))",
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_check"):
+            "CHECK (((jsonb_typeof(approval) = 'object'::text) AND "
+            "(NOT ((approval ->> 'format'::text) IS DISTINCT FROM 'markethub-live-stock-catalog-approval-v1'::text)) AND "
+            "(NOT ((approval ->> 'target_trade_date'::text) IS DISTINCT FROM "
+            "to_char((target_trade_date)::timestamp without time zone, 'YYYY-MM-DD'::text))) AND "
+            "(((approval ->> 'mode'::text) = ANY (ARRAY['rehearsal'::text, 'production'::text])) IS TRUE) AND "
+            "(NOT ((approval -> 'independent_live_publication_review'::text) IS DISTINCT FROM 'true'::jsonb))))",
+    }
+    if not _catalog_schema_checks(cursor, expected):
+        raise EvidenceError("live catalog schema does not enforce the approved data constraints")
+
+    admission_fields = cursor.execute(
+        """
+        select attname, pg_catalog.format_type(atttypid, atttypmod)
+        from pg_catalog.pg_attribute
+        where attrelid = pg_catalog.to_regclass('readmodel.stock_catalog_live_admission')
+          and attnum > 0 and not attisdropped and attnotnull and attgenerated = ''
+        """
+    ).fetchall()
+    admission_keys = cursor.execute(
+        """
+        select conname, pg_catalog.pg_get_constraintdef(rule.oid)
+        from pg_catalog.pg_constraint rule
+        join pg_catalog.pg_index index on index.indexrelid = rule.conindid
+        where rule.conrelid = pg_catalog.to_regclass('readmodel.stock_catalog_live_admission')
+          and rule.contype in ('p','u') and rule.convalidated and not rule.condeferrable
+          and index.indisvalid and index.indisunique
+        """
+    ).fetchall()
+    if set(admission_fields) != {
+        ("catalog_version", "text"), ("approval_sha256", "text"), ("target_trade_date", "date"),
+        ("approval", "jsonb"), ("data_version", "text"),
+    } or set(admission_keys) != {
+        ("stock_catalog_live_admission_pkey", "PRIMARY KEY (catalog_version)"),
+        ("stock_catalog_live_admission_approval_sha256_key", "UNIQUE (approval_sha256)"),
+        ("stock_catalog_live_admission_data_version_key", "UNIQUE (data_version)"),
+    }:
+        raise EvidenceError("live catalog schema does not retain exact admission identifiers")
+
+    relation_names = ["stock_catalog_current", "stock_catalog_data_version", "stock_catalog_live_admission"]
+    bindings = cursor.execute(
+        """
+        select relation.relname, rule.conname, source.attname, target_relation.relname, target.attname,
+               source.attgenerated, pg_catalog.pg_get_expr(default_value.adbin, default_value.adrelid)
+        from pg_catalog.pg_constraint rule
+        join pg_catalog.pg_class relation on relation.oid = rule.conrelid
+        join pg_catalog.pg_class target_relation on target_relation.oid = rule.confrelid
+        join pg_catalog.pg_attribute source on source.attrelid = rule.conrelid and source.attnum = rule.conkey[1]
+        join pg_catalog.pg_attribute target on target.attrelid = rule.confrelid and target.attnum = rule.confkey[1]
+        left join pg_catalog.pg_attrdef default_value on default_value.adrelid = source.attrelid
+            and default_value.adnum = source.attnum
+        where relation.relnamespace = 'readmodel'::regnamespace and relation.relname = any(%s)
+          and target_relation.relnamespace = 'readmodel'::regnamespace
+          and relation.relkind = 'r' and relation.relpersistence = 'p'
+          and target_relation.relkind = 'r' and target_relation.relpersistence = 'p'
+          and rule.contype = 'f' and rule.convalidated and not rule.condeferrable
+          and rule.confupdtype = 'a' and rule.confdeltype = 'a' and rule.confmatchtype = 's'
+          and pg_catalog.array_length(rule.conkey, 1) = 1 and pg_catalog.array_length(rule.confkey, 1) = 1
+          and coalesce((pg_catalog.to_jsonb(rule)->>'conenforced')::boolean, true)
+          and pg_catalog.current_setting('session_replication_role') <> 'replica'
+          and not exists (select 1 from pg_catalog.pg_trigger trigger
+              where trigger.tgconstraint = rule.oid and trigger.tgenabled not in ('O','A'))
+        """, (relation_names,),
+    ).fetchall()
+    generated = "CASE WHEN (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text) THEN catalog_version ELSE NULL::text END"
+    required_bindings = {
+        ("stock_catalog_current", "stock_catalog_current_live_admission_fk", "live_admission_version",
+         "stock_catalog_live_admission", "catalog_version", "s", generated),
+        ("stock_catalog_data_version", "stock_catalog_mapping_live_admission_fk", "live_admission_version",
+         "stock_catalog_live_admission", "catalog_version", "s", generated),
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_catalog_version_fkey", "catalog_version",
+         "stock_catalog_version", "catalog_version", "", None),
+    }
+    seen_bindings = {(*row[:-1], " ".join(row[-1].split()) if row[-1] is not None else None) for row in bindings}
+    if not required_bindings <= seen_bindings:
+        raise EvidenceError("live catalog schema does not bind current and public versions to admissions")
+
+    routine_names = (
+        "guard_live_stock_catalog", "seal_live_stock_catalog", "require_live_stock_catalog_admission"
+    )
+    routine_bodies = {
+        f"readmodel.{routine}()": live_ddl.split(f"create function readmodel.{routine}()", 1)[1].split("$$", 2)[1].encode()
+        for routine in routine_names
+    }
+    audit_routine = "audit.reject_stock_catalog_v2_rehearsal_mutation()"
+    routine_bodies[audit_routine] = audit_ddl.split("$$", 2)[1].encode()
+    guards = {
+        ("stock_catalog_version", "stock_catalog_version_live_immutable", 31, routine_names[0], False),
+        ("stock_catalog_item", "stock_catalog_item_live_immutable", 31, routine_names[0], False),
+        ("stock_catalog_item", "stock_catalog_item_live_truncate_guard", 34, routine_names[0], False),
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_seal", 5, routine_names[1], False),
+        ("stock_catalog_live_admission", "stock_catalog_live_admission_immutable", 58,
+         "reject_stock_catalog_v2_rehearsal_mutation", False),
+        ("stock_catalog_version", "stock_catalog_live_version_requires_admission", 21, routine_names[2], True),
+    }
+    actual = cursor.execute(
+        """
+        select relation.relname, guard.tgname, guard.tgtype, routine.proname, guard.tgdeferrable
+        from pg_catalog.pg_trigger guard
+        join pg_catalog.pg_class relation on relation.oid = guard.tgrelid
+        join pg_catalog.pg_proc routine on routine.oid = guard.tgfoid
+        join pg_catalog.pg_language language on language.oid = routine.prolang
+        join unnest(%s::text[], %s::bytea[]) proof(name, body)
+            on routine.oid = pg_catalog.to_regprocedure(proof.name)
+           and pg_catalog.convert_to(routine.prosrc, 'UTF8') = proof.body
+        where relation.relnamespace = 'readmodel'::regnamespace and relation.relkind = 'r'
+          and relation.relpersistence = 'p' and guard.tgname = any(%s) and not guard.tgisinternal
+          and guard.tgnargs = 0 and guard.tgattr = ''::pg_catalog.int2vector
+          and (guard.tgenabled = 'A' or (
+              guard.tgenabled = 'O' and pg_catalog.current_setting('session_replication_role') <> 'replica'
+          ))
+          and language.lanname = 'plpgsql' and not routine.prosecdef
+          and (case when proof.name = %s then routine.proconfig is null
+               else routine.proconfig = array['search_path=pg_catalog'] end)
+          and ((guard.tgconstraint = 0 and guard.tgqual is null and not guard.tgdeferrable and not guard.tginitdeferred)
+              or (guard.tgconstraint <> 0 and guard.tgdeferrable and guard.tginitdeferred
+                  and pg_catalog.strpos(pg_catalog.pg_get_triggerdef(guard.oid), %s) > 0))
+        """, (list(routine_bodies), list(routine_bodies.values()), [name for _, name, _, _, _ in guards], audit_routine,
+              " WHEN ((new.catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text)) EXECUTE FUNCTION "),
+    ).fetchall()
+    if set(actual) != guards:
+        raise EvidenceError("live catalog schema does not enforce the approved immutability guards")
 
 
 def dated_catalog_identity(receipt_pin: str, target: date, membership: list[dict]) -> tuple[str, list[tuple]]:
@@ -941,6 +1121,10 @@ def _record_catalog_rehearsal(result: dict, *, dated_observed_at: datetime | Non
 
 
 def _require_local_rehearsal_dsn(dsn: str) -> None:
+    _require_local_catalog_dsn(dsn)
+
+
+def _require_local_catalog_dsn(dsn: str, *, approved_database: str | None = None, rehearsal: bool = True) -> None:
     try:
         import psycopg
         from psycopg.conninfo import conninfo_to_dict
@@ -964,8 +1148,12 @@ def _require_local_rehearsal_dsn(dsn: str) -> None:
     database = parameters.get("dbname")
     if database is None:
         database = os.getenv("PGDATABASE", "")
-    if not database.endswith("_rehearsal"):
+    if rehearsal and not database.endswith("_rehearsal"):
         raise EvidenceError("catalog rehearsal requires a local database named *_rehearsal")
+    if approved_database is not None and database != approved_database:
+        raise EvidenceError("catalog database name differs from live publication approval")
+    if not rehearsal and (approved_database is None or database.endswith("_rehearsal")):
+        raise EvidenceError("actual publication requires an independently approved service database")
 
     def local_host(value: str, *, address: bool = False) -> bool:
         if not value or "," in value or "[" in value or "]" in value:
