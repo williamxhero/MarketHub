@@ -9,6 +9,8 @@ from hashlib import sha256
 from ipaddress import ip_address
 import json
 from pathlib import Path
+import sys
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import psycopg
@@ -39,6 +41,7 @@ BAND_COLUMNS = ("upper_limit", "lower_limit", "price_band_status", "source_evide
 CATALOG_REVIEW_FIELDS = (
     "catalog_release_review_sha256", "release_archive_sha256", "catalog_approval_sha256",
     "release_approval_sha256", "ordinary_facts_review_sha256", "membership_sha256",
+    "source_provenance_sha256",
 )
 ACTIVE_SQL = """
     select s.market, s.code, exists (
@@ -344,6 +347,20 @@ def _record_reviewed_daily_values(cursor, report: dict, basis: AdjustmentBasis) 
     return digest
 
 
+def _catalog_originals_sha256(path: Path, approved_sha256: str, document: dict) -> str:
+    content = path.read_bytes()
+    digest = sha256(content).hexdigest()
+    require(digest == approved_sha256, "running lifecycle reviewer differs from the approved release")
+    # Execute the exact approved bytes and register the module for its dataclasses.
+    module = ModuleType("_markethub_recovery_catalog_reviewer_" + digest)
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module
+    exec(compile(content, str(path), "exec", dont_inherit=True), module.__dict__)
+    validator = getattr(module, "validate_catalog_originals_proof", None)
+    require(callable(validator), "the approved lifecycle reviewer has no catalog originals proof validator")
+    return validator(document)
+
+
 def _load_catalog_review(path: Path, pin: str, report: dict, daily: dict, bands: dict) -> dict[str, str]:
     document = read_json(path, pin)
     require(document.get("decision") == "evidence-verified"
@@ -374,6 +391,10 @@ def _load_catalog_review(path: Path, pin: str, report: dict, daily: dict, bands:
     ):
         require(sha256((directory / filename).read_bytes()).hexdigest() == release.get(field),
                 f"running recovery member differs from the approved release: {filename}")
+    source_provenance_pin = _catalog_originals_sha256(
+        directory.parent / "stock_catalog_authority_v2" / "lifecycle_review.py",
+        release.get("lifecycle_reviewer_sha256"), document,
+    )
 
     ordinary = document["ordinary_facts_review"]
     require(all(ordinary[field] == report[field]
@@ -394,7 +415,7 @@ def _load_catalog_review(path: Path, pin: str, report: dict, daily: dict, bands:
             }, "actual listed or suspended keys differ from the ordinary facts review")
     values = (
         pin, release["archive_sha256"], document["approval_sha256"], release["release_approval_sha256"],
-        release["ordinary_facts_review_sha256"], document["membership_sha256"],
+        release["ordinary_facts_review_sha256"], document["membership_sha256"], source_provenance_pin,
     )
     require(all(isinstance(value, str) and SHA256.fullmatch(value) for value in values),
             "formal catalog and release review contains an invalid digest")
@@ -404,7 +425,7 @@ def _load_catalog_review(path: Path, pin: str, report: dict, daily: dict, bands:
 def _read_catalog_review(cursor, day: str) -> dict[str, str] | None:
     fields = sql.SQL(", ").join(map(sql.Identifier, CATALOG_REVIEW_FIELDS))
     return cursor.execute(sql.SQL("""
-        select {} from audit.stock_daily_catalog_recovery_review where trade_date = %s
+        select {} from audit.stock_daily_catalog_originals_review where trade_date = %s
     """).format(fields), (day,)).fetchone()
 
 
@@ -412,7 +433,7 @@ def _write_catalog_review(cursor, day: str, review: dict[str, str]) -> None:
     fields = sql.SQL(", ").join(map(sql.Identifier, CATALOG_REVIEW_FIELDS))
     parameters = sql.SQL(", ").join(sql.Placeholder() for _ in CATALOG_REVIEW_FIELDS)
     saved = cursor.execute(sql.SQL("""
-        insert into audit.stock_daily_catalog_recovery_review (trade_date, {})
+        insert into audit.stock_daily_catalog_originals_review (trade_date, {})
         values (%s, {}) returning {}
     """).format(fields, parameters, fields), (day, *(review[field] for field in CATALOG_REVIEW_FIELDS))).fetchone()
     require(saved == review, "stored catalog recovery review differs from its approved evidence")
@@ -549,6 +570,7 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
     if catalog_review is not None:
         result.update(
             catalog_release_review_sha256=catalog_review["catalog_release_review_sha256"],
+            source_provenance_sha256=catalog_review["source_provenance_sha256"],
             catalog_recovery_review_present=saved_catalog_review is not None or apply,
             catalog_recovery_review_written=apply and saved_catalog_review is None,
         )

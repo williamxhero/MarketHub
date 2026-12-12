@@ -314,6 +314,17 @@ try {
             $reasons = $review.blockers | ForEach-Object { $_.reason }
             throw "Dated stock catalog release review rejected: $($reasons -join '; ')"
         }
+        $catalogOriginalsSha256 = $null
+        if ($DatedCatalogTargetTradeDate -eq "2026-11-19") {
+            $sourceProvenance = $review.source_provenance
+            if (
+                $sourceProvenance.format -cne "markethub-catalog-originals-review-v1" -or
+                $sourceProvenance.sha256 -cnotmatch '^[0-9a-f]{64}$'
+            ) {
+                throw "Dated stock catalog release review is missing verified originals provenance"
+            }
+            $catalogOriginalsSha256 = $sourceProvenance.sha256
+        }
         $approvedRelease = $review.release
         $releaseInputs = [ordered]@{
             market_hub_commit = $marketHubCommit
@@ -346,6 +357,9 @@ try {
             scope_counts = $review.ordinary_facts_review.scope_counts
             unpriced_listed_security_count = @($review.ordinary_facts_review.unpriced_listed_securities).Count
             production_admission = $false
+        }
+        if ($catalogOriginalsSha256) {
+            $datedReviewReceipt["catalog_source_provenance_sha256"] = $catalogOriginalsSha256
         }
     }
     else {

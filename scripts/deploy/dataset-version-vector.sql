@@ -144,6 +144,31 @@ create table if not exists audit.stock_daily_catalog_recovery_review (
     recorded_at_utc timestamptz not null default clock_timestamp()
 );
 
+create table if not exists audit.stock_daily_catalog_originals_review (
+    trade_date date primary key references audit.stock_daily_reviewed_fact_identity (trade_date)
+        check (trade_date = date '2026-11-19'),
+    catalog_release_review_sha256 text not null check (catalog_release_review_sha256 ~ '^[0-9a-f]{64}$'),
+    release_archive_sha256 text not null check (release_archive_sha256 ~ '^[0-9a-f]{64}$'),
+    catalog_approval_sha256 text not null check (catalog_approval_sha256 ~ '^[0-9a-f]{64}$'),
+    release_approval_sha256 text not null check (release_approval_sha256 ~ '^[0-9a-f]{64}$'),
+    ordinary_facts_review_sha256 text not null check (ordinary_facts_review_sha256 ~ '^[0-9a-f]{64}$'),
+    membership_sha256 text not null check (membership_sha256 ~ '^[0-9a-f]{64}$'),
+    source_provenance_sha256 text not null check (source_provenance_sha256 ~ '^[0-9a-f]{64}$'),
+    recorded_at_utc timestamptz not null default clock_timestamp()
+);
+
+create or replace function audit.reject_stock_daily_catalog_originals_mutation()
+returns trigger language plpgsql set search_path = pg_catalog, pg_temp
+as $$
+begin
+    raise exception 'stock daily catalog originals reviews are append-only';
+end;
+$$;
+
+create or replace trigger markethub_stock_daily_catalog_originals_immutable
+before update or delete or truncate on audit.stock_daily_catalog_originals_review
+for each statement execute function audit.reject_stock_daily_catalog_originals_mutation();
+
 create table if not exists audit.stock_daily_financial_review (
     trade_date date primary key references audit.stock_daily_recovery_scope (trade_date),
     batch_identity_sha256 text not null unique check (batch_identity_sha256 ~ '^[0-9a-f]{64}$'),
@@ -192,18 +217,34 @@ returns table(approval_sha256 text, fact_rehearsal_sha256 text, daily_values_sha
 language sql stable
 set search_path = pg_catalog, pg_temp
 as $$
+    with catalog as (
+        select trade_date, catalog_release_review_sha256, release_archive_sha256, catalog_approval_sha256,
+               release_approval_sha256, ordinary_facts_review_sha256, membership_sha256,
+               source_provenance_sha256
+        from audit.stock_daily_catalog_originals_review
+        where trade_date = reviewed_day
+        union all
+        select trade_date, catalog_release_review_sha256, release_archive_sha256, catalog_approval_sha256,
+               release_approval_sha256, ordinary_facts_review_sha256, membership_sha256, null::text
+        from audit.stock_daily_catalog_recovery_review
+        where trade_date = reviewed_day and reviewed_day <> date '2026-11-19'
+    )
     select identity.approval_sha256, identity.fact_rehearsal_sha256, identity.daily_values_sha256,
            catalog.catalog_release_review_sha256,
-           encode(sha256(convert_to(jsonb_build_array(
-               'stock_daily_catalog_recovery_identity_v1',
-               catalog.catalog_release_review_sha256, catalog.release_archive_sha256,
-               catalog.catalog_approval_sha256, catalog.release_approval_sha256,
-               catalog.ordinary_facts_review_sha256, catalog.membership_sha256
+           encode(sha256(convert_to((
+               jsonb_build_array(
+                   case when catalog.source_provenance_sha256 is null then 'stock_daily_catalog_recovery_identity_v1'
+                        else 'stock_daily_catalog_recovery_identity_v2' end,
+                   catalog.catalog_release_review_sha256, catalog.release_archive_sha256,
+                   catalog.catalog_approval_sha256, catalog.release_approval_sha256,
+                   catalog.ordinary_facts_review_sha256, catalog.membership_sha256
+               ) || case when catalog.source_provenance_sha256 is null then '[]'::jsonb
+                         else jsonb_build_array(catalog.source_provenance_sha256) end
            )::text, 'UTF8')), 'hex')
     from audit.stock_daily_reviewed_fact_identity identity
     join audit.stock_daily_adjustment_basis_review basis using (trade_date)
     join audit.stock_daily_recovery_scope scope using (trade_date)
-    join audit.stock_daily_catalog_recovery_review catalog using (trade_date)
+    join catalog using (trade_date)
     where identity.trade_date = reviewed_day
       and identity.approval_sha256 = basis.approval_sha256
       and identity.fact_rehearsal_sha256 = basis.fact_rehearsal_sha256
@@ -322,8 +363,8 @@ after insert on audit.stock_daily_financial_review
 for each row when (new.trade_date = date '2026-11-19')
 execute function audit.capture_stock_daily_financial_read_identity();
 
--- Advance existing versions when formal eligibility changes. An older daily
--- dataset without the scope dependency is already advanced below.
+-- Invalidate old tokens when 2026-11-19 formal eligibility starts requiring
+-- the originals proof. A daily dataset without scope is advanced below.
 update audit.dataset_version_state state
 set generation = generation + 1, updated_at_utc = clock_timestamp()
 where (state.dataset_id = 'stock_research_daily' or (
@@ -335,7 +376,7 @@ where (state.dataset_id = 'stock_research_daily' or (
   and not exists (
       select from audit.dataset_version_dependency
       where dataset_id = state.dataset_id
-        and source_schema = 'audit' and source_table = 'stock_daily_catalog_recovery_review'
+        and source_schema = 'audit' and source_table = 'stock_daily_catalog_originals_review'
   );
 
 do $$
@@ -343,7 +384,7 @@ begin
     if to_regclass('audit.market_data_version_state') is not null and not exists (
         select from audit.dataset_version_dependency
         where dataset_id = 'stock_daily_1d' and source_schema = 'audit'
-          and source_table = 'stock_daily_catalog_recovery_review'
+          and source_table = 'stock_daily_catalog_originals_review'
     ) then
         update audit.market_data_version_state
         set generation = generation + 1, updated_at_utc = clock_timestamp()
@@ -405,6 +446,7 @@ values
     ('stock_daily_1d','audit','stock_daily_adjustment_basis_review','query_read_v3'),
     ('stock_daily_1d','audit','stock_daily_reviewed_fact_identity','query_read_v3'),
     ('stock_daily_1d','audit','stock_daily_catalog_recovery_review','query_read_v3'),
+    ('stock_daily_1d','audit','stock_daily_catalog_originals_review','query_read_v3'),
     ('stock_bar_1m','audit','stock_bar_1m_write_event','query_read_v3'),
     ('stock_bar_1m','fact','stock_daily_1d','query_read_v3'),
     ('stock_bar_1m','fact','stock_suspension_history','query_read_v3'),
@@ -436,6 +478,7 @@ values
     ('stock_research_daily','audit','stock_daily_adjustment_basis_review','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_reviewed_fact_identity','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_catalog_recovery_review','query_read_v3'),
+    ('stock_research_daily','audit','stock_daily_catalog_originals_review','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_financial_review','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_recovery_scope','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_financial_read_identity','query_read_v3'),
@@ -537,6 +580,7 @@ begin
             to_regclass('audit.stock_daily_adjustment_basis_review'),
             to_regclass('audit.stock_daily_reviewed_fact_identity'),
             to_regclass('audit.stock_daily_catalog_recovery_review'),
+            to_regclass('audit.stock_daily_catalog_originals_review'),
             to_regclass('audit.stock_daily_financial_review'),
             to_regclass('audit.stock_daily_financial_read_identity'),
             to_regclass('ref.stock_code_migration')
