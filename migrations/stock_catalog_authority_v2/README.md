@@ -31,6 +31,21 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 沪深两市完整覆盖目标日且核对通过时返回 0，输出规范化名册和摘要。缺 P 分片、缺批准、截止点不符、事件时间覆盖中断、跨市场身份冲突或文件摘要不符时返回 20。离线结果的 `production_admission` 为 `false`，正式发布另行执行准入审批。
 
+### 2026-11-19 原件与归一明细
+
+2026-11-19 的目录审批须为沪深快照、每段补齐事件及涉及的转板保留原件索引。审批继续固定归一化回执及其 `source_evidence_sha256`，后者指向同目录的 `<sha256>.evidence` 索引。每份索引使用以下字段。
+
+| 字段 | 核验内容 |
+| --- | --- |
+| `format` | `markethub-catalog-originals-index-v1` |
+| `receipt_payload_sha256` | 去除 `source_evidence_sha256` 后整份归一回执的规范 JSON 摘要，包含市场和适用日期或区间。 |
+| `originals` | 原件摘要到其正整数字节数的映射。每份原件在同目录以 `<sha256>.raw` 保存，按实际读取的字节核对。 |
+| `bindings` | 快照按 `L`、`P`、`D` 分列。事件段使用 `events`，转板使用 `transfer`。每项的 `coverage` 列出证实完整性或显式空集的原件摘要，`rows` 按归一回执顺序逐行列出 `row_sha256` 和 `refs`。每条 `refs` 含原件 `sha256` 及可复查的 `locator`，例如页码和行号。转板的单行是去掉来源摘要后的整份转板回执。 |
+
+规范 JSON 使用 ASCII 转义、排序对象键和紧凑分隔符 `(",", ":")`，保留数组顺序。独立审查需根据原件确认来源口径及各日期截止点的有效性。现行沪深目录的分页抓取清单和单页应答仅可作对照。零行的 P 和事件段仍须有原件支持覆盖结论。
+
+复核结果的 `source_provenance` 记录已核验的归一回执、原件索引和汇总摘要。原生定日预检输出同一份 `catalog_source_provenance_sha256`。正式恢复还验证已审核的生命周期复核器字节，并把该证明摘要与实际写入的行情和目录复核绑定。正式日线发布与金融资格从该绑定读回。
+
 ### 绑定候选发布归档
 
 从候选归档按原路径提取目录复核入口和 `MarketHub/scripts/local/verify_release_archive.py`。运行目录复核，在原有命令中同时添加以下五个参数。分别从独立验收人处取得目录审批和发布审批的 SHA-256。

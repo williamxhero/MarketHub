@@ -113,13 +113,16 @@ def inspect_dated_catalog(connection, day: date, pin: str, facts_review: dict) -
     reviewed = validate_ordinary_facts(facts_review, day, membership)
     require(receipt.get("ordinary_facts_review") == reviewed,
             "the staged catalog is bound to a different ordinary facts review")
-    return {
+    result = {
         "catalog_version": catalog_version, "receipt_sha256": pin, "membership_sha256": membership_pin,
         "archive_sha256": release["archive_sha256"],
         "ordinary_facts_review_sha256": release["ordinary_facts_review_sha256"],
         "roster_sha256": reviewed["roster_sha256"], "ordinary_facts_sha256": reviewed["ordinary_facts_sha256"],
         "excluded_security": reviewed["excluded_security"],
     }
+    if day == lifecycle_review_module.FORMAL_DATED_RECOVERY_DAY:
+        result["source_provenance_sha256"] = lifecycle_review_module.validate_catalog_originals_proof(receipt)
+    return result
 
 
 def inspect_snapshot(connection, report: dict, snapshot: dict, facts: dict, database: str,
