@@ -81,6 +81,16 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 用 `recover.py --require-factor-continuity` 复核跨日因子时，本次恢复涉及的市场都需要有明确开市的目标日。检查按市场选择相邻开市日，且要求跨过的日期都明确休市。每只有因子的股票至少需要一侧可比，任一侧的复权价格区间分离都会使严格恢复在写入前退出。结果的 `factor_continuity.markets` 列出各市场的目标日开市状态、相邻日期和逐键差异；汇总的 `trade_date` 仅在日期一致时填充。相邻日区间相容只验证连续性，绝对复权基准仍须依据来源证据单独核定。
 
+### 2026-11-19 正式恢复的复权基准
+
+在该目标日使用 `recover.py --adjustment-basis-approval` 和 `--adjustment-basis-approval-sha256` 复核正式因子来源，独立审核方另外提供审批文件摘要。可先执行只读核验。执行写入时，当日事实、原定日覆盖回执和补充的基准审核摘要在同一事务中提交。使用留存复演材料且未提供独立审核时，目标日写入仅限本机连接的 `*_rehearsal` 数据库。
+
+审批 JSON 记录 `format=markethub-dated-adjustment-basis-approval-v1`、`target_trade_date=2026-11-19`、`fact_rehearsal_sha256`、`independent_basis_review=true`、`reviewed_by`、`basis`、`raw_objects` 和 `sessions`。`basis` 填写 `id`、`provider`、`release`、`orientation=raw_price_multiplier`、`anchor` 和 `definition_sha256`。由独立审核方对照来源原件和归一明细，确认绝对锚点、同一来源版本、证券覆盖、缺交易键以及每个因子的归一值。
+
+将基准说明和来源原件保存在审核文件同目录的 `<sha256>.raw`，`raw_objects` 以原件摘要为键、字节数为值。按 `SHSE` 和 `SZSE` 分别填写 `sessions`，每市包含 `previous`、`target`、`next`，各项提供 `trade_date`、归一明细 `file`、`sha256` 和原件摘要数组 `raw_sha256`。目标日两市明细都固定事实清单声明的复权原件。
+
+归一明细记录 `format=markethub-adjustment-basis-session-v1`、`market`、`trade_date`、`basis_id` 和 `rows`，每行提供 `code` 和十进制字符串 `adj_factor`。每个截面列全目标恢复的沪深因子键，上海存托凭证保留其独立身份。相邻日缺交易的键显式填 `null` 并经库内实际行情复验。库内相邻日期、因子或可比较价格区间发生不一致时，正式恢复在写入前退出。普通股导出仍沿用其自身覆盖规则。
+
 ### 沪深实时目录发布
 
 从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟及北京时间 15:30 确定核验截止日。在锁定 `ref.trade_calendar` 后，逐日比对两份官方日历与数据库的开休市状态，从共同最新交易日核对至截止日。事务结束前重验。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`live_calendar_approval.sql`、`dated_rehearsal.sql`、`QuoteMux_Packages/packages/exchange_official/calendar.py` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。日历直接从与归档字节相符的已安装模块重放。

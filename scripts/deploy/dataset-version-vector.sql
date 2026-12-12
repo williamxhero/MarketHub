@@ -118,6 +118,13 @@ create table if not exists audit.stock_daily_recovery_scope (
     recorded_at_utc timestamptz not null default clock_timestamp()
 );
 
+create table if not exists audit.stock_daily_adjustment_basis_review (
+    trade_date date primary key references audit.stock_daily_recovery_scope (trade_date),
+    approval_sha256 text not null unique check (approval_sha256 ~ '^[0-9a-f]{64}$'),
+    fact_rehearsal_sha256 text not null check (fact_rehearsal_sha256 ~ '^[0-9a-f]{64}$'),
+    recorded_at_utc timestamptz not null default clock_timestamp()
+);
+
 insert into audit.dataset_version_state(dataset_id,baseline_id,generation)
 select dataset_id,md5(dataset_id || clock_timestamp()::text || random()::text || txid_current()::text),1
 from unnest(array[
