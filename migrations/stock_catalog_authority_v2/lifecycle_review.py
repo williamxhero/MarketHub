@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tarfile
 import unicodedata
 
@@ -25,6 +26,8 @@ RELEASE_APPROVAL_FORMAT = "markethub-catalog-release-approval-v2"
 SNAPSHOT_FORMAT = "markethub-catalog-authority-snapshot-v2"
 EVENT_FORMAT = "markethub-catalog-authority-events-v2"
 TRANSFER_FORMAT = "markethub-catalog-authority-transfer-v2"
+ORIGINALS_INDEX_FORMAT = "markethub-catalog-originals-index-v1"
+ORIGINALS_REVIEW_FORMAT = "markethub-catalog-originals-review-v1"
 CUTOFF_ID = "asia-shanghai-1530"
 EQUITY_CODE_RANGES = {
     "SHSE": (
@@ -179,21 +182,26 @@ def _check_instrument(value: object) -> None:
         raise EvidenceError("instrument type must be a_share_equity")
 
 
-def _pinned_bytes(path: Path, pin: str) -> bytes:
+def _pinned_bytes(path: Path, pin: str, *, expected_size: int | None = None) -> bytes:
     max_bytes = 32 * 1024 * 1024
     if not path.is_file():
         raise EvidenceError(f"missing or non-regular pinned evidence: {path.name}")
     try:
         with path.open("rb") as handle:
-            payload = handle.read(max_bytes + 1)
+            if expected_size is not None and os.fstat(handle.fileno()).st_size != expected_size:
+                raise EvidenceError(f"evidence size differs: {path.name}")
+            payload = handle.read((max_bytes if expected_size is None else expected_size) + 1)
     except OSError as exc:
         raise EvidenceError(f"cannot read pinned evidence: {path.name}") from exc
-    if len(payload) > max_bytes or sha256(payload).hexdigest() != pin:
+    size_matches = len(payload) <= max_bytes if expected_size is None else len(payload) == expected_size
+    if not size_matches or sha256(payload).hexdigest() != pin:
         raise EvidenceError(f"evidence digest or size differs: {path.name}")
     return payload
 
 
-def _read_pinned(path: Path, pin: str) -> object:
+def _read_pinned(path: Path, pin: str, *, direct_local: bool = False) -> object:
+    if direct_local:
+        path = _local_evidence(path.parent, path.name)
     try:
         return json.loads(_pinned_bytes(path, pin), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except EvidenceError:
@@ -202,14 +210,122 @@ def _read_pinned(path: Path, pin: str) -> object:
         raise EvidenceError(f"invalid JSON in {path.name}") from exc
 
 
-def _check_receipt(doc: dict, market: str, format_id: str, directory: Path) -> None:
+def _check_receipt(
+    doc: dict, market: str, format_id: str, directory: Path, *, verify_opaque_source: bool,
+) -> None:
     if doc["format"] != format_id or doc["scope"] != SCOPE or doc["market"] != market:
         raise EvidenceError(f"{market} evidence format or scope differs")
     if doc["complete"] is not True:
         raise EvidenceError(f"{market} source has no explicit completeness declaration")
     _text(doc["source"], "evidence source")
     pin = _digest(doc["source_evidence_sha256"], "underlying source evidence")
-    _pinned_bytes(directory / f"{pin}.evidence", pin)
+    if verify_opaque_source:
+        _pinned_bytes(directory / f"{pin}.evidence", pin)
+
+
+def _local_evidence(directory: Path, name: str) -> Path:
+    path = directory / name
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise EvidenceError(f"cannot resolve dated source evidence: {name}") from exc
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise EvidenceError(f"dated source evidence must be a direct local file: {name}")
+    return path
+
+
+def _reject_live_original(payload: bytes, pin: str) -> None:
+    def check_markers(pairs: list[tuple[str, object]]) -> None:
+        for key, value in pairs:
+            if ((key == "format_version" and value == "exchange-official-stock-authority-capture-v1")
+                    or (key == "observation_kind" and value == "bounded_paged_observation_not_atomic_source_snapshot")):
+                raise EvidenceError(f"live directory manifest cannot serve as dated source original: {pin}")
+        fields = dict(pairs)
+        live_sse = fields.get("sqlId") == "COMMON_SSE_CP_GPJCTPZ_GPLB_GP_L" and "pageHelp" in fields
+        live_szse = (
+            fields.get("catalogid") in ("1110", "1793_ssgs")
+            and fields.get("tabkey") in ("tab1", "tab2")
+            and {"pageno", "pagecount", "recordcount"} <= fields.keys()
+        )
+        if live_sse or live_szse:
+            raise EvidenceError(f"live directory response page cannot serve as dated source original: {pin}")
+
+    try:
+        json.loads(payload, object_pairs_hook=check_markers)
+    except EvidenceError:
+        raise
+    except RecursionError as exc:
+        raise EvidenceError(f"dated source original is too deeply nested to inspect: {pin}") from exc
+    except ValueError:
+        # Original documents can use other formats, including PDF.
+        pass
+
+
+def _receipt_payload(doc: dict) -> dict:
+    return {key: value for key, value in doc.items() if key != "source_evidence_sha256"}
+
+
+def _verify_source_originals(
+    doc: dict, receipt_pin: str, directory: Path, expected_rows: dict[str, list[dict]], source_indexes: dict[str, str],
+) -> None:
+    index_pin = _digest(doc["source_evidence_sha256"], "underlying source evidence")
+    index = _members(_read_pinned(directory / f"{index_pin}.evidence", index_pin, direct_local=True), {
+        "format", "receipt_payload_sha256", "originals", "bindings",
+    }, "dated source evidence index")
+    if index["format"] != ORIGINALS_INDEX_FORMAT:
+        raise EvidenceError("invalid dated source evidence index format")
+    if _digest(index["receipt_payload_sha256"], "indexed receipt payload") != _canonical_sha256(_receipt_payload(doc)):
+        raise EvidenceError("dated source evidence index belongs to a different receipt payload")
+
+    originals = index["originals"]
+    if not isinstance(originals, dict):
+        raise EvidenceError("dated source originals must map digests to byte sizes")
+    for pin, size in originals.items():
+        _digest(pin, "source original")
+        if type(size) is not int or size < 1:
+            raise EvidenceError("source original size must be a positive integer")
+
+    bindings = _members(index["bindings"], set(expected_rows), "dated source evidence bindings")
+    used_originals = set()
+    for partition, rows in expected_rows.items():
+        binding = _members(bindings[partition], {"coverage", "rows"}, f"{partition} source binding")
+        coverage = [
+            _digest(pin, f"{partition} coverage original")
+            for pin in _list(binding["coverage"], f"{partition} coverage originals")
+        ]
+        if not coverage or len(coverage) != len(set(coverage)) or not set(coverage) <= originals.keys():
+            raise EvidenceError(f"{partition} coverage requires unique indexed source originals")
+        used_originals.update(coverage)
+
+        row_digests = []
+        for entry in _list(binding["rows"], f"{partition} source row bindings"):
+            item = _members(entry, {"row_sha256", "refs"}, f"{partition} source row binding")
+            row_pin = _digest(item["row_sha256"], f"{partition} normalized row")
+            row_digests.append(row_pin)
+            refs = _list(item["refs"], f"{partition} source row references")
+            if not refs:
+                raise EvidenceError(f"{partition} source row requires an original and a locator")
+            seen_refs = set()
+            for ref in refs:
+                pointer = _members(ref, {"sha256", "locator"}, f"{partition} source row reference")
+                pin = _digest(pointer["sha256"], f"{partition} row original")
+                locator = _text(pointer["locator"], f"{partition} original locator")
+                if pin not in originals or (pin, locator) in seen_refs:
+                    raise EvidenceError(f"{partition} source row requires unique references to indexed originals")
+                seen_refs.add((pin, locator))
+                used_originals.add(pin)
+        if row_digests != [_canonical_sha256(row) for row in rows]:
+            raise EvidenceError(f"{partition} source evidence does not bind exactly the normalized rows")
+
+    if used_originals != originals.keys():
+        raise EvidenceError("dated source evidence index declares unused originals")
+    for pin, size in originals.items():
+        path = _local_evidence(directory, f"{pin}.raw")
+        _reject_live_original(_pinned_bytes(path, pin, expected_size=size), pin)
+    if receipt_pin in source_indexes:
+        raise EvidenceError("dated catalog repeats a source receipt")
+    source_indexes[receipt_pin] = index_pin
 
 
 def _check_cutoff(doc: dict, day: date) -> None:
@@ -228,12 +344,14 @@ def _check_beijing_opening_migration(market: str, listed: date, entry: date) -> 
         raise EvidenceError("invalid Beijing opening migration dates or market")
 
 
-def _snapshot(path: Path, pin: str, market: str, target: date) -> tuple[date, dict[str, Security]]:
-    doc = _members(_read_pinned(path, pin), {
+def _snapshot(
+    path: Path, pin: str, market: str, target: date, *, source_indexes: dict[str, str] | None = None,
+) -> tuple[date, dict[str, Security]]:
+    doc = _members(_read_pinned(path, pin, direct_local=source_indexes is not None), {
         "format", "scope", "market", "source", "source_evidence_sha256", "as_of",
         "complete", "partitions", "complete_through_utc", "observed_at_utc",
     }, f"{market} snapshot")
-    _check_receipt(doc, market, SNAPSHOT_FORMAT, path.parent)
+    _check_receipt(doc, market, SNAPSHOT_FORMAT, path.parent, verify_opaque_source=source_indexes is None)
     as_of = _day(doc["as_of"], "snapshot as_of")
     _check_cutoff(doc, as_of)
     if as_of > target:
@@ -284,6 +402,10 @@ def _snapshot(path: Path, pin: str, market: str, target: date) -> tuple[date, di
                 entry.isoformat() if entry is not None else None,
                 issuer_listed.isoformat() if issuer_listed is not None else None,
             )
+    if source_indexes is not None:
+        _verify_source_originals(
+            doc, pin, path.parent, {status: partitions[status]["rows"] for status in STATUSES}, source_indexes,
+        )
     return as_of, securities
 
 
@@ -341,13 +463,13 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
 
 def _replay_segment(
     path: Path, pin: str, market: str, start: date, target: date,
-    securities: dict[str, Security], event_ids: set[str],
+    securities: dict[str, Security], event_ids: set[str], *, source_indexes: dict[str, str] | None = None,
 ) -> date:
-    doc = _members(_read_pinned(path, pin), {
+    doc = _members(_read_pinned(path, pin, direct_local=source_indexes is not None), {
         "format", "scope", "market", "source", "source_evidence_sha256", "from_exclusive",
         "through", "complete", "count", "events", "complete_through_utc", "observed_at_utc",
     }, f"{market} lifecycle segment")
-    _check_receipt(doc, market, EVENT_FORMAT, path.parent)
+    _check_receipt(doc, market, EVENT_FORMAT, path.parent, verify_opaque_source=source_indexes is None)
     begins = _day(doc["from_exclusive"], "event coverage start")
     through = _day(doc["through"], "event coverage end")
     _check_cutoff(doc, through)
@@ -384,20 +506,28 @@ def _replay_segment(
         if action == "bse_selected_tier_migration" and instant > _cutoff(BEIJING_OPENING):
             raise EvidenceError("Beijing opening migration occurs after the opening-day cutoff")
         _apply_event(securities, item, instant.astimezone(SHANGHAI).date(), market)
+    if source_indexes is not None:
+        _verify_source_originals(doc, pin, path.parent, {"events": events}, source_indexes)
     return through
 
 
-def _reconcile_market(approval: object, directory: Path, market: str, target: date) -> tuple[dict, list[dict]]:
+def _reconcile_market(
+    approval: object, directory: Path, market: str, target: date, *, source_indexes: dict[str, str] | None = None,
+) -> tuple[dict, list[dict]]:
     selected = _members(approval, {"snapshot_sha256", "event_sha256"}, f"{market} approval")
     snapshot = _digest(selected["snapshot_sha256"], "approved snapshot")
     events = [_digest(pin, "approved event segment") for pin in _list(selected["event_sha256"], "event segments")]
     if len(set(events)) != len(events):
         raise EvidenceError("approval repeats an event segment")
-    baseline, securities = _snapshot(directory / f"{snapshot}.json", snapshot, market, target)
+    baseline, securities = _snapshot(
+        directory / f"{snapshot}.json", snapshot, market, target, source_indexes=source_indexes,
+    )
     covered = baseline
     event_ids = set()
     for pin in events:
-        covered = _replay_segment(directory / f"{pin}.json", pin, market, covered, target, securities, event_ids)
+        covered = _replay_segment(
+            directory / f"{pin}.json", pin, market, covered, target, securities, event_ids, source_indexes=source_indexes,
+        )
     if covered != target:
         raise EvidenceError(f"receipt coverage stops at {covered} before target {target}")
     counts = Counter(stock.status for stock in securities.values())
@@ -421,13 +551,15 @@ def _reconcile_market(approval: object, directory: Path, market: str, target: da
     return receipt, rows
 
 
-def _verify_transfers(rows: list[dict], pins: list[str], directory: Path) -> list[dict]:
+def _verify_transfers(
+    rows: list[dict], pins: list[str], directory: Path, *, source_indexes: dict[str, str] | None = None,
+) -> list[dict]:
     by_identity = {(row["market"], row["code"]): row for row in rows}
     departures = {}
     arrivals = set()
     audit = []
     for pin in pins:
-        doc = _members(_read_pinned(directory / f"{pin}.json", pin), {
+        doc = _members(_read_pinned(directory / f"{pin}.json", pin, direct_local=source_indexes is not None), {
             "format", "scope", "source", "source_evidence_sha256", "from_market", "from_code",
             "to_market", "to_code", "termination_date", "listing_date", "issuer_continuity",
         }, "transfer evidence")
@@ -437,7 +569,8 @@ def _verify_transfers(rows: list[dict], pins: list[str], directory: Path) -> lis
             raise EvidenceError("invalid transfer scope or issuer continuity")
         _text(doc["source"], "transfer source")
         source_pin = _digest(doc["source_evidence_sha256"], "transfer source evidence")
-        _pinned_bytes(directory / f"{source_pin}.evidence", source_pin)
+        if source_indexes is None:
+            _pinned_bytes(directory / f"{source_pin}.evidence", source_pin)
         old_key = (origin, _code(doc["from_code"], origin))
         new_key = (destination, _code(doc["to_code"], destination))
         old, new = by_identity.get(old_key), by_identity.get(new_key)
@@ -452,6 +585,8 @@ def _verify_transfers(rows: list[dict], pins: list[str], directory: Path) -> lis
             raise EvidenceError(f"transfer {old_key} to {new_key} does not match approved endpoint rows")
         if old_key in departures or new_key in arrivals:
             raise EvidenceError(f"transfer {old_key} to {new_key} repeats an origin or destination")
+        if source_indexes is not None:
+            _verify_source_originals(doc, pin, directory, {"transfer": [_receipt_payload(doc)]}, source_indexes)
         departures[old_key] = new_key
         arrivals.add(new_key)
         audit.append({"transfer_sha256": pin, "termination": old, "destination": new})
@@ -486,12 +621,13 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     market_reports = {}
     blockers = []
     output = []
+    source_indexes = {} if target == FORMAL_DATED_RECOVERY_DAY else None
     for market in MARKETS:
         if market not in markets:
             blockers.append({"market": market, "reason": "independently approved evidence is missing"})
             continue
         try:
-            receipt, rows = _reconcile_market(markets[market], directory, market, target)
+            receipt, rows = _reconcile_market(markets[market], directory, market, target, source_indexes=source_indexes)
         except EvidenceError as exc:
             blockers.append({"market": market, "reason": str(exc)})
         else:
@@ -500,7 +636,7 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     transfers = []
     if not blockers:
         try:
-            transfers = _verify_transfers(output, transfer_pins, directory)
+            transfers = _verify_transfers(output, transfer_pins, directory, source_indexes=source_indexes)
         except EvidenceError as exc:
             blockers.append({"reason": str(exc)})
         else:
@@ -521,12 +657,62 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
         result["membership"] = output
         result["verified_market_transfers"] = transfers
         result["membership_sha256"] = _canonical_sha256(output)
+        if source_indexes is not None:
+            proof = {"format": ORIGINALS_REVIEW_FORMAT, "evidence": [
+                {"receipt_sha256": receipt_pin, "source_index_sha256": source_indexes[receipt_pin]}
+                for receipt_pin in sorted(source_indexes)
+            ]}
+            result["source_provenance"] = {**proof, "sha256": _originals_proof_sha256(result, proof)}
     return result
 
 
 def _canonical_sha256(value: object) -> str:
     canonical = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode("ascii")).hexdigest()
+
+
+def _originals_proof_sha256(document: dict, proof: dict) -> str:
+    return _canonical_sha256({
+        "format": proof["format"], "evidence": proof["evidence"],
+        "target_trade_date": document["target_trade_date"], "approval_sha256": document["approval_sha256"],
+    })
+
+
+def validate_catalog_originals_proof(document: object) -> str:
+    """Validate the dated catalog report's original-evidence provenance and return its digest."""
+    if not isinstance(document, dict):
+        raise EvidenceError("dated catalog review must be an object")
+    if _day(document.get("target_trade_date"), "dated catalog review target") != FORMAL_DATED_RECOVERY_DAY:
+        raise EvidenceError(f"dated source originals proof requires target {FORMAL_DATED_RECOVERY_DAY}")
+    _digest(document.get("approval_sha256"), "dated catalog review approval")
+    proof = _members(document.get("source_provenance"), {"format", "evidence", "sha256"}, "dated source originals proof")
+    if proof["format"] != ORIGINALS_REVIEW_FORMAT:
+        raise EvidenceError("invalid dated source originals proof format")
+
+    required_receipts = []
+    markets = _members(document.get("markets"), set(MARKETS), "dated catalog review markets")
+    for market, report in markets.items():
+        if not isinstance(report, dict):
+            raise EvidenceError(f"{market} dated catalog review must be an object")
+        required_receipts.append(_digest(report.get("snapshot_sha256"), f"{market} reviewed snapshot"))
+        for pin in _list(report.get("event_sha256"), f"{market} reviewed event segments"):
+            required_receipts.append(_digest(pin, f"{market} reviewed event segment"))
+    for transfer in _list(document.get("verified_market_transfers"), "reviewed market transfers"):
+        if not isinstance(transfer, dict):
+            raise EvidenceError("reviewed market transfer must be an object")
+        required_receipts.append(_digest(transfer.get("transfer_sha256"), "reviewed market transfer"))
+
+    receipts = []
+    for entry in _list(proof["evidence"], "dated source originals proof evidence"):
+        item = _members(entry, {"receipt_sha256", "source_index_sha256"}, "dated source originals proof entry")
+        receipts.append(_digest(item["receipt_sha256"], "dated source originals proof receipt"))
+        _digest(item["source_index_sha256"], "dated source originals proof index")
+    if len(receipts) != len(set(receipts)) or receipts != sorted(required_receipts):
+        raise EvidenceError("dated source originals proof does not bind exactly the reviewed receipts in digest order")
+    pin = _digest(proof["sha256"], "dated source originals proof digest")
+    if pin != _originals_proof_sha256(document, proof):
+        raise EvidenceError("dated source originals proof digest differs")
+    return pin
 
 
 def _stream_sha256(stream) -> str:
