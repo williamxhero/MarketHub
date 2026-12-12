@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from concurrent.futures import Future, ThreadPoolExecutor
 from hashlib import sha256
@@ -12,13 +12,28 @@ import threading
 from typing import Callable, Protocol
 from zoneinfo import ZoneInfo
 
+from fastapi import HTTPException
+from quotemux.infra.common import split_csv, stock_market_name
 from quotemux.infra.db.client import query_dataframe
 from quotemux.source_packages.registry import get_default_source_package_registry
 from routers.stock_quote_models import CurrentStockQuoteItem, CurrentStockQuotesMeta, CurrentStockQuotesQueryResult
-from services.common import is_beijing_stock, require_adjust, require_codes, require_quote_freq
+from services.common import is_beijing_stock, require_adjust, require_quote_freq
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+_STOCK_EXCHANGE_MARKETS = {"SH": "SHSE", "SSE": "SHSE", "SHSE": "SHSE", "SZ": "SZSE", "SZSE": "SZSE"}
+
+
+def _live_stock_identity(value: str) -> tuple[str, str]:
+    """Check the original exchange tag before using a bare code."""
+    left, dot, right = value.strip().upper().partition(".")
+    code, exchange = (right, left) if dot and left in _STOCK_EXCHANGE_MARKETS else (left, right)
+    if len(code) != 6 or not code.isascii() or not code.isdigit() or (code.startswith("9") and not code.startswith("900")):
+        raise ValueError(f"invalid live stock code: {value}")
+    market = stock_market_name(code)
+    if market not in {"SHSE", "SZSE"} or (dot and _STOCK_EXCHANGE_MARKETS.get(exchange) != market):
+        raise ValueError(f"invalid live stock market: {value}")
+    return market, code
 
 
 def _live_ingest_deadline_seconds() -> int:
@@ -114,22 +129,26 @@ class PostgresFinalizedCurrentBarReader:
     """Read only canonical final history for non-active current-mode requests."""
 
     def get_latest_finalized(self, request: CurrentBarRequest, market_status: str) -> CurrentStockQuotesQueryResult:
+        identities = tuple(dict.fromkeys(map(_live_stock_identity, request.codes)))
+        # Durable stock minutes use Shanghai wall-clock timestamps.
+        cutoff = request.effective_now.astimezone(SHANGHAI).replace(tzinfo=None)
         frame = query_dataframe(
             """
             select distinct on (bars.code) bars.market, bars.code, bars.bar_time, bars.open, bars.high, bars.low,
                    bars.close, bars.volume, bars.amount
             from fact.stock_bar_1m bars
-            where bars.code = any(%s::character(6)[])
-              and bars.bar_time < %s::timestamptz
+            join unnest(%s::text[], %s::character(6)[]) as requested(market, code)
+              on bars.market = requested.market and bars.code = requested.code
+            where bars.bar_time < %s::timestamp
             order by bars.code, bars.bar_time desc
             """,
-            (list(request.codes), request.effective_now.astimezone(SHANGHAI)),
+            ([market for market, _ in identities], [code for _, code in identities], cutoff),
         )
-        rows = {str(row["code"]).zfill(6): row for _, row in frame.iterrows()}
+        rows = {(str(row["market"]), str(row["code"]).strip()): row for _, row in frame.iterrows()}
         items: list[CurrentStockQuoteItem] = []
         errors: list[dict[str, object]] = []
-        for code in request.codes:
-            row = rows.get(code)
+        for market, code in identities:
+            row = rows.get((market, code))
             if row is None:
                 errors.append({"code": code, "message": "no finalized eligible 1m Bar in canonical history"})
                 continue
@@ -160,18 +179,20 @@ class PostgresElapsedMinuteBarReader:
     """Load only final canonical one-minute inputs for a derived current period."""
 
     def read_finalized(self, code: str, expected_starts: tuple[str, ...]) -> list[dict[str, object]]:
+        market, code = _live_stock_identity(code)
         if expected_starts == ():
             return []
         starts = tuple(datetime.fromisoformat(item).astimezone(SHANGHAI).replace(tzinfo=None) for item in expected_starts)
         frame = query_dataframe(
             """
-            select bars.bar_time, bars.open, bars.high, bars.low, bars.close, bars.volume, bars.amount
+            select bars.market, bars.code, bars.bar_time, bars.open, bars.high, bars.low, bars.close, bars.volume, bars.amount
             from fact.stock_bar_1m bars
-            where bars.code = %s::character(6)
+            where bars.market = %s
+              and bars.code = %s::character(6)
               and bars.bar_time = any(%s::timestamp[])
             order by bars.bar_time asc
             """,
-            (code, list(starts)),
+            (market, code, list(starts)),
         )
         result: list[dict[str, object]] = []
         for _, row in frame.iterrows():
@@ -179,6 +200,8 @@ class PostgresElapsedMinuteBarReader:
             interval_start = raw_bar_time.replace(tzinfo=SHANGHAI) if raw_bar_time.tzinfo is None else raw_bar_time.astimezone(SHANGHAI)
             result.append(
                 {
+                    "market": str(row["market"]),
+                    "code": str(row["code"]).strip(),
                     "interval_start": interval_start.isoformat(),
                     "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]),
                     "close": float(row["close"]), "volume": float(row["volume"]), "amount": float(row["amount"]),
@@ -231,6 +254,9 @@ class QuoteMuxWorkerGateway:
         self._current_period_deriver = current_period_deriver or _derive_current_stock_bar_30m
 
     def get_current_quotes(self, request: CurrentBarRequest) -> CurrentStockQuotesQueryResult:
+        codes = tuple(dict.fromkeys(_live_stock_identity(code)[1] for code in request.codes))
+        if codes != request.codes:
+            request = replace(request, codes=codes)
         self._clock_health.assert_healthy()
         session = self._session_resolver.resolve(request.effective_now)
         if not session.active:
@@ -528,13 +554,22 @@ def build_current_bar_request(
         raise ValueError("datetime=now 当前仅支持 adjust=none")
     if count not in {None, 1}:
         raise ValueError("datetime=now 当前仅支持 count=1")
-    normalized_codes = tuple(require_codes(code, codes))
+    raw_codes = ([code] if code.strip() else []) + split_csv(codes)
+    if not raw_codes:
+        raise HTTPException(status_code=400, detail="code 和 codes 至少需要传一个")
+    if any(is_beijing_stock(value) for value in raw_codes):
+        raise HTTPException(status_code=400, detail="当前股票范围仅支持沪深市场")
+    normalized_codes = tuple(dict.fromkeys(_live_stock_identity(value)[1] for value in raw_codes))
     if len(normalized_codes) > 20:
         raise ValueError("datetime=now accepts at most 20 unique codes")
     allowlist_text = os.getenv("MHK_LIVE_ALLOWED_CODES", "600519,000001")
-    # An old mixed configuration must not block an otherwise allowed SH/SZ request.
-    allowed_codes = ",".join(item for item in allowlist_text.split(",") if not is_beijing_stock(item))
-    allowlist = set(require_codes("", allowed_codes)) if allowed_codes.strip(", ") else set()
+    allowlist: set[str] = set()
+    for value in split_csv(allowlist_text):
+        try:
+            _, allowed_code = _live_stock_identity(value)
+        except ValueError:
+            continue
+        allowlist.add(allowed_code)
     disallowed = [item for item in normalized_codes if item not in allowlist]
     if disallowed:
         raise ValueError(f"datetime=now code is outside the live allowlist: {','.join(disallowed)}")
