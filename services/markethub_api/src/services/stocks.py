@@ -17,10 +17,12 @@ from services.market_data_version import require_market_data_version
 from services.dataset_versions import STOCK_DAILY_DATASET_ID, current_dataset_version, require_dataset_version
 from services.request_timing import record_stage_ms
 from services.stock_catalog_publication import (
+    CATALOG_PROJECTION_SUFFIX,
     ResolvedCatalogVersion,
     catalog_publication_readiness,
     read_stock_catalog_page,
     resolve_stock_catalog_data_version,
+    stock_catalog_read_version,
 )
 from services.versioned_object_cache import get_or_build as get_or_build_object
 from services.versioned_response_cache import CacheValue, VersionedResponseCache
@@ -286,15 +288,25 @@ class _CatalogReadContext:
     snapshot_version: ResolvedCatalogVersion | None = None
 
 
-def _catalog_read_context(data_version: str) -> _CatalogReadContext:
+def _catalog_read_context(data_version: str, offset: int) -> _CatalogReadContext:
+    requested = data_version.strip()
+    market_version = requested.removesuffix(CATALOG_PROJECTION_SUFFIX)
     readiness = catalog_publication_readiness()
     if readiness.registry_active:
-        snapshot_version = resolve_stock_catalog_data_version(data_version)
+        if offset and market_version == requested:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "CATALOG_PROJECTION_VERSION_REQUIRED",
+                    "message": "请从 /api/health 读取 stock_catalog_data_version 并从 offset=0 重新分页",
+                },
+            )
+        snapshot_version = resolve_stock_catalog_data_version(market_version)
         return _CatalogReadContext(
-            cache_version=f"{snapshot_version.data_version}:{snapshot_version.catalog_version}",
+            cache_version=f"{stock_catalog_read_version(snapshot_version.data_version)}:{snapshot_version.catalog_version}",
             snapshot_version=snapshot_version,
         )
-    market_version = require_market_data_version(data_version)
+    market_version = require_market_data_version(market_version)
     return _CatalogReadContext(
         cache_version=f"legacy:{current_dataset_version('stock_reference')}",
         legacy_market_version=market_version,
@@ -363,7 +375,7 @@ def _catalog_cache_key(
 
 def get_catalog(codes: str, name: str, exchange: str, list_status: str, include_delisted: bool, limit: int, offset: int, data_version: str) -> list[StockBasicInfo]:
     actual_codes = require_codes("", codes) if codes else []
-    context = _catalog_read_context(data_version)
+    context = _catalog_read_context(data_version, offset)
     key = _catalog_cache_key("catalog", context, actual_codes, name, exchange, list_status, include_delisted, limit, offset)
     result, _ = get_or_build_object(
         key,
@@ -374,8 +386,13 @@ def get_catalog(codes: str, name: str, exchange: str, list_status: str, include_
 
 def get_catalog_encoded(codes: str, name: str, exchange: str, list_status: str, include_delisted: bool, limit: int, offset: int, data_version: str) -> EncodedReferenceResponse:
     actual_codes = require_codes("", codes) if codes else []
-    context = _catalog_read_context(data_version)
+    context = _catalog_read_context(data_version, offset)
     key = _catalog_cache_key("catalog-json", context, actual_codes, name, exchange, list_status, include_delisted, limit, offset)
+    # Retained catalog versions can predate the market filter. Their projected
+    # HTTP pages must revalidate against today's policy even with the same pin.
+    cache_control = (
+        "public, no-cache" if context.snapshot_version is not None else "public,max-age=31536000,immutable"
+    )
 
     def build() -> CacheValue[EncodedReferenceResponse]:
         object_key = _catalog_cache_key("catalog", context, actual_codes, name, exchange, list_status, include_delisted, limit, offset)
@@ -385,14 +402,14 @@ def get_catalog_encoded(codes: str, name: str, exchange: str, list_status: str, 
         )
         payload = [item.model_dump(mode="json") for item in items]
         content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-        response = EncodedReferenceResponse(
-            content=content,
-            headers={
-                "ETag": f'"{hashlib.sha256(content).hexdigest()}"',
-                "Cache-Control": "public,max-age=31536000,immutable",
-                "Vary": "Accept, Accept-Encoding",
-            },
-        )
+        headers = {
+            "ETag": f'"{hashlib.sha256(content).hexdigest()}"',
+            "Cache-Control": cache_control,
+            "Vary": "Accept, Accept-Encoding",
+        }
+        if context.snapshot_version is not None:
+            headers["X-Stock-Catalog-Data-Version"] = stock_catalog_read_version(context.snapshot_version.data_version)
+        response = EncodedReferenceResponse(content=content, headers=headers)
         return CacheValue(value=response, size_bytes=len(content))
 
     response, _ = _REFERENCE_RESPONSE_CACHE.get_or_build(key, build)

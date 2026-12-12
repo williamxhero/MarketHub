@@ -45,7 +45,11 @@ from services import adj_factor_warmup, daily_window, live_bars, reader_packages
 from services.dataset_versions import VERSION_CONTRACT, current_dataset_publications, current_dataset_versions
 from services.versioned_object_cache import snapshot as object_cache_metrics
 from services.market_data_version import current_market_data_version
-from services.stock_catalog_publication import catalog_publication_readiness, catalog_unavailable
+from services.stock_catalog_publication import (
+    catalog_publication_readiness,
+    catalog_unavailable,
+    stock_catalog_read_version,
+)
 from services.performance_metrics import PerformanceMetrics, PerformanceMetricsMiddleware
 from starlette.routing import Match
 
@@ -276,6 +280,7 @@ async def console_config() -> dict[str, str]:
 - `version`（`str`）：当前服务版本。
 - `updated_at`（`str`）：健康检查文案中的更新时间。
 - `data_version`（`str`）：由市场事实快照指纹实时生成；市场 reader 必须携带该值，事实变更后旧值失效。
+- `stock_catalog_data_version`（`str`）：目录注册表启用时返回，绑定当前沪深投影并用于目录查询和分页。
 - `openapi_url`（`str`）：公开 OpenAPI JSON 的相对路径。
 - `docs_url`（`str`）：公开 Swagger UI 的相对路径。""",
 )
@@ -285,12 +290,13 @@ async def health() -> dict[str, object]:
     if catalog_readiness.registry_active and catalog_readiness.current is None:
         raise catalog_unavailable()
     dataset_versions = current_dataset_versions()
-    return {
+    market_version = current_market_data_version()
+    result: dict[str, object] = {
         "service": "integration_api",
         "status": "ok",
         "version": app.version,
         "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "data_version": current_market_data_version(),
+        "data_version": market_version,
         "version_contract": VERSION_CONTRACT,
         "dataset_versions": dataset_versions,
         "dataset_publications": current_dataset_publications(dataset_versions),
@@ -298,6 +304,9 @@ async def health() -> dict[str, object]:
         "openapi_url": "/api/openapi.json",
         "docs_url": "/api/openapi",
     }
+    if catalog_readiness.registry_active and market_version:
+        result["stock_catalog_data_version"] = stock_catalog_read_version(market_version)
+    return result
 
 
 @app.get("/api/diagnostics/connections")
