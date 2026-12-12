@@ -1,27 +1,31 @@
-[CmdletBinding(DefaultParameterSetName = "Deploy")]
+[CmdletBinding(DefaultParameterSetName = "Deploy", PositionalBinding = $false)]
 param(
-    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$HostName,
-    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteRoot,
-    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteRuntimeRoot,
-    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteEnvPath,
-    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$ServiceName,
-    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$HealthUrl,
-    [Parameter(ParameterSetName = "Deploy")][string]$ServiceUser = "",
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy", Position = 0)][string]$HostName,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy", Position = 1)][string]$RemoteRoot,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy", Position = 2)][string]$RemoteRuntimeRoot,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy", Position = 3)][string]$RemoteEnvPath,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy", Position = 4)][string]$ServiceName,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy", Position = 5)][string]$HealthUrl,
+    [Parameter(ParameterSetName = "Deploy", Position = 6)][string]$ServiceUser = "",
+    [Parameter(ParameterSetName = "Deploy", Position = 7)]
+    [Parameter(ParameterSetName = "DatedCatalogReview")]
     [string]$QuoteMuxSourceRoot = "",
+    [Parameter(ParameterSetName = "Deploy", Position = 8)]
+    [Parameter(ParameterSetName = "DatedCatalogReview")]
     [string]$QuoteMuxPackagesSourceRoot = "",
-    [Parameter(ParameterSetName = "Deploy")][ValidateSet("peer", "env")][string]$PrivilegedMigrationMode = "peer",
-    [Parameter(ParameterSetName = "Deploy")][string]$PrivilegedMigrationEnvPath = "/data/markethub/env/quotemux-futures-partial-migration.env",
-    [Parameter(ParameterSetName = "Deploy")][string]$ReusePackageVenvRoot = "",
-    [Parameter(ParameterSetName = "Deploy")][ValidateRange(30, 1800)][int]$CaptureDrainTimeoutSeconds = 300,
-    [Parameter(ParameterSetName = "Deploy")][ValidateRange(1, 60)][int]$CaptureDrainRetrySeconds = 10,
+    [Parameter(ParameterSetName = "Deploy", Position = 9)][ValidateSet("peer", "env")][string]$PrivilegedMigrationMode = "peer",
+    [Parameter(ParameterSetName = "Deploy", Position = 10)][string]$PrivilegedMigrationEnvPath = "/data/markethub/env/quotemux-futures-partial-migration.env",
+    [Parameter(ParameterSetName = "Deploy", Position = 11)][string]$ReusePackageVenvRoot = "",
+    [Parameter(ParameterSetName = "Deploy", Position = 12)][ValidateRange(30, 1800)][int]$CaptureDrainTimeoutSeconds = 300,
+    [Parameter(ParameterSetName = "Deploy", Position = 13)][ValidateRange(1, 60)][int]$CaptureDrainRetrySeconds = 10,
     [Parameter(ParameterSetName = "Deploy")][switch]$AllowCaptureDrainServiceStop,
-    [Parameter(ParameterSetName = "Deploy")][string]$StockCatalogAuthorityBundle = "",
-    [Parameter(ParameterSetName = "Deploy")][string]$StockCatalogRunKey = "",
-    [Parameter(ParameterSetName = "Deploy")][string[]]$StockCatalogKnownDirtyDataVersion = @(),
-    [Parameter(ParameterSetName = "Deploy")]
+    [Parameter(ParameterSetName = "Deploy", Position = 14)][string]$StockCatalogAuthorityBundle = "",
+    [Parameter(ParameterSetName = "Deploy", Position = 15)][string]$StockCatalogRunKey = "",
+    [Parameter(ParameterSetName = "Deploy", Position = 16)][string[]]$StockCatalogKnownDirtyDataVersion = @(),
+    [Parameter(ParameterSetName = "Deploy", Position = 17)]
     [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
     [string]$PreparedReleaseArchive = "",
-    [Parameter(ParameterSetName = "Deploy")]
+    [Parameter(ParameterSetName = "Deploy", Position = 18)]
     [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
     [ValidatePattern('^[0-9a-f]{64}$')][string]$PreparedReleaseArchiveSha256 = "",
     [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][switch]$ReviewDatedStockCatalogRelease,
