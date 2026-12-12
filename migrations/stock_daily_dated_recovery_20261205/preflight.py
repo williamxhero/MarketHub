@@ -21,11 +21,11 @@ import stat
 from urllib.parse import urlsplit
 
 
-MARKETS = {"SHSE", "SZSE", "BJSE"}
+MARKET_PREFIXES = {"SHSE": ("6",), "SZSE": ("0", "3")}
+HISTORICAL_BEIJING_MARKETS = ("BJSE", "BSE", "BJ")
 AUTHORITY_HOSTS = {
     "SHSE": {"www.sse.com.cn", "static.sse.com.cn", "static.cninfo.com.cn"},
     "SZSE": {"www.szse.cn", "disc.static.szse.cn", "static.cninfo.com.cn"},
-    "BJSE": {"www.bse.cn", "www.bseinfo.net", "static.cninfo.com.cn"},
 }
 SHA256 = re.compile(r"[a-f0-9]{64}")
 ARTIFACTS = ("daily", "price_bands", "adjustment_factors")
@@ -38,6 +38,10 @@ HALF_QUOTE_UNIT = QUOTE_UNIT / 2
 
 class ScopeError(ValueError):
     """The input cannot prove the exact requested recovery scope."""
+
+
+class FactNumberToken(str):
+    """A JSON decimal retained exactly until its market row has been selected."""
 
 
 def require(condition: bool, message: str) -> None:
@@ -98,6 +102,16 @@ def fact_number(token: str) -> float:
     return value
 
 
+def decode_fact_numbers(value):
+    if isinstance(value, FactNumberToken):
+        return fact_number(value)
+    if isinstance(value, dict):
+        return {key: decode_fact_numbers(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [decode_fact_numbers(item) for item in value]
+    return value
+
+
 def read_json(path: Path, expected: str, *, size: int | None = None, parse_float=float) -> dict:
     result = json.loads(read_verified(path, expected, size=size), object_pairs_hook=unique_object,
                         parse_float=parse_float)
@@ -117,17 +131,23 @@ def exact_day(value: str) -> date:
     return day
 
 
+def scoped_rows(rows: list[dict], label: str) -> list[dict]:
+    """Project historical inputs without letting excluded rows affect scope checks."""
+    require(isinstance(rows, list), f"{label} is not a row list")
+    require(all(isinstance(row, dict) for row in rows), f"invalid {label} row")
+    return [row for row in rows if row.get("market") not in HISTORICAL_BEIJING_MARKETS]
+
+
 def rows_by_key(rows: list[dict], label: str) -> dict[tuple[str, str], dict]:
     require(isinstance(rows, list), f"{label} is not a row list")
     result = {}
     for row in rows:
         require(isinstance(row, dict), f"invalid {label} row")
         market, code = row.get("market"), row.get("code")
-        require(isinstance(market, str) and market in MARKETS and isinstance(code, str)
+        require(isinstance(market, str) and market in MARKET_PREFIXES and isinstance(code, str)
                 and re.fullmatch(r"[0-9]{6}", code) is not None and code != "000000",
                 f"invalid {label} A-share identity")
-        require(not ((market == "SHSE" and code.startswith("900"))
-                     or (market == "SZSE" and code.startswith("200"))), f"B-share in {label}: {market}:{code}")
+        require(code.startswith(MARKET_PREFIXES[market]), f"invalid {label} stock market or code: {market}:{code}")
         key = market, code
         require(key not in result, f"duplicate {label} identity: {market}:{code}")
         result[key] = row
@@ -147,7 +167,7 @@ def reviewed_roster(target: date, snapshot: dict, receipt: dict, notice_path: Pa
     halted = set(rows_by_key(snapshot["halted"], "suspension"))
     controls = rows_by_key(snapshot["controls"], "production comparison")
     events = rows_by_key(receipt["identity_differences"], "notice evidence")
-    require(events and set(controls) == set(events), "notice list differs from the reference comparison")
+    require(set(controls) == set(events), "notice list differs from the reference comparison")
     require(halted <= active, "a suspended identity is missing from the active reference")
     added, removed = set(), set()
     changes = []
@@ -223,7 +243,7 @@ def check_quote_values(daily: dict, bands: dict) -> None:
                     f"daily prices outside price band: {key}")
 
 
-def checked_facts(target: date, manifest: dict, directory: Path) -> dict:
+def checked_facts(target: date, manifest: dict, directory: Path, *, project_legacy: bool = False) -> dict:
     artifacts = manifest["facts"]["input_artifacts"]
     require(set(artifacts) == set(ARTIFACTS), "rehearsal must contain all three fact files")
     facts = {}
@@ -232,10 +252,13 @@ def checked_facts(target: date, manifest: dict, directory: Path) -> dict:
         require(type(item["bytes"]) is int and type(item["row_count"]) is int,
                 f"invalid {kind} file receipt")
         file = child(directory, item["file"])
-        data = read_json(file, item["sha256"], size=item["bytes"], parse_float=fact_number)
+        data = read_json(file, item["sha256"], size=item["bytes"], parse_float=FactNumberToken)
         require(data["trade_date"] == target.isoformat(), f"wrong trade date for {kind}")
-        rows = rows_by_key(data["rows"], kind)
-        require(len(rows) == item["row_count"] and rows, f"wrong row count for {kind}")
+        raw_rows = data["rows"]
+        require(isinstance(raw_rows, list) and len(raw_rows) == item["row_count"], f"wrong row count for {kind}")
+        selected = scoped_rows(raw_rows, kind) if project_legacy else raw_rows
+        rows = rows_by_key(decode_fact_numbers(selected), kind)
+        require(rows, f"no scoped {kind} rows")
         require(all(row.get("trade_date", data["trade_date"]) == data["trade_date"] for row in rows.values()),
                 f"wrong row trade date for {kind}")
         facts[kind] = rows
@@ -263,8 +286,10 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
     require(receipt.get("catalog_population_complete") is False and receipt.get("production_writes") == 0
             and manifest.get("format") == "markethub-dated-stock-data-rehearsal-v1"
             and manifest.get("production_writes") == 0, "inputs must be scoped recovery evidence")
+    snapshot = {**snapshot, **{key: scoped_rows(snapshot[key], key) for key in ("active", "halted", "controls")}}
+    receipt = {**receipt, "identity_differences": scoped_rows(receipt["identity_differences"], "notice evidence")}
     listed, halted, changes = reviewed_roster(target, snapshot, receipt, args.notices.parent)
-    facts = checked_facts(target, manifest, args.facts.parent)
+    facts = checked_facts(target, manifest, args.facts.parent, project_legacy=True)
     compare_keys(set(facts["daily"]), listed - halted, "daily")
     compare_keys(set(facts["price_bands"]), listed, "price bands")
     compare_keys(set(facts["adjustment_factors"]), listed - halted, "adjustment factors")
@@ -280,7 +305,7 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
         "scope_counts": {market: {"listed": sum(entry[0] == market for entry in listed),
                                   "halted": sum(entry[0] == market for entry in halted),
                                   "priced": sum(entry[0] == market for entry in listed - halted)}
-                         for market in sorted(MARKETS)},
+                         for market in MARKET_PREFIXES},
         "reviewed_changes": changes,
         "priced": sorted(listed - halted),
         "suspended": sorted(halted),

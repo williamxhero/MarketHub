@@ -151,11 +151,17 @@ def inspect_snapshot(connection, report: dict, snapshot: dict, facts: dict, data
         observed = {"trade_date": day.isoformat(), "source_daily_dataset_version": source_version,
                     "coverage": coverage, "daily": daily, "bands": bands}
         if dated_review is not None:
+            _, ordinary_facts = dated_review
             dated = inspect_dated_catalog(connection, day, *dated_review)
             excluded = dated["excluded_security"]
             key = (excluded["market"], excluded["code"])
             del daily[key]
             del bands[key]
+            require(len(daily) == ordinary_facts["scope_counts"]["daily"]
+                    and len(bands) == ordinary_facts["scope_counts"]["price_bands"]
+                    and [list(item) for item in sorted(bands.keys() - daily.keys())]
+                    == ordinary_facts["unpriced_listed_securities"],
+                    "ordinary export differs from the approved facts scope")
             priced = Counter(market for market, _ in daily)
             observed["coverage"] = {market: {"expected": count, "complete": count} for market, count in priced.items()}
             observed["dated_catalog"] = dated
