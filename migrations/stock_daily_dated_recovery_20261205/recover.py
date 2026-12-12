@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable
 from fractions import Fraction
+from hashlib import sha256
 from ipaddress import ip_address
 import json
 from pathlib import Path
@@ -16,8 +17,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from preflight import (
-    MARKET_PREFIXES, ScopeError, add_evidence_arguments, check_quote_values, compare_keys,
-    prepare_recovery, real_value, require, rows_by_key, scoped_rows,
+    MARKET_PREFIXES, SHA256, ScopeError, add_evidence_arguments, check_quote_values, compare_keys,
+    prepare_recovery, read_json, real_value, require, rows_by_key, scoped_rows,
 )
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db import config
@@ -35,6 +36,10 @@ DAILY_COLUMNS = (
     "pre_close", "change", "pct_chg", "adj_factor",
 )
 BAND_COLUMNS = ("upper_limit", "lower_limit", "price_band_status", "source_evidence_sha256", "source")
+CATALOG_REVIEW_FIELDS = (
+    "catalog_release_review_sha256", "release_archive_sha256", "catalog_approval_sha256",
+    "release_approval_sha256", "ordinary_facts_review_sha256", "membership_sha256",
+)
 ACTIVE_SQL = """
     select s.market, s.code, exists (
         select 1 from fact.stock_suspension_history h
@@ -339,18 +344,96 @@ def _record_reviewed_daily_values(cursor, report: dict, basis: AdjustmentBasis) 
     return digest
 
 
+def _load_catalog_review(path: Path, pin: str, report: dict, daily: dict, bands: dict) -> dict[str, str]:
+    document = read_json(path, pin)
+    require(document.get("decision") == "evidence-verified"
+            and document.get("formal_dated_recovery_reviewed") is True
+            and document.get("production_admission") is False
+            and document.get("blockers") == []
+            and document.get("cutoff") == "asia-shanghai-1530"
+            and document.get("target_trade_date") == report["target_trade_date"],
+            "expected an independently pinned formal dated catalog and release review")
+    markets, membership = document["markets"], document["membership"]
+    require(isinstance(markets, dict) and set(markets) == set(MARKET_PREFIXES)
+            and isinstance(membership, list), "formal catalog review must cover both SHSE and SZSE")
+    encoded = json.dumps(membership, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
+    require(sha256(encoded).hexdigest() == document["membership_sha256"],
+            "formal catalog membership differs from its reviewed digest")
+    catalog = rows_by_key(membership, "formal catalog membership")
+    require(all(market in MARKET_PREFIXES and row["status"] in {"L", "P", "D"}
+                for (market, _), row in catalog.items()), "unexpected market or listing status in formal catalog")
+
+    release = document["release"]
+    require(release.get("archive_stock_backfill_dependencies_verified") is True,
+            "formal catalog review does not bind a verified release archive")
+    directory = Path(__file__).resolve().parent
+    for filename, field in (
+        ("preflight.py", "ordinary_preflight_sha256"),
+        ("recover.py", "ordinary_recovery_sha256"),
+        ("adjustment_basis.py", "ordinary_adjustment_basis_sha256"),
+    ):
+        require(sha256((directory / filename).read_bytes()).hexdigest() == release.get(field),
+                f"running recovery member differs from the approved release: {filename}")
+
+    ordinary = document["ordinary_facts_review"]
+    require(all(ordinary[field] == report[field]
+                for field in ("reference_sha256", "notice_receipt_sha256", "fact_rehearsal_sha256")),
+            "recovery inputs differ from the independently reviewed catalog and ordinary facts")
+    excluded = ordinary["excluded_security"]
+    cdr = excluded["market"], excluded["code"]
+    require(cdr[0] == "SHSE" and cdr[1].startswith("689") and cdr in bands and cdr in daily and cdr not in catalog,
+            "ordinary review must separately identify the reviewed Shanghai depositary receipt")
+    listed = {key for key, row in catalog.items() if row["status"] == "L"}
+    priced = set(daily) - {cdr}
+    compare_keys(set(bands) - {cdr}, listed, "formal ordinary catalog L partition")
+    roster_sha256 = sha256(json.dumps(sorted(listed), separators=(",", ":")).encode("ascii")).hexdigest()
+    require(ordinary["roster_sha256"] == roster_sha256
+            and ordinary["unpriced_listed_securities"] == [list(key) for key in sorted(listed - priced)]
+            and ordinary["scope_counts"] == {
+                "daily": len(priced), "adjustment_factors": len(priced), "price_bands": len(listed),
+            }, "actual listed or suspended keys differ from the ordinary facts review")
+    values = (
+        pin, release["archive_sha256"], document["approval_sha256"], release["release_approval_sha256"],
+        release["ordinary_facts_review_sha256"], document["membership_sha256"],
+    )
+    require(all(isinstance(value, str) and SHA256.fullmatch(value) for value in values),
+            "formal catalog and release review contains an invalid digest")
+    return dict(zip(CATALOG_REVIEW_FIELDS, values, strict=True))
+
+
+def _read_catalog_review(cursor, day: str) -> dict[str, str] | None:
+    fields = sql.SQL(", ").join(map(sql.Identifier, CATALOG_REVIEW_FIELDS))
+    return cursor.execute(sql.SQL("""
+        select {} from audit.stock_daily_catalog_recovery_review where trade_date = %s
+    """).format(fields), (day,)).fetchone()
+
+
+def _write_catalog_review(cursor, day: str, review: dict[str, str]) -> None:
+    fields = sql.SQL(", ").join(map(sql.Identifier, CATALOG_REVIEW_FIELDS))
+    parameters = sql.SQL(", ").join(sql.Placeholder() for _ in CATALOG_REVIEW_FIELDS)
+    saved = cursor.execute(sql.SQL("""
+        insert into audit.stock_daily_catalog_recovery_review (trade_date, {})
+        values (%s, {}) returning {}
+    """).format(fields, parameters, fields), (day, *(review[field] for field in CATALOG_REVIEW_FIELDS))).fetchone()
+    require(saved == review, "stored catalog recovery review differs from its approved evidence")
+
+
 def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expected_database: str, apply: bool,
-            *, require_factor_continuity: bool = False, basis: AdjustmentBasis | None = None) -> dict:
+            *, require_factor_continuity: bool = False, basis: AdjustmentBasis | None = None,
+            catalog_review: dict[str, str] | None = None) -> dict:
     from adjustment_basis import FORMAL_FACTOR_DAY
 
     day = report["target_trade_date"]
     require(basis is None or day == FORMAL_FACTOR_DAY, "adjustment basis approval does not apply to this recovery date")
+    require(catalog_review is None or basis is not None,
+            "formal dated catalog recovery also requires independent adjustment basis approval")
     require_strict_continuity = require_factor_continuity or basis is not None
     approved_values_sha256 = None
-    rehearsal_only = apply and day == FORMAL_FACTOR_DAY and basis is None
-    if rehearsal_only:
-        require(expected_database.endswith("_rehearsal"),
-                "recovery without adjustment basis approval requires a local *_rehearsal database")
+    protected_apply = apply and day == FORMAL_FACTOR_DAY
+    rehearsal = protected_apply and expected_database.endswith("_rehearsal")
+    if protected_apply and not rehearsal:
+        require(basis is not None and catalog_review is not None,
+                "formal dated recovery requires independent adjustment basis and catalog release approvals")
     with conn.transaction(), conn.cursor() as cursor:
         if apply:
             reject_in_strict_public_read("stock_daily_dated_recovery")
@@ -361,13 +444,13 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
         cursor.execute("set local lock_timeout = '2s'")
         database = cursor.execute("select current_database() as name").fetchone()["name"]
         require(database == expected_database, f"connected to a different database: {database}")
-        if rehearsal_only:
+        if rehearsal:
             address = cursor.execute("select pg_catalog.host(pg_catalog.inet_server_addr()) as address").fetchone()["address"]
             connected_address = conn.info.hostaddr
             require((address is None and not connected_address) or (
                 address and connected_address and ip_address(address).is_loopback and ip_address(connected_address).is_loopback
             ),
-                    "recovery without adjustment basis approval requires a loopback server or Unix socket")
+                    "dated recovery rehearsal requires a loopback server or Unix socket")
         if apply:
             # The normal daily writer and reference reconciliation share this lock.
             locked = cursor.execute("select pg_try_advisory_xact_lock(hashtext(%s)) as locked",
@@ -385,6 +468,9 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
             """, (day,)).fetchone()["open"]
             require(open_day, "reviewed recovery date is not an open trading day")
         basis_exists = _basis_review_exists(cursor, report, basis) if basis is not None else False
+        saved_catalog_review = _read_catalog_review(cursor, day) if catalog_review is not None else None
+        require(saved_catalog_review is None or saved_catalog_review == catalog_review,
+                "a different catalog recovery review already exists for this date")
         receipt_exists, scope, schema_ready = stored_coverage_scope(cursor, report, snapshot, apply)
         missing_references = check_reference(cursor, snapshot, report)
         current_daily = read_target(cursor, "stock_daily_1d", DAILY_COLUMNS, day)
@@ -433,6 +519,8 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
                         "stored adjustment basis review differs from the approved evidence")
             if basis is not None:
                 approved_values_sha256 = _record_reviewed_daily_values(cursor, report, basis)
+            if catalog_review is not None and saved_catalog_review is None:
+                _write_catalog_review(cursor, day, catalog_review)
     result = {
         "format": "markethub-dated-stock-recovery-run-v1",
         "target_trade_date": day,
@@ -458,6 +546,12 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
         )
     if approved_values_sha256 is not None:
         result["approved_daily_values_sha256"] = approved_values_sha256
+    if catalog_review is not None:
+        result.update(
+            catalog_release_review_sha256=catalog_review["catalog_release_review_sha256"],
+            catalog_recovery_review_present=saved_catalog_review is not None or apply,
+            catalog_recovery_review_written=apply and saved_catalog_review is None,
+        )
     return result
 
 
@@ -470,6 +564,8 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--adjustment-basis-approval", type=Path, help="independent source review for the target factor basis")
     parser.add_argument("--adjustment-basis-approval-sha256", help="independently retained digest of the factor basis approval")
+    parser.add_argument("--catalog-release-review", type=Path, help="formal dated review from the approved catalog and release")
+    parser.add_argument("--catalog-release-review-sha256", help="independently retained digest of the formal dated review")
     parser.add_argument("--require-factor-continuity", action="store_true",
                         help="Require an open target session and comparable adjacent prices on the same exchange "
                              "for every target key. Reject disjoint adjusted prices.")
@@ -477,20 +573,30 @@ def main() -> int:
     try:
         require((args.adjustment_basis_approval is None) == (args.adjustment_basis_approval_sha256 is None),
                 "supply --adjustment-basis-approval and --adjustment-basis-approval-sha256 together")
-        if args.apply and args.trade_date == FORMAL_FACTOR_DAY and args.adjustment_basis_approval is None:
-            require(args.expect_database.endswith("_rehearsal"),
-                    "recovery without adjustment basis approval requires a local *_rehearsal database")
+        require((args.catalog_release_review is None) == (args.catalog_release_review_sha256 is None),
+                "supply --catalog-release-review and --catalog-release-review-sha256 together")
+        if args.catalog_release_review is not None:
+            require(args.trade_date == FORMAL_FACTOR_DAY and args.adjustment_basis_approval is not None,
+                    "formal dated catalog recovery also requires independent adjustment basis approval")
+        if args.apply and args.trade_date == FORMAL_FACTOR_DAY and not args.expect_database.endswith("_rehearsal"):
+            require(args.adjustment_basis_approval is not None and args.catalog_release_review is not None,
+                    "formal dated recovery requires independent adjustment basis and catalog release approvals")
         report, snapshot, facts = prepare_recovery(args)
         basis = None
         if args.adjustment_basis_approval is not None:
             basis = verify_adjustment_basis(args.adjustment_basis_approval, args.adjustment_basis_approval_sha256,
                                             report, facts, args.facts)
         daily, bands = checked_payload(facts)
+        catalog_review = None
+        if args.catalog_release_review is not None:
+            catalog_review = _load_catalog_review(args.catalog_release_review, args.catalog_release_review_sha256,
+                                                  report, daily, bands)
         with psycopg.connect(host=config.DB_HOST, port=config.DB_PORT, dbname=config.DB_NAME,
                              user=config.DB_USER, password=config.DB_PASSWORD,
                              connect_timeout=config.DB_CONNECT_TIMEOUT, row_factory=dict_row) as conn:
             result = recover(conn, report, snapshot, daily, bands, args.expect_database, args.apply,
-                             require_factor_continuity=args.require_factor_continuity, basis=basis)
+                             require_factor_continuity=args.require_factor_continuity, basis=basis,
+                             catalog_review=catalog_review)
         print(json.dumps(result, sort_keys=True))
     except (ScopeError, OSError, KeyError, TypeError, ValueError, OverflowError, psycopg.Error) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
