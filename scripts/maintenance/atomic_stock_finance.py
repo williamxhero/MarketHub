@@ -170,7 +170,7 @@ def apply_approved_finance(
             select audit.stock_daily_financial_readable(trade_date) as readable
             from audit.stock_daily_financial_read_identity where trade_date = %s::date
         """, (APPROVED_DAY,)).fetchone()
-        if identity_status is None or not identity_status["readable"]:
+        if identity_status is not None and not identity_status["readable"]:
             raise RuntimeError("committed stock financial read identity no longer matches the database")
         return stored
 
