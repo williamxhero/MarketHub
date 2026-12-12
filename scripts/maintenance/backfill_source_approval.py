@@ -161,13 +161,21 @@ def review_source_approval(
     return universe_pin
 
 
-def require_approved_stock_scope(cursor, stock_universe_sha256: str) -> None:
-    cursor.execute(
-        "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
+def require_approved_stock_quote(cursor) -> dict[str, str]:
+    quote = cursor.execute(
+        """
+        select approval_sha256, fact_rehearsal_sha256, daily_values_sha256 as quote_values_sha256
+        from audit.stock_daily_recovery_publication_review(%s::date)
+        """,
         (TARGET_TRADE_DATE,),
-    )
-    if cursor.fetchone() is None:
-        raise ValueError("formal stock finance backfill needs committed dated quote coverage")
+    ).fetchone()
+    if not quote or not all(_digest(value) for value in quote.values()):
+        raise ValueError("formal stock finance backfill needs an approved dated quote publication review")
+    return quote
+
+
+def require_approved_stock_scope(cursor, stock_universe_sha256: str) -> None:
+    require_approved_stock_quote(cursor)
     markets = active_stock_universe(APPROVED_DAY, cursor=cursor)
     if stock_universe_digest(markets) != stock_universe_sha256:
         raise ValueError("approved stock universe differs from committed dated quote coverage")
