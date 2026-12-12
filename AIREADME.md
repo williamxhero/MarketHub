@@ -67,6 +67,16 @@ POST http://<MARKETHUB_HOST>:<MARKETHUB_PORT>/api/admin/capture/run-due-async
 
 回填链监控脚本由安装器复制到 `$MARKETHUB_RUNTIME_ROOT/scripts/monitor_stock_backfill_chain.sh`。systemd monitor 应指向这个稳定运行路径，不能指向会随 release 切换消失的 `MarketHub/scripts/local` 路径。
 
+### 2026-11-19 沪深普通股金融补数
+
+已安装的 `run_stock_market_indicators_after_money_flow_backfill.sh` 用同一个批次导入目标日的资金流和市场指标。正式导入要求起止日期均为 `20261119`，并同时提供 `--input-bundle`、`--input-sha256`、`--source-approval`、`--source-approval-sha256` 和 `--source-raw-directory`。独立审核方应将审核文件 SHA-256 与输入交付物分别提供给执行方。目标股池采用 [MarketHub #41 已复核的 5,216 只沪深有价普通股](https://github.com/williamxhero/MarketHub/issues/41#issuecomment-7624290171)，并与已提交的定日行情覆盖回读一致。
+
+审核 JSON 使用 `format=markethub-stock-backfill-source-approval-v1`、`target_trade_date=2026-11-19`、`market_scope=SHSE,SZSE`、`stock_universe_sha256`、`input_sha256`、`independent_source_review=true`、`reviewed_by` 和 `stages`。阶段键为 `money_flow` 和 `market_indicators`。各阶段保留归一输入中的 `provider` 和 `raw_sha256`，填写 `effective_trade_date`、`source_published_at`、`license_or_entitlement`、`normalization`、`fields` 和 `raw_objects`。来源发布时间单独记录为带时区的 ISO 时间，未提供时填 `null`。
+
+按 `raw_objects` 中每项的 `sha256` 与字节数 `size`，将原件放在证据目录的 `<sha256>.raw`。有多份交付物时一并列出，且清单应包含以 `raw_sha256` 标识的原始数据或交付清单。字段逐项记录 `definition` 与归一后的 `unit`。四项资金流使用 `yuan`，市值使用 `ten_thousand_yuan`，股本使用 `ten_thousand_shares`，换手率和两类股息率使用 `percent`。由独立审核方确认许可、源字段定义、记录完整性和归一规则，入口按指定摘要检验原件与归一文件。
+
+`--check-input` 仅做只读检查，同时提供审核三项参数可复核完整证据以及当前库的定日行情覆盖。`--inspect` 用原归一文件及摘要回查旧批次和新批次，无须重新读取审核原件。
+
 如果用户选择 Task Center，先读取其 health、README、API schema 和现有任务，再按 schema 注册，禁止猜 payload 或覆盖现有任务。
 
 如果用户选择 systemd，创建 service/timer 时使用用户确认的环境文件和绝对脚本路径，并执行 daemon-reload、enable --now 及一次手动运行。

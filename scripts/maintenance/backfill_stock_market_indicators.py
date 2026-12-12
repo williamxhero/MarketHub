@@ -232,6 +232,7 @@ def _write_fact_rows(
     funded_file: tuple[list[dict[str, object]], str] | None,
     funded_money_flow_digest: str | None,
 ) -> None:
+    from backfill_source_approval import APPROVED_DAY
     from quotemux.infra.db.client import _acquire_connection, _release_connection
     from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 
@@ -253,6 +254,8 @@ def _write_fact_rows(
             reviewed_quotes = None
             if cursor.fetchone() is not None:
                 reviewed_quotes = _check_reviewed_quote_values(cursor, trade_date, rows)
+            elif trade_date == APPROVED_DAY:
+                raise RuntimeError("formal stock finance backfill lost committed dated quote coverage")
             if funded_file is not None:
                 require_recorded_file_money_flow(
                     trade_date, markets, *funded_file, cursor=cursor, reviewed_quotes=reviewed_quotes,

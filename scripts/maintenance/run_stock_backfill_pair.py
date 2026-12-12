@@ -47,6 +47,15 @@ from backfill_contracts import (
     validate_money_flow_fact_digests,
     validate_stock_universes,
 )
+from backfill_source_approval import (
+    APPROVAL_PATH_ENV,
+    APPROVAL_PIN_ENV,
+    APPROVAL_RAW_ENV,
+    APPROVED_DAY,
+    includes_approved_day,
+    require_approved_stock_scope,
+    review_source_approval,
+)
 
 
 FILE_RECEIPT_VERSION = 5
@@ -89,6 +98,7 @@ class BatchProgress(NamedTuple):
     phase: str
     funded_scope: dict[str, str]
     funded_money_flow_fact_digests: dict[str, str]
+    source_approval_sha256: str | None = None
 
 
 def _date(value: str) -> str:
@@ -125,6 +135,9 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--market-indicators-state", required=True, help="absolute state file path")
     parser.add_argument("--input-bundle", help="absolute path to a dated money-flow and indicator dataset")
     parser.add_argument("--input-sha256", help="SHA-256 of --input-bundle")
+    parser.add_argument("--source-approval", help="absolute path to the independent target-day source approval")
+    parser.add_argument("--source-approval-sha256", help="independently retained SHA-256 of --source-approval")
+    parser.add_argument("--source-raw-directory", help="absolute directory containing the approved raw source files")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--inspect", action="store_true",
@@ -134,7 +147,7 @@ def _arguments() -> argparse.Namespace:
         "--check-input", action="store_true",
         help=(
             "validate both stages of a pinned file in one read-only snapshot without dispatch. "
-            "A match does not certify source provenance or authorize publication."
+            "Supply the source approval options to verify the dated source evidence as well."
         ),
     )
     argv = sys.argv[1:]
@@ -202,7 +215,9 @@ def _receipt_directory(root: Path, *, create: bool = True):
 
 
 
-def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> BatchProgress:
+def _read_receipt(
+    directory_fd: int, path: Path, identity: dict[str, str], *, inspecting: bool = False,
+) -> BatchProgress:
     try:
         descriptor = os.open(path.name, FILE_READ_FLAGS, dir_fd=directory_fd)
     except FileNotFoundError:
@@ -265,10 +280,23 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
         valid_exit = False
     if not valid_exit:
         raise ValueError(f"invalid phase or exit code in batch receipt: {path}")
-    legacy_scope = value["identity"] != identity
+    stored_identity = value["identity"]
+    if not isinstance(stored_identity, dict):
+        raise ValueError(f"invalid batch receipt identity: {path}")
+    approval_pin = stored_identity.get("source_approval_sha256")
+    if "source_approval_sha256" in stored_identity:
+        if (version != FILE_RECEIPT_VERSION or not isinstance(approval_pin, str)
+                or re.fullmatch(r"[0-9a-f]{64}", approval_pin) is None
+                or stored_identity.get("market_scope") != MARKET_SCOPE
+                or stored_identity.get("start_date") != APPROVED_DAY or stored_identity.get("end_date") != APPROVED_DAY
+                or "input_sha256" not in stored_identity):
+            raise ValueError(f"invalid source approval identity in batch receipt: {path}")
+        if inspecting:
+            stored_identity = {key: item for key, item in stored_identity.items() if key != "source_approval_sha256"}
+    legacy_scope = stored_identity != identity
     if legacy_scope:
         prior = {key: item for key, item in identity.items() if key != "market_scope"}
-        if value["identity"] != prior:
+        if stored_identity != prior:
             raise ValueError(f"different batch identity in receipt: {path}")
     if version == 1 and phase != PENDING:
         raise ValueError(f"receipt predates fresh worker-state validation; reconcile it: {path}")
@@ -277,13 +305,13 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
     if version <= 4:
         if phase in FUNDED_PHASES:
             raise ValueError(f"legacy receipt has unverified stock universes; reconcile it: {path}")
-        return BatchProgress(phase, {}, {})
+        return BatchProgress(phase, {}, {}, approval_pin)
     scope = value["money_flow_scope"]
     fact_digests = value.get("money_flow_fact_digests", {})
     if phase not in FUNDED_PHASES:
         if scope != {} or fact_digests != {}:
             raise ValueError(f"unexpected money-flow evidence in batch receipt: {path}")
-        return BatchProgress(phase, {}, {})
+        return BatchProgress(phase, {}, {}, approval_pin)
     if not isinstance(scope, dict):
         raise ValueError(f"invalid money-flow scope in batch receipt: {path}")
     dates = validate_completed_trade_dates(list(scope), identity["start_date"], identity["end_date"], path)
@@ -304,7 +332,7 @@ def _read_receipt(directory_fd: int, path: Path, identity: dict[str, str]) -> Ba
                     raise ValueError(
                         f"legacy batch stock scope differs from SHSE/SZSE; reconcile it: {path}"
                     )
-    return BatchProgress(phase, scope, fact_digests)
+    return BatchProgress(phase, scope, fact_digests, approval_pin)
 
 
 def _save_receipt(
@@ -606,7 +634,7 @@ def _read_only_snapshot():
 
 
 def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days: dict) -> int:
-    progress = _read_receipt(directory_fd, path, identity)
+    progress = _read_receipt(directory_fd, path, identity, inspecting=True)
     phase, funded_scope = progress.phase, progress.funded_scope
     if phase == PENDING:
         raise ValueError(f"no dispatched batch to inspect: {path}")
@@ -637,10 +665,13 @@ def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days
             }
 
     # A snapshot match reports current facts and cannot establish which worker wrote them.
-    print(json.dumps({
+    result = {
         "batch_id": identity["batch_id"], "input_sha256": identity["input_sha256"],
         "receipt_phase": phase, "read_only": True, "dates": results,
-    }, sort_keys=True))
+    }
+    if progress.source_approval_sha256 is not None:
+        result["source_approval_sha256"] = progress.source_approval_sha256
+    print(json.dumps(result, sort_keys=True))
     return 0
 
 
@@ -683,9 +714,13 @@ def _check_input_stage(
             raise RuntimeError(f"资金流事实范围与配对股票池不一致: trade_date={day}")
 
 
-def _check_input(identity: dict[str, str], days: dict) -> int:
+def _check_input(
+    identity: dict[str, str], days: dict, *, approved_roster: str | None = None, display: bool = True,
+) -> int:
     results = {}
     with _read_only_snapshot() as cursor:
+        if approved_roster is not None:
+            require_approved_stock_scope(cursor, approved_roster)
         eligible = set(eligible_active_trade_dates(
             identity["start_date"], identity["end_date"], cursor=cursor,
         ))
@@ -720,13 +755,18 @@ def _check_input(identity: dict[str, str], days: dict) -> int:
                     valid = False
                     status.update(valid=False, error=str(exc))
 
-    print(json.dumps({
+    result = {
         "mode": "check_input", "batch_id": identity["batch_id"],
         "input_sha256": identity["input_sha256"],
         "read_only": True, "valid": valid, "dates": results,
         "missing_dates": sorted(eligible - days.keys()),
         "unexpected_dates": sorted(days.keys() - eligible),
-    }, sort_keys=True))
+    }
+    if approved_roster is not None:
+        result["source_approval_sha256"] = identity["source_approval_sha256"]
+        result["approved_stock_universe_sha256"] = approved_roster
+    if display or not valid:
+        print(json.dumps(result, sort_keys=True))
     return 0 if valid else 1
 
 
@@ -809,6 +849,9 @@ def main() -> int:
             FILE_INTENT_ENV: "",
             FILE_INTENT_SHA256_ENV: "",
             FILE_DISPATCH_FD_ENV: "",
+            APPROVAL_PATH_ENV: "",
+            APPROVAL_PIN_ENV: "",
+            APPROVAL_RAW_ENV: "",
         }
         if (args.input_bundle is None) != (args.input_sha256 is None):
             raise ValueError("pass --input-bundle and --input-sha256 together")
@@ -816,6 +859,20 @@ def main() -> int:
             raise ValueError("--inspect requires a pinned --input-bundle and --input-sha256")
         if args.check_input and args.input_bundle is None:
             raise ValueError("--check-input requires a pinned --input-bundle and --input-sha256")
+        approval_inputs = (args.source_approval, args.source_approval_sha256, args.source_raw_directory)
+        has_approval = any(value is not None for value in approval_inputs)
+        if args.inspect and has_approval:
+            raise ValueError("--inspect reads the existing batch receipt without source approval options")
+        if has_approval and not all(value is not None for value in approval_inputs):
+            raise ValueError("pass --source-approval, --source-approval-sha256 and --source-raw-directory together")
+        writing = not (args.check_input or args.inspect)
+        exact_target = args.start_date == APPROVED_DAY and args.end_date == APPROVED_DAY
+        if writing and includes_approved_day(args.start_date, args.end_date) and (
+            not exact_target or args.input_bundle is None or not has_approval
+        ):
+            raise ValueError(f"{APPROVED_DAY} stock financial writes require a one-day bundle and independent source approval")
+        if has_approval and (not exact_target or args.input_bundle is None):
+            raise ValueError(f"stock financial source approval applies only to a pinned {APPROVED_DAY} one-day bundle")
         days = None
         if args.input_bundle is not None:
             input_path = _file_path(args.input_bundle, resolve_leaf=False)
@@ -823,8 +880,26 @@ def main() -> int:
                 raise ValueError("stock backfill input must be distinct from the lock, receipt and worker state")
             days = read_backfill_file(input_path, args.input_sha256, args.start_date, args.end_date)
             identity["input_sha256"] = args.input_sha256
+            approved_roster = None
+            if has_approval:
+                approval_path = _file_path(args.source_approval, resolve_leaf=False)
+                raw_directory = Path(args.source_raw_directory)
+                if raw_directory.is_absolute():
+                    raw_directory = raw_directory.parent.resolve() / raw_directory.name
+                if any(_overlap(evidence, path) for evidence in (approval_path, raw_directory)
+                       for path in (directory, lock, money, indicators)):
+                    raise ValueError("stock backfill source evidence must be distinct from the lock, receipt and worker state")
+                approved_roster = review_source_approval(
+                    approval_path, args.source_approval_sha256, raw_directory, args.input_sha256, days,
+                )
+                identity["source_approval_sha256"] = args.source_approval_sha256
+                environment[APPROVAL_PATH_ENV] = str(approval_path)
+                environment[APPROVAL_PIN_ENV] = args.source_approval_sha256
+                environment[APPROVAL_RAW_ENV] = str(raw_directory)
             if args.check_input:
-                return _check_input(identity, days)
+                return _check_input(identity, days, approved_roster=approved_roster)
+            if approved_roster is not None and _check_input(identity, days, approved_roster=approved_roster, display=False):
+                return 1
             environment[FILE_INPUT_ENV] = str(input_path)
             environment[FILE_INPUT_SHA256_ENV] = args.input_sha256
         else:

@@ -227,6 +227,7 @@ def _write_fact_rows(
     trade_date: str, markets: dict[str, str], by_code: dict[str, dict], statement: str, rows: list[tuple],
     fact_digests: dict[str, str] | None,
 ) -> None:
+    from backfill_source_approval import APPROVED_DAY
     from quotemux.infra.db.client import _acquire_connection, _release_connection
     from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 
@@ -245,6 +246,8 @@ def _write_fact_rows(
             if cursor.fetchone() is not None:
                 _check_reviewed_turnover(cursor, trade_date, markets, by_code)
             else:
+                if trade_date == APPROVED_DAY:
+                    raise RuntimeError("formal stock finance backfill lost committed dated quote coverage")
                 # Only now is the worker's review status known. Unreviewed files
                 # retain the original mixed int/float comparison from preflight.
                 for code, row in by_code.items():
