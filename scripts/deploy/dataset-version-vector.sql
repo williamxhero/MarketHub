@@ -133,6 +133,17 @@ create table if not exists audit.stock_daily_reviewed_fact_identity (
     recorded_at_utc timestamptz not null default clock_timestamp()
 );
 
+create table if not exists audit.stock_daily_catalog_recovery_review (
+    trade_date date primary key references audit.stock_daily_reviewed_fact_identity (trade_date),
+    catalog_release_review_sha256 text not null check (catalog_release_review_sha256 ~ '^[0-9a-f]{64}$'),
+    release_archive_sha256 text not null check (release_archive_sha256 ~ '^[0-9a-f]{64}$'),
+    catalog_approval_sha256 text not null check (catalog_approval_sha256 ~ '^[0-9a-f]{64}$'),
+    release_approval_sha256 text not null check (release_approval_sha256 ~ '^[0-9a-f]{64}$'),
+    ordinary_facts_review_sha256 text not null check (ordinary_facts_review_sha256 ~ '^[0-9a-f]{64}$'),
+    membership_sha256 text not null check (membership_sha256 ~ '^[0-9a-f]{64}$'),
+    recorded_at_utc timestamptz not null default clock_timestamp()
+);
+
 create table if not exists audit.stock_daily_financial_review (
     trade_date date primary key references audit.stock_daily_recovery_scope (trade_date),
     batch_identity_sha256 text not null unique check (batch_identity_sha256 ~ '^[0-9a-f]{64}$'),

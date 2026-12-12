@@ -83,7 +83,9 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 ### 2026-11-19 正式恢复的复权基准
 
-在该目标日使用 `recover.py --adjustment-basis-approval` 和 `--adjustment-basis-approval-sha256` 复核正式因子来源，独立审核方另外提供审批文件摘要。可先执行只读核验。执行写入时，当日事实、原定日覆盖回执和补充的基准审核摘要在同一事务中提交。使用留存复演材料且未提供独立审核时，目标日写入仅限本机连接的 `*_rehearsal` 数据库。
+在该目标日使用 `recover.py --adjustment-basis-approval` 和 `--adjustment-basis-approval-sha256` 复核正式因子来源。正式写入还须由独立审核方从批准归档运行上面的 V2 联合复核，同时传入 `--review-formal-dated-recovery` 和 `--ordinary-facts-review`。发布审批还需固定归档中的 `MarketHub/migrations/stock_daily_dated_recovery_20261205/adjustment_basis.py`，以及定日复演和普通股事实所需的其它成员。
+
+审核方交付 V2 命令的完整 JSON 输出，并另行提供该文件的 SHA-256。给 `recover.py` 传入 `--catalog-release-review` 和 `--catalog-release-review-sha256`。可先执行只读核验。执行写入时，当日事实、覆盖回执、复权基准及这次目录和发行复核的摘要在同一事务中提交。目标日的本机 `*_rehearsal` 数据库可继续使用留存材料演练；传入正式输入时执行相同的摘要和逐键核对。
 
 审批 JSON 记录 `format=markethub-dated-adjustment-basis-approval-v1`、`target_trade_date=2026-11-19`、`fact_rehearsal_sha256`、`independent_basis_review=true`、`reviewed_by`、`basis`、`raw_objects` 和 `sessions`。`basis` 填写 `id`、`provider`、`release`、`orientation=raw_price_multiplier`、`anchor` 和 `definition_sha256`。由独立审核方对照来源原件和归一明细，确认绝对锚点、同一来源版本、证券覆盖、缺交易键以及每个因子的归一值。
 

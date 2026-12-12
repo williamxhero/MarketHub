@@ -61,8 +61,10 @@ DATED_REHEARSAL_SCHEMA_MEMBER = "MarketHub/migrations/stock_catalog_authority_v2
 CATALOG_PUBLISHER_MEMBER = "MarketHub/services/markethub_api/src/services/stock_catalog_publication.py"
 ORDINARY_PREFLIGHT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/preflight.py"
 ORDINARY_RECOVERY_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/recover.py"
+ORDINARY_ADJUSTMENT_BASIS_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/adjustment_basis.py"
 ORDINARY_EXPORT_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/publish_impl.py"
 ORDINARY_EXPORT_BOOTSTRAP_MEMBER = "MarketHub/migrations/stock_daily_dated_recovery_20261205/publish.py"
+FORMAL_DATED_RECOVERY_DAY = date(2026, 11, 19)
 ORDINARY_REVIEW_FORMAT = "markethub-dated-ordinary-ashare-facts-review-v1"
 REHEARSAL_DSN_ENV = "MARKETHUB_CATALOG_V2_REHEARSAL_DSN"
 PROVIDER_ROOT = "QuoteMux_Packages/packages/exchange_official/"
@@ -570,14 +572,21 @@ def _review_archive(path: Path, archive_pin: str, member_pins: dict[str, str]) -
 def _review_release(
     args: argparse.Namespace, target: date, catalog_pin: str, *, additional_members: frozenset[str] = frozenset(),
 ) -> dict | None:
+    formal_review = getattr(args, "review_formal_dated_recovery", False)
+    ordinary_review = args.ordinary_facts_review is not None
+    dated_review = args.review_dated_rehearsal or args.stage_dated_rehearsal or formal_review
+    if formal_review and not ordinary_review:
+        raise EvidenceError("formal dated recovery review requires an ordinary facts review")
     supplied = (args.release_archive, args.release_receipt, args.runtime_replay, args.release_approval,
                 args.release_approval_sha256)
     if not any(value is not None for value in supplied):
-        if args.review_dated_rehearsal or args.stage_dated_rehearsal:
+        if formal_review:
+            raise EvidenceError("formal dated recovery review requires a verified release approval")
+        if dated_review:
             raise EvidenceError("dated rehearsal review requires a verified release approval")
         if additional_members:
             raise EvidenceError("live publication requires a verified release approval")
-        if args.ordinary_facts_review is not None:
+        if ordinary_review:
             raise EvidenceError("ordinary facts review requires a verified release approval")
         return None
     if any(value is None for value in supplied):
@@ -589,7 +598,6 @@ def _review_release(
         "format", "target_trade_date", "archive_sha256", "release_inputs", "release_receipt_sha256",
         "runtime_replay_sha256", "catalog_approval_sha256", "member_sha256", "independent_release_review",
     }
-    ordinary_review = args.ordinary_facts_review is not None
     if isinstance(approval_doc, dict) and ordinary_review != ("ordinary_facts_review_sha256" in approval_doc):
         raise EvidenceError("ordinary facts review and its release approval digest must be supplied together")
     if ordinary_review:
@@ -625,12 +633,13 @@ def _review_release(
     required_members = RELEASE_MEMBERS | provider_members.keys() | additional_members
     if ordinary_review:
         required_members.add(ORDINARY_PREFLIGHT_MEMBER)
-    dated_review = args.review_dated_rehearsal or args.stage_dated_rehearsal
     if dated_review:
         required_members.update({DATED_REHEARSAL_SCHEMA_MEMBER, CATALOG_PUBLISHER_MEMBER})
         if ordinary_review:
             required_members.update({ORDINARY_RECOVERY_MEMBER, ORDINARY_EXPORT_MEMBER,
                                      ORDINARY_EXPORT_BOOTSTRAP_MEMBER})
+    if formal_review:
+        required_members.add(ORDINARY_ADJUSTMENT_BASIS_MEMBER)
     member_pins = _members(approval["member_sha256"], required_members, "release members")
     for value in member_pins.values():
         _digest(value, "approved release member")
@@ -647,6 +656,9 @@ def _review_release(
         result["ordinary_preflight_sha256"] = member_pins[ORDINARY_PREFLIGHT_MEMBER]
     if dated_review:
         result["lifecycle_reviewer_sha256"] = member_pins[REVIEWER_MEMBER]
+    if formal_review:
+        result["ordinary_recovery_sha256"] = member_pins[ORDINARY_RECOVERY_MEMBER]
+        result["ordinary_adjustment_basis_sha256"] = member_pins[ORDINARY_ADJUSTMENT_BASIS_MEMBER]
     if args.stage_dated_rehearsal:
         result["dated_rehearsal_schema_sha256"] = member_pins[DATED_REHEARSAL_SCHEMA_MEMBER]
         result["catalog_publisher_sha256"] = member_pins[CATALOG_PUBLISHER_MEMBER]
@@ -1217,6 +1229,8 @@ def main() -> int:
     release.add_argument("--ordinary-facts-review", type=Path, help="ordinary facts review pinned by the release approval")
     release.add_argument("--review-dated-rehearsal", action="store_true",
                          help="verify dated rehearsal members offline without connecting to a database")
+    release.add_argument("--review-formal-dated-recovery", action="store_true",
+                         help="verify formal dated recovery members and ordinary facts offline")
     parser.add_argument("--record-rehearsal", action="store_true", help="record verified evidence in the local rehearsal database")
     parser.add_argument("--stage-dated-rehearsal", action="store_true", help="stage a dated catalog alongside its rehearsal receipt")
     args = parser.parse_args()
@@ -1224,8 +1238,12 @@ def main() -> int:
         target = _day(args.target_trade_date, "target trade date")
         if args.stage_dated_rehearsal and not args.record_rehearsal:
             raise EvidenceError("dated staging requires --record-rehearsal")
-        if args.review_dated_rehearsal and (args.record_rehearsal or args.stage_dated_rehearsal):
+        if (args.review_dated_rehearsal or args.review_formal_dated_recovery) and (
+            args.record_rehearsal or args.stage_dated_rehearsal
+        ):
             raise EvidenceError("offline dated review cannot be combined with rehearsal recording")
+        if args.review_formal_dated_recovery and target != FORMAL_DATED_RECOVERY_DAY:
+            raise EvidenceError(f"formal dated recovery review requires target {FORMAL_DATED_RECOVERY_DAY}")
         pin = _digest(args.approval_sha256, "independently retained approval")
         release_review = _review_release(args, target, pin)
         if args.record_rehearsal and release_review is None:
@@ -1237,6 +1255,8 @@ def main() -> int:
                 result["ordinary_facts_review"] = _review_ordinary_facts(
                     args.ordinary_facts_review, release_review["ordinary_facts_review_sha256"], target, result["membership"],
                 )
+            if args.review_formal_dated_recovery:
+                result["formal_dated_recovery_reviewed"] = True
             if args.record_rehearsal:
                 observed_at = _source_observed_at(result, args.evidence_root) if args.stage_dated_rehearsal else None
                 result["rehearsal"] = _record_catalog_rehearsal(result, dated_observed_at=observed_at)
