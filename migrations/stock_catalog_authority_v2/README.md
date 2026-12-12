@@ -79,6 +79,8 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 使用定日目录复演并联合校验普通 A 股事实时，发布审批还须在 `member_sha256` 固定 `MarketHub/migrations/stock_daily_dated_recovery_20261205/` 下的 `preflight.py`、`recover.py`、`publish.py` 和 `publish_impl.py`。正常入口 `publish.py` 先核对有效数据库目标并读取固定回执，随后验证普通事实预检、恢复、导出实现和生命周期复核器的摘要，再从已核实字节执行这些模块。该入口在复演和导出期间复用同一数据库连接，并保留服务端库名与地址回读。普通 V1 导出继续使用既有配置连接。旧回执需使用新归档重新复演，以记录这些摘要。
 
+用 `recover.py --require-factor-continuity` 复核跨日因子时，本次恢复涉及的市场都需要有明确开市的目标日。检查按市场选择相邻开市日，且要求跨过的日期都明确休市。每只有因子的股票至少需要一侧可比，任一侧的复权价格区间分离都会使严格恢复在写入前退出。结果的 `factor_continuity.markets` 列出各市场的目标日开市状态、相邻日期和逐键差异；汇总的 `trade_date` 仅在日期一致时填充。相邻日区间相容只验证连续性，绝对复权基准仍须依据来源证据单独核定。
+
 ### 沪深实时目录发布
 
 从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟及北京时间 15:30 确定核验截止日。在锁定 `ref.trade_calendar` 后，逐日比对两份官方日历与数据库的开休市状态，从共同最新交易日核对至截止日。事务结束前重验。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`live_calendar_approval.sql`、`dated_rehearsal.sql`、`QuoteMux_Packages/packages/exchange_official/calendar.py` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。日历直接从与归档字节相符的已安装模块重放。

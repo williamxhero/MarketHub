@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from fractions import Fraction
 import json
 
@@ -119,26 +120,30 @@ def adjusted_interval(price, factor) -> tuple[Fraction, Fraction]:
             (price + HALF_CENT) * (factor + HALF_FACTOR_UNIT))
 
 
-def factor_continuity(cursor, day: str, daily: dict) -> dict:
-    """Compare only observed pairs. Overlap does not certify the absolute factor basis."""
+def _market_factor_continuity(cursor, day: str, market: str, daily: dict) -> dict:
     # Select by calendar, never by the closest available price. Every intervening
     # calendar date must be explicitly closed, including weekends and holidays.
     neighbors = cursor.execute("""
-        with adjacent(side, neighbor) as (
+        with target as (
+            select (select is_open from ref.trade_calendar
+                    where exchange = %(market)s and trade_date = %(day)s) as is_open
+        ), adjacent(side, neighbor) as (
             select 'previous', max(trade_date) from ref.trade_calendar
-            where exchange = 'SHSE' and is_open and trade_date < %(day)s
+            where exchange = %(market)s and is_open and trade_date < %(day)s
             union all
             select 'next', min(trade_date) from ref.trade_calendar
-            where exchange = 'SHSE' and is_open and trade_date > %(day)s
+            where exchange = %(market)s and is_open and trade_date > %(day)s
         )
-        select side, case when abs(neighbor - %(day)s::date) - 1 = (
+        select side, target.is_open as target_is_open,
+               case when target.is_open and abs(neighbor - %(day)s::date) - 1 = (
             select count(distinct trade_date) from ref.trade_calendar
-            where exchange = 'SHSE' and is_open is false
+            where exchange = %(market)s and is_open is false
               and trade_date > least(neighbor, %(day)s::date)
               and trade_date < greatest(neighbor, %(day)s::date)
         ) then to_char(neighbor, 'YYYY-MM-DD') end as trade_date
-        from adjacent
-    """, {"day": day}).fetchall()
+        from adjacent cross join target
+    """, {"day": day, "market": market}).fetchall()
+    target_is_open = neighbors[0]["target_is_open"]
     result = {}
     unpaired = set(daily)
     for neighbor in neighbors:
@@ -150,8 +155,8 @@ def factor_continuity(cursor, day: str, daily: dict) -> dict:
         if date is not None:
             rows = cursor.execute("""
                 select market, code, close, pre_close, adj_factor from fact.stock_daily_1d
-                where trade_date = %s and market in ('SHSE', 'SZSE') and is_suspended is false
-            """, (date,)).fetchall()
+                where trade_date = %s and market = %s and is_suspended is false
+            """, (date, market)).fetchall()
             for row in rows:
                 key = row["market"], row["code"]
                 price, factor = row["close" if previous else "pre_close"], row["adj_factor"]
@@ -165,10 +170,40 @@ def factor_continuity(cursor, day: str, daily: dict) -> dict:
                     disjoint.append(list(key))
         result[side] = {"trade_date": date, "compared": compared, "missing": len(daily) - compared,
                         "disjoint_keys": sorted(disjoint)}
-    status = "incomplete" if unpaired or not daily else "consistent"
+    status = "incomplete" if target_is_open is not True or unpaired else "consistent"
     if result["previous"]["disjoint_keys"] or result["next"]["disjoint_keys"]:
         status = "disjoint"
-    return {**result, "status": status, "unpaired_keys": [list(key) for key in sorted(unpaired)]}
+    return {**result, "target_is_open": target_is_open, "status": status,
+            "unpaired_keys": [list(key) for key in sorted(unpaired)]}
+
+
+def factor_continuity(cursor, day: str, daily: dict, *, markets: Iterable[str] = ()) -> dict:
+    """Compare only observed pairs. Overlap does not certify the absolute factor basis."""
+    per_market = {}
+    for market in sorted({market for market, _ in daily}.union(markets)):
+        scoped_daily = {key: row for key, row in daily.items() if key[0] == market}
+        per_market[market] = _market_factor_continuity(cursor, day, market, scoped_daily)
+
+    result = {}
+    for side in ("previous", "next"):
+        reports = [market[side] for market in per_market.values()]
+        dates = {report["trade_date"] for report in reports}
+        result[side] = {
+            "trade_date": next(iter(dates)) if len(dates) == 1 else None,
+            "compared": sum(report["compared"] for report in reports),
+            "missing": sum(report["missing"] for report in reports),
+            "disjoint_keys": sorted(key for report in reports for key in report["disjoint_keys"]),
+        }
+
+    statuses = {market["status"] for market in per_market.values()}
+    status = "incomplete"
+    if "disjoint" in statuses:
+        status = "disjoint"
+    elif daily and statuses == {"consistent"}:
+        status = "consistent"
+    return {**result, "status": status,
+            "unpaired_keys": sorted(key for market in per_market.values() for key in market["unpaired_keys"]),
+            "markets": per_market}
 
 
 def insert_missing(cursor, table: str, cols: tuple[str, ...], day: str, expected: dict, existing: dict) -> int:
@@ -249,18 +284,19 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
                 lock table ref.stock, fact.stock_suspension_history, fact.stock_daily_1d,
                            fact.stock_price_band_daily, ref.trade_calendar in share row exclusive mode nowait
             """)
-        open_day = cursor.execute("""
-            select exists(select 1 from ref.trade_calendar where exchange = 'SHSE'
-                          and trade_date = %s and is_open) as open
-        """, (day,)).fetchone()["open"]
-        require(open_day, "reviewed recovery date is not an open trading day")
+        if not require_factor_continuity:
+            open_day = cursor.execute("""
+                select exists(select 1 from ref.trade_calendar where exchange = 'SHSE'
+                              and trade_date = %s and is_open) as open
+            """, (day,)).fetchone()["open"]
+            require(open_day, "reviewed recovery date is not an open trading day")
         receipt_exists, scope, schema_ready = stored_coverage_scope(cursor, report, snapshot, apply)
         missing_references = check_reference(cursor, snapshot, report)
         current_daily = read_target(cursor, "stock_daily_1d", DAILY_COLUMNS, day)
         current_bands = read_target(cursor, "stock_price_band_daily", BAND_COLUMNS, day)
         check_existing(current_daily, daily, "daily", allow_null_factor=True)
         check_existing(current_bands, bands, "price band")
-        continuity = factor_continuity(cursor, day, daily)
+        continuity = factor_continuity(cursor, day, daily, markets={market for market, _ in bands})
         if require_factor_continuity and continuity["status"] != "consistent":
             raise ScopeError("factor continuity required: " + json.dumps(continuity, sort_keys=True))
         factor_gaps = sorted(key for key, row in current_daily.items() if row[-1] is None)
@@ -315,7 +351,8 @@ def main() -> int:
     parser.add_argument("--expect-database", required=True)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--require-factor-continuity", action="store_true",
-                        help="Reject disjoint adjusted prices or target keys with no comparable adjacent session.")
+                        help="Require an open target session and comparable adjacent prices on the same exchange "
+                             "for every target key. Reject disjoint adjusted prices.")
     args = parser.parse_args()
     try:
         report, snapshot, facts = prepare_recovery(args)
