@@ -1,5 +1,12 @@
 # Stock catalog recovery v1
 
+V1 capture and production apply are retired. Retained bundles can still be
+checked with the read-only commands or replayed with `rehearse` in an isolated
+database. New authority uses independently approved Shanghai/Shenzhen
+[V2 evidence](../stock_catalog_authority_v2/README.md).
+
+## Original operating record
+
 This migration owns the first production activation of the authoritative stock
 catalog. It is fail-closed and has four operator-visible gates:
 
