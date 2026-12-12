@@ -11,6 +11,7 @@ import psycopg
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from quotemux.stock_scope import stock_market_condition
 
 from services.stock_catalog_candidate import (
     CatalogCandidateRejected,
@@ -28,6 +29,12 @@ RETAIN_HEALTHY_VERSION_FOR_HOURS = 24
 KNOWN_DIRTY_DATA_VERSION = "mhf-v1-02f1aa9d6e2eb0553d88c53e0d0023a070a786e94896a66fb4696e407a00065f"
 _DATA_VERSION = re.compile(r"^mhf-v1-[0-9a-f]{64}$")
 _LIVE_CATALOG_PREFIX = "mhc-live-v2-"
+CATALOG_PROJECTION_SUFFIX = ":shsz-v1"
+
+
+def stock_catalog_read_version(market_version: str) -> str:
+    """Give the public catalog projection an identity separate from stored bytes."""
+    return market_version + CATALOG_PROJECTION_SUFFIX if market_version else ""
 _LIVE_CATALOG_PROVIDER = "exchange_catalog_live_v2"
 LIVE_CALENDAR_APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v2"
 
@@ -402,8 +409,12 @@ def read_stock_catalog_page(
     offset: int,
     connection_factory: Callable[[], Any] = _connect,
 ) -> list[dict[str, str]]:
-    """Read one immutable page; its scope is part of the caller's cache key."""
-    clauses = ["catalog_version=%s"]
+    """Project the immutable catalog to current stock scope before paging."""
+    clauses = [
+        "catalog_version=%s",
+        "item.code ~ '^[0-9]{6}$'",
+        stock_market_condition("scope", market_column="venue", code_column="scope_code"),
+    ]
     params: list[object] = [version.catalog_version]
     if codes:
         clauses.append("code=any(%s::text[])")
@@ -426,7 +437,11 @@ def read_stock_catalog_page(
     query = (
         "select code,name,exchange,market,list_status,coalesce(list_date::text,'') as list_date,"
         "coalesce(delist_date::text,'') as delist_date,industry,listing_board,area "
-        "from only readmodel.stock_catalog_item where "
+        "from only readmodel.stock_catalog_item item "
+        "cross join lateral (select item.code as scope_code, case "
+        "when upper(btrim(item.exchange)) in ('SH','SHSE','SSE','XSHG') then 'SHSE' "
+        "when upper(btrim(item.exchange)) in ('SZ','SZSE','XSHE') then 'SZSE' "
+        "end as venue) scope where "
         + " and ".join(clauses)
         + " order by code,exchange limit %s offset %s"
     )

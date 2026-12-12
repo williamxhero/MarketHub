@@ -496,7 +496,7 @@ async def api_stock_catalog(
     include_delisted: bool = Query(False, description='是否包含已退市标的。'),
     limit: int = Query(5000, ge=1, le=5000, description='返回记录上限。'),
     offset: int = Query(0, ge=0, description='结果偏移量，从 `0` 开始。'),
-    data_version: str = Query(..., min_length=1, description="/api/health 返回的市场数据版本"),
+    data_version: str = Query(..., min_length=1, description="/api/health 返回的 stock_catalog_data_version，分页使用同一值"),
 ) -> list[dict[str, object]]:
     del market
     del is_hs
