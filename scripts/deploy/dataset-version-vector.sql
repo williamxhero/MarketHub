@@ -282,6 +282,17 @@ after insert on audit.stock_daily_financial_review
 for each row when (new.trade_date = date '2026-11-19')
 execute function audit.capture_stock_daily_financial_read_identity();
 
+-- Invalidate an existing research dataset once, before creating new state or
+-- replacing managed dependencies.
+update audit.dataset_version_state
+set generation = generation + 1, updated_at_utc = clock_timestamp()
+where dataset_id = 'stock_research_daily'
+  and not exists (
+      select from audit.dataset_version_dependency
+      where dataset_id = 'stock_research_daily'
+        and source_schema = 'audit' and source_table = 'stock_daily_financial_read_identity'
+  );
+
 insert into audit.dataset_version_state(dataset_id,baseline_id,generation)
 select dataset_id,md5(dataset_id || clock_timestamp()::text || random()::text || txid_current()::text),1
 from unnest(array[
@@ -319,21 +330,6 @@ where dataset_id='stock_bar_1m' and exists (
         )
     )
 );
--- Existing research datasets gain the dated finance identity on this upgrade.
-update audit.dataset_version_state
-set generation = generation + 1, updated_at_utc = clock_timestamp()
-where dataset_id = 'stock_research_daily'
-  and exists (
-      select from audit.dataset_version_dependency
-      where dataset_id = 'stock_research_daily'
-        and source_schema = 'audit' and source_table = 'stock_daily_financial_review'
-  )
-  and not exists (
-      select from audit.dataset_version_dependency
-      where dataset_id = 'stock_research_daily'
-        and source_schema = 'audit' and source_table = 'stock_daily_financial_read_identity'
-  );
-
 delete from audit.dataset_version_dependency where managed_by='query_read_v3';
 
 insert into audit.dataset_version_dependency(dataset_id,source_schema,source_table,managed_by)
