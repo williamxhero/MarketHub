@@ -1,24 +1,42 @@
+[CmdletBinding(DefaultParameterSetName = "Deploy")]
 param(
-    [Parameter(Mandatory = $true)][string]$HostName,
-    [Parameter(Mandatory = $true)][string]$RemoteRoot,
-    [Parameter(Mandatory = $true)][string]$RemoteRuntimeRoot,
-    [Parameter(Mandatory = $true)][string]$RemoteEnvPath,
-    [Parameter(Mandatory = $true)][string]$ServiceName,
-    [Parameter(Mandatory = $true)][string]$HealthUrl,
-    [string]$ServiceUser = "",
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$HostName,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteRoot,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteRuntimeRoot,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$RemoteEnvPath,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$ServiceName,
+    [Parameter(Mandatory = $true, ParameterSetName = "Deploy")][string]$HealthUrl,
+    [Parameter(ParameterSetName = "Deploy")][string]$ServiceUser = "",
     [string]$QuoteMuxSourceRoot = "",
     [string]$QuoteMuxPackagesSourceRoot = "",
-    [ValidateSet("peer", "env")][string]$PrivilegedMigrationMode = "peer",
-    [string]$PrivilegedMigrationEnvPath = "/data/markethub/env/quotemux-futures-partial-migration.env",
-    [string]$ReusePackageVenvRoot = "",
-    [ValidateRange(30, 1800)][int]$CaptureDrainTimeoutSeconds = 300,
-    [ValidateRange(1, 60)][int]$CaptureDrainRetrySeconds = 10,
-    [switch]$AllowCaptureDrainServiceStop,
-    [string]$StockCatalogAuthorityBundle = "",
-    [string]$StockCatalogRunKey = "",
-    [string[]]$StockCatalogKnownDirtyDataVersion = @(),
+    [Parameter(ParameterSetName = "Deploy")][ValidateSet("peer", "env")][string]$PrivilegedMigrationMode = "peer",
+    [Parameter(ParameterSetName = "Deploy")][string]$PrivilegedMigrationEnvPath = "/data/markethub/env/quotemux-futures-partial-migration.env",
+    [Parameter(ParameterSetName = "Deploy")][string]$ReusePackageVenvRoot = "",
+    [Parameter(ParameterSetName = "Deploy")][ValidateRange(30, 1800)][int]$CaptureDrainTimeoutSeconds = 300,
+    [Parameter(ParameterSetName = "Deploy")][ValidateRange(1, 60)][int]$CaptureDrainRetrySeconds = 10,
+    [Parameter(ParameterSetName = "Deploy")][switch]$AllowCaptureDrainServiceStop,
+    [Parameter(ParameterSetName = "Deploy")][string]$StockCatalogAuthorityBundle = "",
+    [Parameter(ParameterSetName = "Deploy")][string]$StockCatalogRunKey = "",
+    [Parameter(ParameterSetName = "Deploy")][string[]]$StockCatalogKnownDirtyDataVersion = @(),
+    [Parameter(ParameterSetName = "Deploy")]
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
     [string]$PreparedReleaseArchive = "",
-    [ValidatePattern('^[0-9a-f]{64}$')][string]$PreparedReleaseArchiveSha256 = ""
+    [Parameter(ParameterSetName = "Deploy")]
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$PreparedReleaseArchiveSha256 = "",
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][switch]$ReviewDatedStockCatalogRelease,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
+    [ValidatePattern('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')][string]$DatedCatalogTargetTradeDate,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][string]$DatedCatalogApproval,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$DatedCatalogApprovalSha256,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][string]$DatedCatalogEvidenceRoot,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][string]$DatedCatalogReleaseReceipt,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][string]$DatedCatalogRuntimeReplay,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][string]$DatedCatalogReleaseApproval,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")]
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$DatedCatalogReleaseApprovalSha256,
+    [Parameter(Mandatory = $true, ParameterSetName = "DatedCatalogReview")][string]$DatedCatalogOrdinaryFactsReview
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,12 +87,55 @@ function ConvertTo-ShellArgument {
     return '$' + "'" + $escaped + "'"
 }
 
+function Get-LocalDatedReviewPath {
+    param([string]$Path, [switch]$Directory)
+
+    $provider = $null
+    $drive = $null
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+        $Path, [ref]$provider, [ref]$drive
+    )
+    $root = [System.IO.Path]::GetPathRoot($fullPath)
+    if ($provider.Name -ne "FileSystem" -or $root -notmatch '^[A-Za-z]:[\\/]$' -or
+        $fullPath.Substring($root.Length).Contains(':') -or
+        [System.IO.DriveInfo]::new($root).DriveType -notin @('Removable', 'Fixed', 'CDRom', 'Ram')) {
+        throw "Dated release review requires a local filesystem path"
+    }
+    # Check parents before accessing descendants that could resolve through a link.
+    $components = [System.Collections.Generic.Stack[string]]::new()
+    for ($part = $fullPath; $part; $part = [System.IO.Path]::GetDirectoryName($part)) {
+        $components.Push($part)
+    }
+    foreach ($part in $components) {
+        $attributes = [System.IO.File]::GetAttributes($part)
+        if ($attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Dated release review rejects linked input paths: $part"
+        }
+    }
+    if ([bool]($attributes -band [System.IO.FileAttributes]::Directory) -ne [bool]$Directory) {
+        throw "Dated release review input has an unexpected file type: $fullPath"
+    }
+    return $fullPath
+}
+
+$isDatedReview = $PSCmdlet.ParameterSetName -eq "DatedCatalogReview"
+if ($isDatedReview -and -not $ReviewDatedStockCatalogRelease) {
+    throw "ReviewDatedStockCatalogRelease must be enabled in the dated review mode"
+}
+
 $marketHubRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $workspaceRoot = Split-Path $marketHubRoot -Parent
 $quoteMuxRoot = if ([string]::IsNullOrWhiteSpace($QuoteMuxSourceRoot)) { Join-Path $workspaceRoot "QuoteMux" } else { $QuoteMuxSourceRoot }
 $quoteMuxPackagesRoot = if ([string]::IsNullOrWhiteSpace($QuoteMuxPackagesSourceRoot)) { Join-Path $workspaceRoot "QuoteMux_Packages" } else { $QuoteMuxPackagesSourceRoot }
-$quoteMuxRoot = (Resolve-Path -LiteralPath $quoteMuxRoot).Path
-$quoteMuxPackagesRoot = (Resolve-Path -LiteralPath $quoteMuxPackagesRoot).Path
+if ($isDatedReview) {
+    $marketHubRoot = Get-LocalDatedReviewPath $marketHubRoot -Directory
+    $quoteMuxRoot = Get-LocalDatedReviewPath $quoteMuxRoot -Directory
+    $quoteMuxPackagesRoot = Get-LocalDatedReviewPath $quoteMuxPackagesRoot -Directory
+}
+else {
+    $quoteMuxRoot = (Resolve-Path -LiteralPath $quoteMuxRoot).Path
+    $quoteMuxPackagesRoot = (Resolve-Path -LiteralPath $quoteMuxPackagesRoot).Path
+}
 foreach ($path in @($marketHubRoot, $quoteMuxRoot, $quoteMuxPackagesRoot)) {
     if (-not (Test-Path -LiteralPath $path -PathType Container)) {
         throw "缺少部署目录: $path"
@@ -99,7 +160,25 @@ if (-not [string]::IsNullOrWhiteSpace($StockCatalogAuthorityBundle)) {
     }
 }
 $preparedArchivePath = ""
-if ($PreparedReleaseArchive -or $PreparedReleaseArchiveSha256) {
+if ($isDatedReview) {
+    $preparedArchivePath = Get-LocalDatedReviewPath $PreparedReleaseArchive
+    $PreparedReleaseArchiveSha256 = $PreparedReleaseArchiveSha256.ToLowerInvariant()
+    $datedReviewPaths = [ordered]@{
+        "--approval" = Get-LocalDatedReviewPath $DatedCatalogApproval
+        "--evidence-root" = Get-LocalDatedReviewPath $DatedCatalogEvidenceRoot -Directory
+        "--release-receipt" = Get-LocalDatedReviewPath $DatedCatalogReleaseReceipt
+        "--runtime-replay" = Get-LocalDatedReviewPath $DatedCatalogRuntimeReplay
+        "--release-approval" = Get-LocalDatedReviewPath $DatedCatalogReleaseApproval
+        "--ordinary-facts-review" = Get-LocalDatedReviewPath $DatedCatalogOrdinaryFactsReview
+    }
+    foreach ($item in Get-ChildItem -LiteralPath $datedReviewPaths["--evidence-root"] -Force) {
+        if ($item.Name -match '^[0-9a-f]{64}\.(json|evidence)$' -and
+            ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "Dated release review rejects linked catalog evidence: $($item.Name)"
+        }
+    }
+}
+elseif ($PreparedReleaseArchive -or $PreparedReleaseArchiveSha256) {
     if (-not $PreparedReleaseArchive -or -not $PreparedReleaseArchiveSha256) {
         throw "PreparedReleaseArchive and PreparedReleaseArchiveSha256 are required together"
     }
@@ -112,7 +191,10 @@ if ($PreparedReleaseArchive -or $PreparedReleaseArchiveSha256) {
 
 $releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')_$([guid]::NewGuid().ToString('N'))"
 $temporaryRoot = [System.IO.Path]::GetTempPath()
-if ($preparedArchivePath) {
+if ($isDatedReview) {
+    $temporaryRoot = Get-LocalDatedReviewPath $temporaryRoot -Directory
+}
+elseif ($preparedArchivePath) {
     $temporaryRoot = Split-Path -LiteralPath $preparedArchivePath
 }
 $marketHubCommit = Get-PinnedCommit $marketHubRoot
@@ -209,7 +291,62 @@ try {
             $archivePath
         )
     }
-    $snapshotReady = $true
+    if ($isDatedReview) {
+        $reviewArgs = @(
+            "-I", "-B", (Join-Path $stagingRoot "MarketHub/migrations/stock_catalog_authority_v2/lifecycle_review.py"),
+            "--review-dated-rehearsal", "--target-trade-date", $DatedCatalogTargetTradeDate,
+            "--approval-sha256", $DatedCatalogApprovalSha256.ToLowerInvariant(),
+            "--release-approval-sha256", $DatedCatalogReleaseApprovalSha256.ToLowerInvariant(),
+            "--release-archive", $archivePath
+        )
+        foreach ($argument in $datedReviewPaths.GetEnumerator()) {
+            $reviewArgs += @($argument.Key, $argument.Value)
+        }
+        $reviewOutput = & python @reviewArgs
+        $reviewExit = $LASTEXITCODE
+        $review = ($reviewOutput -join "`n") | ConvertFrom-Json
+        if ($reviewExit -ne 0 -or $review.decision -cne "evidence-verified" -or
+            $review.production_admission -ne $false -or -not $review.ordinary_facts_review) {
+            $reasons = $review.blockers | ForEach-Object { $_.reason }
+            throw "Dated stock catalog release review rejected: $($reasons -join '; ')"
+        }
+        $approvedRelease = $review.release
+        $releaseInputs = [ordered]@{
+            market_hub_commit = $marketHubCommit
+            quote_mux_commit = $quoteMuxCommit
+            quote_mux_packages_commit = $quoteMuxPackagesCommit
+        }
+        foreach ($inputCommit in $releaseInputs.GetEnumerator()) {
+            if ($approvedRelease.release_inputs.($inputCommit.Key) -cne $inputCommit.Value) {
+                throw "Dated release approval differs from the pinned Git commit: $($inputCommit.Key)"
+            }
+        }
+        $datedReviewReceipt = [ordered]@{
+            format = "markethub-dated-stock-catalog-release-review-v1"
+            decision = "dated-release-verified"
+            target_trade_date = $review.target_trade_date
+            cutoff = $review.cutoff
+            archive_sha256 = $approvedRelease.archive_sha256
+            approval_sha256 = $review.approval_sha256
+            release_approval_sha256 = $approvedRelease.release_approval_sha256
+            release_receipt_sha256 = $approvedRelease.release_receipt_sha256
+            runtime_replay_sha256 = $approvedRelease.runtime_replay_sha256
+            ordinary_facts_review_sha256 = $approvedRelease.ordinary_facts_review_sha256
+            release_inputs = $releaseInputs
+            membership_sha256 = $review.membership_sha256
+            roster_sha256 = $review.ordinary_facts_review.roster_sha256
+            markets = [ordered]@{
+                SHSE = $review.markets.SHSE.counts
+                SZSE = $review.markets.SZSE.counts
+            }
+            scope_counts = $review.ordinary_facts_review.scope_counts
+            unpriced_listed_security_count = @($review.ordinary_facts_review.unpriced_listed_securities).Count
+            production_admission = $false
+        }
+    }
+    else {
+        $snapshotReady = $true
+    }
 }
 finally {
     if (-not $snapshotReady) {
@@ -222,6 +359,11 @@ finally {
         }
         Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
     }
+}
+
+if ($isDatedReview) {
+    $datedReviewReceipt | ConvertTo-Json -Depth 4 -Compress
+    return
 }
 
 $remoteArchive = ""
