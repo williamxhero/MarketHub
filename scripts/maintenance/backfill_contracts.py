@@ -42,11 +42,13 @@ FILE_DISPATCH_FD_ENV = "MARKETHUB_BACKFILL_FILE_DISPATCH_FD"
 MAX_WORKER_STATE_BYTES = 1024 * 1024
 MAX_FILE_INPUT_BYTES = 64 * 1024 * 1024
 FILE_INPUT_FORMAT = "markethub-stock-backfill-input-v1"
-REVIEWED_INDICATOR_FIELDS = {"turnover_rate", "total_mv", "float_mv", "total_share", "float_share"}
+REVIEWED_INDICATOR_FIELDS = {
+    "turnover_rate", "total_mv", "float_mv", "total_share", "float_share", "free_share",
+}
 
 
 class FileFloat(float):
-    """Keep the JSON token for optional quote checks without changing float semantics."""
+    """Keep the JSON token for exact validation without changing float semantics."""
 
     __slots__ = ("literal",)
 
@@ -746,31 +748,32 @@ def _valid_metric(value: object) -> bool:
 def require_complete_rows(
     *,
     trade_date: str,
-    expected_codes: Iterable[str],
+    expected_markets: Mapping[str, str],
     items: Iterable[Mapping[str, object]],
     required_fields: Iterable[str],
     label: str,
 ) -> dict[str, Mapping[str, object]]:
     """Require one complete provider row for every expected active stock.
 
-    Provider snapshots may contain extra codes, but an expected code must occur
-    exactly once and every required fact field must be a finite number.
+    An expected code must occur exactly once, any declared market must match
+    the roster, and every required fact field must be a finite number.
     """
-    expected = {str(code).zfill(6) for code in expected_codes}
+    expected = {str(code).zfill(6): market for code, market in expected_markets.items()}
     fields = tuple(required_fields)
     by_code: dict[str, Mapping[str, object]] = {}
     for item in items:
         code = str(item.get("code", "")).zfill(6)
         if code not in expected or str(item.get("trade_date", "")).replace("-", "") != trade_date:
             continue
-        if "market" in item and item["market"] not in STOCK_MARKETS:
+        if "market" in item and (item["market"] not in STOCK_MARKETS or item["market"] != expected[code]):
             raise RuntimeError(
-                f"{label} 返回非沪深市场: trade_date={trade_date} code={code}"
+                f"{label} 返回市场与股票池不符: trade_date={trade_date} code={code} "
+                f"expected={expected[code]} actual={item['market']!r}"
             )
         if code in by_code:
             raise RuntimeError(f"{label} 返回重复代码: trade_date={trade_date} code={code}")
         by_code[code] = item
-    missing = sorted(expected - set(by_code))
+    missing = sorted(expected.keys() - by_code.keys())
     if missing:
         raise RuntimeError(f"{label} 缺少股票代码: trade_date={trade_date} missing={','.join(missing[:20])}")
     incomplete = {

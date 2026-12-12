@@ -147,26 +147,30 @@ def prepare_indicator_rows(
 ) -> list[tuple]:
     from backfill_contracts import require_complete_rows
 
-    expected_codes = set(markets)
     basic_by_code = require_complete_rows(
-        trade_date=trade_date, expected_codes=expected_codes, items=basic_items,
+        trade_date=trade_date, expected_markets=markets, items=basic_items,
         required_fields=REQUIRED_BASIC_FIELDS, label="市场指标 basic",
     )
     valuation_by_code = require_complete_rows(
-        trade_date=trade_date, expected_codes=expected_codes, items=valuation_items,
+        trade_date=trade_date, expected_markets=markets, items=valuation_items,
         required_fields=REQUIRED_VALUATION_FIELDS, label="市场指标 valuation",
     )
     market_value_by_code = require_complete_rows(
-        trade_date=trade_date, expected_codes=expected_codes, items=market_value_items,
+        trade_date=trade_date, expected_markets=markets, items=market_value_items,
         required_fields=REQUIRED_MARKET_VALUE_FIELDS, label="市场指标 market_value",
     )
-    codes = sorted(expected_codes)
+    codes = sorted(markets)
     for code in codes:
         basic = basic_by_code[code]
-        free_share = float(basic["free_share"])
-        float_share = float(basic["float_share"])
-        total_share = float(basic["total_share"])
-        if not 0 <= free_share <= float_share <= total_share:
+        shares = (basic["free_share"], basic["float_share"], basic["total_share"])
+        free_share, float_share, total_share = (
+            _file_decimal(value) if isinstance(value, FileFloat) else value for value in shares
+        )
+        stored_free_share, stored_float_share, stored_total_share = map(float, shares)
+        if not (
+            0 <= free_share <= float_share <= total_share
+            and 0 <= stored_free_share <= stored_float_share <= stored_total_share
+        ):
             raise RuntimeError(
                 f"市场指标股本关系无效: trade_date={trade_date} code={code} "
                 "expected 0 <= free_share <= float_share <= total_share"
@@ -267,15 +271,18 @@ def _write_fact_rows(
         _release_connection(connection)
 
 
+def _file_decimal(value: FileFloat) -> Decimal:
+    if not value:
+        # Exact zero may have an exponent outside Decimal's supported range.
+        if value.literal.lower().partition("e")[0].strip("-0."):
+            raise RuntimeError("市场指标定日核对数值下溢")
+        return Decimal(0)
+    return Decimal(value.literal)
+
+
 def _quote_fraction(value) -> Fraction:
     if isinstance(value, FileFloat):
-        if not value:
-            # Zero can carry an arbitrarily large exponent. A nonzero mantissa
-            # that underflowed on conversion to binary64 must not pass as zero.
-            if value.literal.lower().partition("e")[0].strip("-0."):
-                raise RuntimeError("市场指标定日核对数值下溢")
-            return Fraction(0)
-        value = Decimal(value.literal)
+        value = _file_decimal(value)
     if isinstance(value, Decimal):
         if not value:
             return Fraction(0)

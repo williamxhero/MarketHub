@@ -177,7 +177,7 @@ def require_recorded_file_money_flow(
 
     expected = require_complete_rows(
         trade_date=trade_date,
-        expected_codes=markets,
+        expected_markets=markets,
         items=items,
         required_fields=REQUIRED_FIELDS,
         label="资金流",
@@ -271,7 +271,7 @@ def validate_money_flow_rows(
 
     by_code = require_complete_rows(
         trade_date=trade_date,
-        expected_codes=markets,
+        expected_markets=markets,
         items=items,
         required_fields=REQUIRED_FIELDS,
         label="资金流",
