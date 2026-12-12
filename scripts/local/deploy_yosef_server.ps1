@@ -46,6 +46,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if (-not [string]::IsNullOrEmpty($StockCatalogAuthorityBundle)) {
+    throw "StockCatalogAuthorityBundle is retired. Use independently approved Shanghai/Shenzhen stock catalog V2 evidence."
+}
+
 function Invoke-NativeCommand {
     param([Parameter(Mandatory = $true)][string]$FilePath, [Parameter(Mandatory = $true)][string[]]$Arguments)
 
@@ -485,6 +489,10 @@ stock_catalog_bundle="${18}"
 stock_catalog_run_key="${19}"
 stock_catalog_dirty_base64="${20}"
 prepared_archive_sha256="${21:-}"
+if [ -n "$stock_catalog_bundle" ]; then
+  echo "Stock catalog authority V1 is retired. Use independently approved Shanghai/Shenzhen stock catalog V2 evidence." >&2
+  exit 20
+fi
 cleanup_upload_files() {
   local status=0
   rm -f -- "$remote_archive" || status=1

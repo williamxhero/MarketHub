@@ -1,30 +1,24 @@
-"""Capture a no-cache, no-local-write Tushare stock authority bundle.
-
-The script is intended to run in the configured Tushare package venv.  It
-calls the provider client directly instead of the QuoteMux cache/rate-limit
-wrapper and writes its only output to stdout.  The controller decides where
-that stdout is persisted.
-"""
+"""Retired capture entry point for the historical V1 stock authority bundle."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata
 import json
 import os
 import re
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.request import urlopen
 
-import psycopg
+if TYPE_CHECKING:
+    import psycopg
 
 sys.dont_write_bytecode = True
 
 FORMAT_VERSION = "markethub-stock-authority-bundle-v1"
+CAPTURE_RETIRED = "stock catalog authority V1 capture is retired; use Shanghai/Shenzhen V2 evidence"
 SCHEMA_TABLES = (
     "stock",
     "stock_authority_input",
@@ -75,6 +69,8 @@ def _file_sha256(path: Path) -> str:
 
 
 def _database_connection() -> psycopg.Connection[Any]:
+    import psycopg
+
     return psycopg.connect(
         host=os.environ["MARKETHUB_DB_HOST"],
         port=int(os.environ["MARKETHUB_DB_PORT"]),
@@ -277,41 +273,7 @@ def _authority_shards(
 
 
 def capture(args: argparse.Namespace) -> dict[str, object]:
-    _load_env(args.env_file)
-    instance = _source_instance()
-    database = _database_baseline()
-    shards, raw_receipt = _authority_shards(instance)
-    captured_at = datetime.now(UTC).isoformat()
-    release_inputs = json.loads(args.release_inputs.read_text(encoding="utf-8"))
-    if not isinstance(release_inputs, dict):
-        raise RuntimeError("release-inputs.json must contain an object")
-
-    from quotemux_packages.tushare import source
-
-    source_path = Path(source.__file__).resolve()
-    manifest_path = source_path.with_name("quotemux_package.json")
-    provider_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    payload: dict[str, object] = {
-        "format_version": FORMAT_VERSION,
-        "captured_at_utc": captured_at,
-        "fresh_through": database["latest_completed_trading_day"],
-        "capture_mode": "direct_tushare_pro_stock_basic_no_cache_no_local_write",
-        "health": _health(args.health_url),
-        "release_inputs": release_inputs,
-        "database": database,
-        "authority_source": {
-            "provider": "tushare",
-            "instance_id": str(getattr(instance, "instance_id", "")),
-            "source_package_version": str(provider_manifest.get("version", "")),
-            "tushare_client_distribution_version": importlib.metadata.version("tushare"),
-            "provider_source_sha256": _file_sha256(source_path),
-            "provider_manifest_sha256": _file_sha256(manifest_path),
-            "raw_receipt": raw_receipt,
-        },
-        "shards": shards,
-    }
-    payload["bundle_sha256"] = _canonical_sha256(payload)
-    return payload
+    raise RuntimeError(CAPTURE_RETIRED)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -323,8 +285,9 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    print(json.dumps(capture(_parser().parse_args()), ensure_ascii=False, sort_keys=True))
-    return 0
+    _parser().parse_args()
+    print(CAPTURE_RETIRED, file=sys.stderr)
+    return 20
 
 
 if __name__ == "__main__":

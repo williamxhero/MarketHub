@@ -11,7 +11,6 @@ import psycopg
 from fastapi import HTTPException
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from quotemux.stock_scope import stock_market_condition
 
 from services.stock_catalog_candidate import (
     CatalogCandidateRejected,
@@ -410,6 +409,8 @@ def read_stock_catalog_page(
     connection_factory: Callable[[], Any] = _connect,
 ) -> list[dict[str, str]]:
     """Project the immutable catalog to current stock scope before paging."""
+    from quotemux.stock_scope import stock_market_condition
+
     clauses = [
         "catalog_version=%s",
         "item.code ~ '^[0-9]{6}$'",

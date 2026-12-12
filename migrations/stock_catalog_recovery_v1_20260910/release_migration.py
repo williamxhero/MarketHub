@@ -10,15 +10,15 @@ import re
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.request import urlopen
 
-import psycopg
-from psycopg.rows import dict_row
+if TYPE_CHECKING:
+    import psycopg
 
 FORMAT_VERSION = "markethub-stock-authority-bundle-v1"
-APPLY_TOKEN = "SPEC-3-CONTROLLER-APPLY"
 NO_GO_EXIT = 20
+APPLY_RETIRED = "stock catalog authority V1 apply is retired; use independently approved Shanghai/Shenzhen V2 evidence"
 # These are the authority-approved QuoteMux inputs.  The original SPEC-3
 # predecessor remains accepted for replaying its historical bundle; the
 # current main commits include the later strict-public-read and CSI identity
@@ -271,6 +271,9 @@ def _prepare_authority(bundle: dict[str, Any]) -> object:
 
 
 def _connect(*, read_only: bool = False) -> psycopg.Connection[Any]:
+    import psycopg
+    from psycopg.rows import dict_row
+
     connection = psycopg.connect(
         host=os.environ["MARKETHUB_DB_HOST"],
         port=int(os.environ["MARKETHUB_DB_PORT"]),
@@ -603,8 +606,8 @@ def _verify_database(
 def _apply(
     bundle: dict[str, Any], args: argparse.Namespace, *, rehearsal: bool
 ) -> dict[str, object]:
-    if not rehearsal and args.apply_token != APPLY_TOKEN:
-        raise NoGo("controller apply token is required")
+    if not rehearsal:
+        raise NoGo(APPLY_RETIRED)
     database_name = os.environ.get("MARKETHUB_DB_NAME", "")
     if rehearsal and REHEARSAL_DATABASE.search(database_name) is None:
         raise NoGo(
@@ -704,6 +707,8 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = _parser().parse_args()
     try:
+        if args.action == "apply":
+            raise NoGo(APPLY_RETIRED)
         bundle = _load_bundle(args.bundle)
         dirty = _dirty_versions(bundle, args.known_dirty_data_version)
         if args.action == "preflight":
