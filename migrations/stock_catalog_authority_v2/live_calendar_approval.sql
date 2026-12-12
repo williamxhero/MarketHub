@@ -14,4 +14,8 @@ alter table readmodel.stock_catalog_live_admission
         (approval->>'format' = 'markethub-live-stock-catalog-approval-v2') is true
         and (jsonb_typeof(approval->'calendar_approval_sha256'->'SHSE') = 'array') is true
         and (jsonb_typeof(approval->'calendar_approval_sha256'->'SZSE') = 'array') is true
+        and ((approval #>> '{calendar_approval_sha256,SHSE,0}') ~ '^[0-9a-f]{64}$') is true
+        and ((approval #>> '{calendar_approval_sha256,SZSE,0}') ~ '^[0-9a-f]{64}$') is true
+        and (approval #>> '{calendar_approval_sha256,SHSE,0}')
+            is distinct from (approval #>> '{calendar_approval_sha256,SZSE,0}')
     ) not valid;

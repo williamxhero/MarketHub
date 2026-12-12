@@ -854,7 +854,11 @@ def _verify_live_catalog_schema(
         ("stock_catalog_live_admission", "stock_catalog_live_admission_calendar_check"):
             "CHECK (((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v2'::text) IS TRUE) AND "
             "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SHSE'::text)) = 'array'::text) IS TRUE) AND "
-            "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SZSE'::text)) = 'array'::text) IS TRUE))) NOT VALID",
+            "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SZSE'::text)) = 'array'::text) IS TRUE) AND "
+            "(((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
+            "(((approval #>> '{calendar_approval_sha256,SZSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
+            "((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) IS DISTINCT FROM "
+            "(approval #>> '{calendar_approval_sha256,SZSE,0}'::text[])))) NOT VALID",
     }, validated=False):
         raise EvidenceError("live catalog schema does not require independent approvals for new admissions")
 
