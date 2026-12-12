@@ -238,6 +238,24 @@ def _has_price_band_handler(archive: tarfile.TarFile) -> bool:
     return any(isinstance(node, ast.FunctionDef) and node.name == attribute for node in _module_body(archive, module_path))
 
 
+def _has_required_stock_source_approval(archive: tarfile.TarFile) -> bool:
+    root = "MarketHub/scripts/maintenance"
+    controller = f"{root}/run_stock_backfill_pair.py"
+    if controller not in archive.getnames():
+        return True
+    requires_approval = any(
+        isinstance(node, ast.ImportFrom) and node.module == "backfill_source_approval"
+        for node in _module_body(archive, controller)
+    )
+    if not requires_approval:
+        return True
+    approval = f"{root}/backfill_source_approval.py"
+    if approval not in archive.getnames():
+        return False
+    functions = {node.name for node in _module_body(archive, approval) if isinstance(node, ast.FunctionDef)}
+    return {"includes_approved_day", "review_source_approval", "require_approved_stock_scope"} <= functions
+
+
 def check_stock_backfill_dependencies(archive: tarfile.TarFile) -> None:
     """Check that required stock-backfill definitions are present in an open archive."""
     missing = []
@@ -245,6 +263,8 @@ def check_stock_backfill_dependencies(archive: tarfile.TarFile) -> None:
         missing.append("QuoteMux capture maintenance lock")
     if not _has_price_band_handler(archive):
         missing.append("a_stock_data price-band snapshot handler")
+    if not _has_required_stock_source_approval(archive):
+        missing.append("MarketHub dated stock backfill source approval")
     if missing:
         raise ValueError(f"stock backfill dependencies missing: {', '.join(missing)}")
 
