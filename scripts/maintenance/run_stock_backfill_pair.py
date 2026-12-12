@@ -542,7 +542,7 @@ def _inspect_facts(
 
     items, source = backfill_file_rows(days, trade_date, stage, markets)
     by_code = require_complete_rows(
-        trade_date=trade_date, expected_codes=markets, items=items, required_fields=fields, label=stage,
+        trade_date=trade_date, expected_markets=markets, items=items, required_fields=fields, label=stage,
     )
     expected = {(market, code): by_code[code] for code, market in markets.items()}
     table = f"stock_{stage}_daily"
