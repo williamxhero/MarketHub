@@ -20,11 +20,13 @@ from pathlib import Path
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import psycopg
+from quotemux.stock_scope import stock_in_scope, stock_market_condition
 
 
 CAPABILITY = "stocks.quotes.intraday"
 DATASET = "stock_bar_1m"
 RETRYABLE_GAPS = {"pending", "retrying", "provider_empty", "system_failed"}
+REPAIR_MARKETS = ("SHSE", "SZSE")
 
 
 def maintenance_runtime_root() -> Path:
@@ -152,20 +154,22 @@ def db_connection() -> psycopg.Connection:
 
 
 def unresolved_gaps() -> list[dict]:
-    """Read the full durable queue; the API's 5000-row page is not exhaustive."""
+    """Read the full Shanghai and Shenzhen queue instead of the API's 5000-row page."""
     with db_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute("set transaction read only")
             cursor.execute(
-                """select market, btrim(code), trade_date::text, status
-                   from market_data_capture_gaps
+                f"""select market, btrim(code), trade_date::text, status
+                   from market_data_capture_gaps gap
                    where capability_id = %s and status not in ('resolved', 'ineligible_suspended')
+                     and {stock_market_condition('gap')}
                    order by trade_date desc, market, code""",
                 (CAPABILITY,),
             )
             return [
                 {"market": market, "code": code, "trade_date": trade_date, "status": status}
                 for market, code, trade_date, status in cursor.fetchall()
+                if _repair_stock(code, market)
             ]
 
 
@@ -174,13 +178,21 @@ def batch_statuses(trade_date: str, codes: list[str]) -> dict[str, str]:
         with connection.cursor() as cursor:
             cursor.execute("set transaction read only")
             cursor.execute(
-                """select market, btrim(code), status
-                   from market_data_capture_gaps
+                f"""select market, btrim(code), status
+                   from market_data_capture_gaps gap
                    where capability_id = %s and trade_date = %s::date
-                     and code = any(%s)""",
+                     and code = any(%s) and {stock_market_condition('gap')}""",
                 (CAPABILITY, trade_date, codes),
             )
-            return {f"{trade_date}|{market}|{code}": status for market, code, status in cursor.fetchall()}
+            return {
+                f"{trade_date}|{market}|{code}": status
+                for market, code, status in cursor.fetchall()
+                if _repair_stock(code, market)
+            }
+
+
+def _repair_stock(code: object, market: object) -> bool:
+    return market in REPAIR_MARKETS and stock_in_scope(code, market)
 
 
 def gap_key(gap: dict) -> str:
@@ -198,7 +210,7 @@ def select_batch(gaps: list[dict], run_attempts: dict[str, int], size: int) -> l
     """
     eligible = [
         gap for gap in gaps
-        if gap.get("status") in RETRYABLE_GAPS
+        if _repair_stock(gap.get("code"), gap.get("market")) and gap.get("status") in RETRYABLE_GAPS
         and run_attempts.get(gap_key(gap), 0) < 2
     ]
     if not eligible:
@@ -207,8 +219,8 @@ def select_batch(gaps: list[dict], run_attempts: dict[str, int], size: int) -> l
     return [gap for gap in eligible if str(gap["trade_date"]) == target_date][:size]
 
 
-def validate_batch(batch: dict) -> None:
-    # Never clear a partial or empty key list via a vacuous readback.
+def validate_batch(batch: dict, *, historical: bool = False) -> None:
+    # Historical identities are retained verbatim even when their market is now excluded.
     day, codes, markets = batch["trade_date"], batch["codes"], batch["markets"]
     if (
         datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day
@@ -216,10 +228,41 @@ def validate_batch(batch: dict) -> None:
         or len(set(codes)) != len(codes)
         or not all(isinstance(c, str) and len(c) == 6 and c.isascii() and c.isdigit() for c in codes)
         or not isinstance(markets, list) or len(markets) != len(codes)
-        or any(m not in {"SHSE", "SZSE", "BJSE"} for m in markets)
+        or any(m not in (*REPAIR_MARKETS, "BJSE") for m in markets)
         or batch["keys"] != [f"{day}|{m}|{c}" for m, c in zip(markets, codes)]
+        or (not historical and any(not _repair_stock(c, m) for m, c in zip(markets, codes)))
     ):
         raise ValueError("invalid stock minute repair batch identity")
+
+
+def reconcile_pending(state_path: Path, events_path: Path, state: dict) -> bool:
+    pending = state["unconfirmed_batch"]
+    validate_batch(pending, historical=True)
+    in_scope: list[tuple[str, str]] = []
+    excluded: list[str] = []
+    for code, market, key in zip(pending["codes"], pending["markets"], pending["keys"]):
+        if _repair_stock(code, market):
+            in_scope.append((code, key))
+        else:
+            excluded.append(key)
+
+    if in_scope:
+        statuses = batch_statuses(pending["trade_date"], [code for code, _ in in_scope])
+        if any(statuses.get(key) != "resolved" for _, key in in_scope):
+            return False
+    if excluded:
+        record_event(events_path, {
+            "status": "reconciled_in_scope" if in_scope else "excluded_from_repair_scope",
+            "prior_batch": pending,
+            "reconciled_keys": [key for _, key in in_scope],
+            "excluded_keys": excluded,
+            "verified_by_result": False,
+        })
+    else:
+        record_event(events_path, {**pending, "status": "reconciled_by_gap_readback", "verified_by_result": False})
+    del state["unconfirmed_batch"]
+    save_state(state_path, state)
+    return True
 
 
 def validate_receipt(result: dict, scope: dict) -> None:
@@ -313,16 +356,9 @@ def main() -> int:
         state = json.loads(state_path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields, parse_constant=_invalid_number)
     except FileNotFoundError:
         state = {"started_at": datetime.now(timezone.utc).isoformat(), "attempts": {}, "total_batches": 0}
-    if "unconfirmed_batch" in state:
-        pending = state["unconfirmed_batch"]
-        validate_batch(pending)
-        statuses = batch_statuses(pending["trade_date"], pending["codes"])
-        if not all(statuses.get(key) == "resolved" for key in pending["keys"]):
-            print("deferred: prior stock minute repair remains unconfirmed; reconcile before resubmitting", file=sys.stderr)
-            return 2
-        record_event(events_path, {**pending, "status": "reconciled_by_gap_readback", "verified_by_result": False})
-        del state["unconfirmed_batch"]
-        save_state(state_path, state)
+    if "unconfirmed_batch" in state and not reconcile_pending(state_path, events_path, state):
+        print("deferred: prior stock minute repair remains unconfirmed; reconcile before resubmitting", file=sys.stderr)
+        return 2
     attempts = state.setdefault("attempts", {})  # lifetime audit, not a permanent retry ban
     run_attempts: dict[str, int] = {}
     start_health = request_json(args.api_url, "/api/health")
