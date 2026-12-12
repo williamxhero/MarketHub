@@ -106,9 +106,7 @@ def _state_path(value: str) -> Path:
     return Path(os.environ["MARKETHUB_DATA_ROOT"]) / "backfill_state" / "stock_money_flow.json"
 
 
-def _ensure_table() -> None:
-    from quotemux.infra.db.client import execute_sql
-
+def _ensure_table(cursor=None) -> None:
     statements = (
         """
         create table if not exists fact.stock_money_flow_daily (
@@ -127,9 +125,15 @@ def _ensure_table() -> None:
         "create index if not exists stock_money_flow_daily_date_idx on fact.stock_money_flow_daily (trade_date)",
         "alter table fact.stock_money_flow_daily add column if not exists active_buy_amount double precision",
     )
+    if cursor is None:
+        from quotemux.infra.db.client import execute_sql
+
+        for statement in statements:
+            if not execute_sql(statement, ()):
+                raise RuntimeError("创建资金流事实表失败")
+        return
     for statement in statements:
-        if not execute_sql(statement, ()):
-            raise RuntimeError("创建资金流事实表失败")
+        cursor.execute(statement)
 
 
 def _resolve_source_handlers(source_package_id: str) -> tuple[object, Callable[..., object]]:
@@ -227,7 +231,6 @@ def _write_fact_rows(
     trade_date: str, markets: dict[str, str], by_code: dict[str, dict], statement: str, rows: list[tuple],
     fact_digests: dict[str, str] | None,
 ) -> None:
-    from backfill_source_approval import APPROVED_DAY
     from quotemux.infra.db.client import _acquire_connection, _release_connection
     from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 
@@ -237,33 +240,42 @@ def _write_fact_rows(
             # Reads after lock acquisition must see commits made while waiting.
             cursor.execute("set transaction isolation level read committed")
             acquire_stock_fact_publication_lock(cursor)
-            if active_stock_universe(trade_date, cursor=cursor) != markets:
-                raise RuntimeError(f"资金流写入时日线股票池已变化: trade_date={trade_date}")
-            require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily", cursor=cursor)
-            cursor.execute(
-                "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date", (trade_date,),
-            )
-            if cursor.fetchone() is not None:
-                _check_reviewed_turnover(cursor, trade_date, markets, by_code)
-            else:
-                if trade_date == APPROVED_DAY:
-                    raise RuntimeError("formal stock finance backfill lost committed dated quote coverage")
-                # Only now is the worker's review status known. Unreviewed files
-                # retain the original mixed int/float comparison from preflight.
-                for code, row in by_code.items():
-                    if isinstance(row, FileMoneyFlowRow):
-                        require_money_flow_relationships(trade_date, code, row)
-            paired = bool(os.getenv(WORKER_RUN_ID_ENV))
-            if paired:
-                # Prevent concurrent writes that do not use the advisory lock.
-                cursor.execute("lock table fact.stock_money_flow_daily in share row exclusive mode")
-            cursor.executemany(statement, rows)
-            if fact_digests is not None:
-                fact_digests[trade_date] = stock_money_flow_fact_digest(trade_date, markets, cursor=cursor)
-            elif paired:
-                read_exact_stock_money_flow_facts(trade_date, markets, cursor=cursor)
+            _write_fact_rows_with_cursor(cursor, trade_date, markets, by_code, statement, rows, fact_digests,
+                                         paired=bool(os.getenv(WORKER_RUN_ID_ENV)))
     finally:
         _release_connection(connection)
+
+
+def _write_fact_rows_with_cursor(
+    cursor, trade_date: str, markets: dict[str, str], by_code: dict[str, dict], statement: str, rows: list[tuple],
+    fact_digests: dict[str, str] | None, *, paired: bool,
+) -> None:
+    from backfill_source_approval import APPROVED_DAY
+
+    if active_stock_universe(trade_date, cursor=cursor) != markets:
+        raise RuntimeError(f"资金流写入时日线股票池已变化: trade_date={trade_date}")
+    require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily", cursor=cursor)
+    cursor.execute(
+        "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date", (trade_date,),
+    )
+    if cursor.fetchone() is not None:
+        _check_reviewed_turnover(cursor, trade_date, markets, by_code)
+    else:
+        if trade_date == APPROVED_DAY:
+            raise RuntimeError("formal stock finance backfill lost committed dated quote coverage")
+        # Only now is the worker's review status known. Unreviewed files
+        # retain the original mixed int/float comparison from preflight.
+        for code, row in by_code.items():
+            if isinstance(row, FileMoneyFlowRow):
+                require_money_flow_relationships(trade_date, code, row)
+    if paired:
+        # Prevent concurrent writes that do not use the advisory lock.
+        cursor.execute("lock table fact.stock_money_flow_daily in share row exclusive mode")
+    cursor.executemany(statement, rows)
+    if fact_digests is not None:
+        fact_digests[trade_date] = stock_money_flow_fact_digest(trade_date, markets, cursor=cursor)
+    elif paired:
+        read_exact_stock_money_flow_facts(trade_date, markets, cursor=cursor)
 
 
 def validate_money_flow_rows(
@@ -292,6 +304,7 @@ def validate_money_flow_rows(
 def _write_rows(
     trade_date: str, markets: dict[str, str], items: list[dict[str, object]], *, source: str,
     fact_digests: dict[str, str] | None = None,
+    cursor=None,
 ) -> int:
     by_code = validate_money_flow_rows(trade_date, markets, items)
     rows = [
@@ -313,7 +326,10 @@ def _write_rows(
             source = excluded.source,
             loaded_at = now()
     """
-    _write_fact_rows(trade_date, markets, by_code, statement, rows, fact_digests)
+    if cursor is None:
+        _write_fact_rows(trade_date, markets, by_code, statement, rows, fact_digests)
+    else:
+        _write_fact_rows_with_cursor(cursor, trade_date, markets, by_code, statement, rows, fact_digests, paired=True)
     return len(rows)
 
 

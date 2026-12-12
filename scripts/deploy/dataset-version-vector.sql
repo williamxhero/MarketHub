@@ -133,6 +133,19 @@ create table if not exists audit.stock_daily_reviewed_fact_identity (
     recorded_at_utc timestamptz not null default clock_timestamp()
 );
 
+create table if not exists audit.stock_daily_financial_review (
+    trade_date date primary key references audit.stock_daily_recovery_scope (trade_date),
+    batch_identity_sha256 text not null unique check (batch_identity_sha256 ~ '^[0-9a-f]{64}$'),
+    source_approval_sha256 text not null check (source_approval_sha256 ~ '^[0-9a-f]{64}$'),
+    input_sha256 text not null check (input_sha256 ~ '^[0-9a-f]{64}$'),
+    stock_universe_sha256 text not null check (stock_universe_sha256 ~ '^[0-9a-f]{64}$'),
+    fact_rehearsal_sha256 text not null check (fact_rehearsal_sha256 ~ '^[0-9a-f]{64}$'),
+    quote_values_sha256 text not null check (quote_values_sha256 ~ '^[0-9a-f]{64}$'),
+    money_flow_sha256 text not null check (money_flow_sha256 ~ '^[0-9a-f]{64}$'),
+    market_indicators_sha256 text not null check (market_indicators_sha256 ~ '^[0-9a-f]{64}$'),
+    recorded_at_utc timestamptz not null default clock_timestamp()
+);
+
 -- Binary64 encodings keep the recovered values independent of text formatting.
 -- Loaded timestamps are metadata and do not change the reviewed quote values.
 create or replace function audit.stock_daily_recovery_value_sha256(reviewed_day date)
@@ -250,6 +263,7 @@ values
     ('stock_research_daily','fact','stock_listing_board_history','query_read_v3'),
     ('stock_research_daily','fact','stock_market_indicators_daily','query_read_v3'),
     ('stock_research_daily','fact','stock_money_flow_daily','query_read_v3'),
+    ('stock_research_daily','audit','stock_daily_financial_review','query_read_v3'),
     ('stock_research_daily','fact','stock_price_band_daily','query_read_v3')
 on conflict (dataset_id,source_schema,source_table) do update set managed_by=excluded.managed_by;
 
@@ -346,6 +360,7 @@ begin
         foreach target in array array[
             to_regclass('audit.stock_daily_recovery_scope'),
             to_regclass('audit.stock_daily_reviewed_fact_identity'),
+            to_regclass('audit.stock_daily_financial_review'),
             to_regclass('ref.stock_code_migration')
         ] loop
             if target is not null and not exists (

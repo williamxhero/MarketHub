@@ -60,6 +60,7 @@ from backfill_source_approval import (
 
 FILE_RECEIPT_VERSION = 5
 RECEIPT_VERSION = 7
+ATOMIC_RECEIPT_VERSION = 8
 BATCH_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 LOCK_BUSY_RESPONSE = b"shared-lock-busy\n"
 CHECKPOINT_RESPONSE = re.compile(rb"checkpoint-sha256 ([0-9a-f]{64})\n")
@@ -99,6 +100,8 @@ class BatchProgress(NamedTuple):
     funded_scope: dict[str, str]
     funded_money_flow_fact_digests: dict[str, str]
     source_approval_sha256: str | None = None
+    receipt_version: int | None = None
+    financial_review: dict[str, str] | None = None
 
 
 def _date(value: str) -> str:
@@ -109,6 +112,10 @@ def _date(value: str) -> str:
     except ValueError as exc:
         raise argparse.ArgumentTypeError("invalid calendar date") from exc
     return value
+
+
+def _batch_identity_sha256(identity: dict[str, str]) -> str:
+    return sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def _arguments() -> argparse.Namespace:
@@ -238,7 +245,7 @@ def _read_receipt(
     if (
         not isinstance(value, dict)
         or type(value.get("version")) is not int
-        or value["version"] not in (1, 2, 3, 4, 5, 6, RECEIPT_VERSION)
+        or value["version"] not in (1, 2, 3, 4, 5, 6, RECEIPT_VERSION, ATOMIC_RECEIPT_VERSION)
     ):
         raise ValueError(f"unsupported batch receipt: {path}")
     version = value["version"]
@@ -255,6 +262,8 @@ def _read_receipt(
                     or any(type(item) is not int or item <= 0 for item in dispatch)):
                 raise ValueError(f"file-backed batch intent is missing its dispatch identity: {path}")
             fields.update(("file_input_worker_run_id", "file_input_dispatch"))
+    elif version == ATOMIC_RECEIPT_VERSION:
+        fields.update(("money_flow_scope", "financial_review"))
     elif version in (6, RECEIPT_VERSION):
         fields.update(("money_flow_scope", "source_packages"))
         if version == RECEIPT_VERSION:
@@ -285,7 +294,7 @@ def _read_receipt(
         raise ValueError(f"invalid batch receipt identity: {path}")
     approval_pin = stored_identity.get("source_approval_sha256")
     if "source_approval_sha256" in stored_identity:
-        if (version != FILE_RECEIPT_VERSION or not isinstance(approval_pin, str)
+        if (version not in (FILE_RECEIPT_VERSION, ATOMIC_RECEIPT_VERSION) or not isinstance(approval_pin, str)
                 or re.fullmatch(r"[0-9a-f]{64}", approval_pin) is None
                 or stored_identity.get("market_scope") != MARKET_SCOPE
                 or stored_identity.get("start_date") != APPROVED_DAY or stored_identity.get("end_date") != APPROVED_DAY
@@ -298,6 +307,19 @@ def _read_receipt(
         prior = {key: item for key, item in identity.items() if key != "market_scope"}
         if stored_identity != prior:
             raise ValueError(f"different batch identity in receipt: {path}")
+    if version == ATOMIC_RECEIPT_VERSION:
+        from atomic_stock_finance import FINANCIAL_REVIEW_FIELDS
+
+        review = value["financial_review"]
+        if (phase != STAGES[-1].success or legacy_scope or approval_pin is None
+                or not isinstance(review, dict) or set(review) != set(FINANCIAL_REVIEW_FIELDS)
+                or any(not isinstance(pin, str) or re.fullmatch(r"[0-9a-f]{64}", pin) is None for pin in review.values())
+                or review["batch_identity_sha256"] != _batch_identity_sha256(value["identity"])
+                or review["source_approval_sha256"] != approval_pin
+                or review["input_sha256"] != identity.get("input_sha256")
+                or value["money_flow_scope"] != {APPROVED_DAY: review["stock_universe_sha256"]}):
+            raise ValueError(f"invalid atomic financial review in batch receipt: {path}")
+        return BatchProgress(phase, value["money_flow_scope"], {}, approval_pin, version, review)
     if version == 1 and phase != PENDING:
         raise ValueError(f"receipt predates fresh worker-state validation; reconcile it: {path}")
     if version == 6 and phase in FUNDED_PHASES:
@@ -305,13 +327,13 @@ def _read_receipt(
     if version <= 4:
         if phase in FUNDED_PHASES:
             raise ValueError(f"legacy receipt has unverified stock universes; reconcile it: {path}")
-        return BatchProgress(phase, {}, {}, approval_pin)
+        return BatchProgress(phase, {}, {}, approval_pin, version)
     scope = value["money_flow_scope"]
     fact_digests = value.get("money_flow_fact_digests", {})
     if phase not in FUNDED_PHASES:
         if scope != {} or fact_digests != {}:
             raise ValueError(f"unexpected money-flow evidence in batch receipt: {path}")
-        return BatchProgress(phase, {}, {}, approval_pin)
+        return BatchProgress(phase, {}, {}, approval_pin, version)
     if not isinstance(scope, dict):
         raise ValueError(f"invalid money-flow scope in batch receipt: {path}")
     dates = validate_completed_trade_dates(list(scope), identity["start_date"], identity["end_date"], path)
@@ -332,7 +354,7 @@ def _read_receipt(
                     raise ValueError(
                         f"legacy batch stock scope differs from SHSE/SZSE; reconcile it: {path}"
                     )
-    return BatchProgress(phase, scope, fact_digests, approval_pin)
+    return BatchProgress(phase, scope, fact_digests, approval_pin, version)
 
 
 def _save_receipt(
@@ -359,6 +381,10 @@ def _save_receipt(
         status = os.fstat(fd)
         value["file_input_worker_run_id"] = worker_run_id
         value["file_input_dispatch"] = [status.st_dev, status.st_ino]
+    return _write_receipt(directory_fd, path, value)
+
+
+def _write_receipt(directory_fd: int, path: Path, value: dict) -> str:
     data = (json.dumps(value, indent=2) + "\n").encode("ascii")
     pending = f".{path.stem}-{uuid4().hex}.tmp"
     descriptor = os.open(
@@ -605,6 +631,16 @@ def _inspect_facts(
     }
 
 
+def _database_options() -> dict[str, str]:
+    db_keys = {
+        "host": "HOST", "port": "PORT", "dbname": "NAME", "user": "USER", "password": "PASSWORD",
+    }
+    db = {key: os.getenv(f"MARKETHUB_DB_{suffix}", "") for key, suffix in db_keys.items()}
+    if any(not value for value in db.values()):
+        raise ValueError("stock backfill requires the configured MarketHub database connection")
+    return db
+
+
 @contextmanager
 def _read_only_snapshot():
     import psycopg
@@ -612,18 +648,9 @@ def _read_only_snapshot():
     from psycopg.rows import dict_row
 
     _bootstrap_env()
-    db_keys = {
-        "host": "HOST", "port": "PORT", "dbname": "NAME", "user": "USER", "password": "PASSWORD",
-    }
-    db = {key: os.getenv(f"MARKETHUB_DB_{suffix}") for key, suffix in db_keys.items()}
-    if any(not value for value in db.values()):
-        raise ValueError(
-            "batch inspection requires the configured MarketHub database connection"
-        )
-
     try:
         with (
-            psycopg.connect(**db, connect_timeout=10, row_factory=dict_row) as connection,
+            psycopg.connect(**_database_options(), connect_timeout=10, row_factory=dict_row) as connection,
             connection.cursor() as cursor,
         ):
             cursor.execute("set transaction isolation level repeatable read read only")
@@ -647,8 +674,16 @@ def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days
     from backfill_stock_money_flow import REQUIRED_FIELDS
 
     results = {}
+    matches_database = None
     indicators = REQUIRED_BASIC_FIELDS + REQUIRED_MARKET_VALUE_FIELDS + REQUIRED_VALUATION_FIELDS
     with _read_only_snapshot() as cursor:
+        if progress.financial_review is not None:
+            from atomic_stock_finance import read_current_finance_review
+
+            try:
+                matches_database = read_current_finance_review(cursor) == progress.financial_review
+            except RuntimeError:
+                matches_database = False
         for trade_date in sorted(days):
             markets = active_stock_universe(trade_date, cursor=cursor)
             results[trade_date] = {
@@ -671,6 +706,9 @@ def _inspect_batch(directory_fd: int, path: Path, identity: dict[str, str], days
     }
     if progress.source_approval_sha256 is not None:
         result["source_approval_sha256"] = progress.source_approval_sha256
+    if progress.financial_review is not None:
+        result["financial_review"] = progress.financial_review
+        result["matches_database_financial_review"] = matches_database
     print(json.dumps(result, sort_keys=True))
     return 0
 
@@ -715,7 +753,7 @@ def _check_input_stage(
 
 
 def _check_input(
-    identity: dict[str, str], days: dict, *, approved_roster: str | None = None, display: bool = True,
+    identity: dict[str, str], days: dict, *, approved_roster: str | None = None,
 ) -> int:
     results = {}
     with _read_only_snapshot() as cursor:
@@ -765,14 +803,13 @@ def _check_input(
     if approved_roster is not None:
         result["source_approval_sha256"] = identity["source_approval_sha256"]
         result["approved_stock_universe_sha256"] = approved_roster
-    if display or not valid:
-        print(json.dumps(result, sort_keys=True))
+    print(json.dumps(result, sort_keys=True))
     return 0 if valid else 1
 
 
 def _with_batch_lock(
     directory_fd: int, path: Path, identity: dict[str, str], environment: dict[str, str], *,
-    inspect_days: dict | None = None,
+    inspect_days: dict | None = None, approved_days: dict | None = None, approved_roster: str | None = None,
 ) -> int:
     inspecting = inspect_days is not None
     flags = FILE_READ_FLAGS if inspecting else os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -799,10 +836,72 @@ def _with_batch_lock(
             return 75
         if inspecting:
             return _inspect_batch(directory_fd, path, identity, inspect_days)
+        if approved_days is not None:
+            return _run_approved_batch(directory_fd, path, identity, approved_days, approved_roster)
         return _run_batch(directory_fd, path, identity, environment)
     finally:
         os.close(descriptor)
 
+
+
+def _run_approved_batch(
+    directory_fd: int, path: Path, identity: dict[str, str], days: dict, approved_roster: str | None,
+) -> int:
+    import psycopg
+    from atomic_stock_finance import apply_approved_finance
+    from psycopg.rows import dict_row
+
+    progress = _read_receipt(directory_fd, path, identity)
+    if progress.receipt_version is not None and progress.receipt_version != ATOMIC_RECEIPT_VERSION:
+        raise ValueError(f"legacy financial batch receipt requires read-only reconciliation: {path}")
+    if approved_roster is None:
+        raise ValueError("approved financial backfill requires its reviewed stock universe")
+
+    lock = Path(identity["maintenance_lock"])
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("stock-bar maintenance lock must be a regular file")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("stock-bar maintenance writer already active", file=sys.stderr)
+            return 75
+        try:
+            with psycopg.connect(**_database_options(), connect_timeout=10, row_factory=dict_row) as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("set local lock_timeout = '10s'")
+                    cursor.execute("set local statement_timeout = '60s'")
+                    review = apply_approved_finance(
+                        cursor, days, batch_identity_sha256=_batch_identity_sha256(identity),
+                        source_approval_sha256=identity["source_approval_sha256"],
+                        input_sha256=identity["input_sha256"], stock_universe_sha256=approved_roster,
+                        expected_receipt=progress.financial_review,
+                    )
+        except psycopg.Error as exc:
+            raise RuntimeError(f"atomic stock financial backfill could not commit: {exc.diag.message_primary}") from exc
+
+        if progress.financial_review is None:
+            try:
+                _write_receipt(directory_fd, path, {
+                    "version": ATOMIC_RECEIPT_VERSION,
+                    "identity": identity,
+                    "phase": STAGES[-1].success,
+                    "exit_code": 0,
+                    "money_flow_scope": {APPROVED_DAY: approved_roster},
+                    "financial_review": review,
+                })
+            except OSError as exc:
+                raise RuntimeError(
+                    f"financial facts are committed; retry the same batch to restore its file receipt: {exc}"
+                ) from exc
+            print(f"Batch complete: {path}", flush=True)
+        else:
+            print(f"Batch already complete: {path}", flush=True)
+        return 0
+    finally:
+        os.close(descriptor)
 
 
 def main() -> int:
@@ -874,13 +973,13 @@ def main() -> int:
         if has_approval and (not exact_target or args.input_bundle is None):
             raise ValueError(f"stock financial source approval applies only to a pinned {APPROVED_DAY} one-day bundle")
         days = None
+        approved_roster = None
         if args.input_bundle is not None:
             input_path = _file_path(args.input_bundle, resolve_leaf=False)
             if any(_overlap(input_path, path) for path in (directory, lock, money, indicators)):
                 raise ValueError("stock backfill input must be distinct from the lock, receipt and worker state")
             days = read_backfill_file(input_path, args.input_sha256, args.start_date, args.end_date)
             identity["input_sha256"] = args.input_sha256
-            approved_roster = None
             if has_approval:
                 approval_path = _file_path(args.source_approval, resolve_leaf=False)
                 raw_directory = Path(args.source_raw_directory)
@@ -893,13 +992,8 @@ def main() -> int:
                     approval_path, args.source_approval_sha256, raw_directory, args.input_sha256, days,
                 )
                 identity["source_approval_sha256"] = args.source_approval_sha256
-                environment[APPROVAL_PATH_ENV] = str(approval_path)
-                environment[APPROVAL_PIN_ENV] = args.source_approval_sha256
-                environment[APPROVAL_RAW_ENV] = str(raw_directory)
             if args.check_input:
                 return _check_input(identity, days, approved_roster=approved_roster)
-            if approved_roster is not None and _check_input(identity, days, approved_roster=approved_roster, display=False):
-                return 1
             environment[FILE_INPUT_ENV] = str(input_path)
             environment[FILE_INPUT_SHA256_ENV] = args.input_sha256
         else:
@@ -915,7 +1009,12 @@ def main() -> int:
             })
         with _receipt_directory(root, create=not args.inspect) as directory_fd:
             path = directory / f"{args.batch_id}.json"
-            return _with_batch_lock(directory_fd, path, identity, environment, inspect_days=days if args.inspect else None)
+            return _with_batch_lock(
+                directory_fd, path, identity, environment,
+                inspect_days=days if args.inspect else None,
+                approved_days=days if approved_roster is not None else None,
+                approved_roster=approved_roster,
+            )
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"Stock backfill batch: {exc}", file=sys.stderr)
         return 1

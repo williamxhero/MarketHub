@@ -158,6 +158,7 @@ def _write_default_environment(env_path: Path) -> None:
 
 
 BACKFILL_SCRIPTS = (
+    "atomic_stock_finance.py",
     "backfill_contracts.py",
     "backfill_source_approval.py",
     "backfill_stock_money_flow.py",

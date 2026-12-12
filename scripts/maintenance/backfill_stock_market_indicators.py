@@ -101,9 +101,7 @@ def _resolve_source_handlers(
 def _validate_resolved_source(resolved_source) -> None:
     validate_source_handlers(resolved_source[0], resolved_source[1], 5)
 
-def _ensure_table() -> None:
-    from quotemux.infra.db.client import execute_sql
-
+def _ensure_table(cursor=None) -> None:
     statements = (
         """
         create table if not exists fact.stock_market_indicators_daily (
@@ -131,9 +129,15 @@ def _ensure_table() -> None:
         "alter table fact.stock_market_indicators_daily add column if not exists total_share double precision",
         "alter table fact.stock_market_indicators_daily add column if not exists total_mv double precision",
     )
+    if cursor is None:
+        from quotemux.infra.db.client import execute_sql
+
+        for statement in statements:
+            if not execute_sql(statement, ()):
+                raise RuntimeError("创建流通市值和换手率事实表失败")
+        return
     for statement in statements:
-        if not execute_sql(statement, ()):
-            raise RuntimeError("创建流通市值和换手率事实表失败")
+        cursor.execute(statement)
 
 
 def prepare_indicator_rows(
@@ -204,6 +208,7 @@ def _write_rows(
     source: str,
     funded_file: tuple[list[dict[str, object]], str] | None = None,
     funded_money_flow_digest: str | None = None,
+    cursor=None,
 ) -> int:
     rows = prepare_indicator_rows(
         trade_date, markets, basic_items, valuation_items, market_value_items, source=source,
@@ -223,7 +228,10 @@ def _write_rows(
             source = excluded.source,
             loaded_at = now()
         """
-    _write_fact_rows(trade_date, markets, statement, rows, funded_file, funded_money_flow_digest)
+    if cursor is None:
+        _write_fact_rows(trade_date, markets, statement, rows, funded_file, funded_money_flow_digest)
+    else:
+        _write_fact_rows_with_cursor(cursor, trade_date, markets, statement, rows, funded_file, funded_money_flow_digest)
     return len(rows)
 
 
@@ -232,7 +240,6 @@ def _write_fact_rows(
     funded_file: tuple[list[dict[str, object]], str] | None,
     funded_money_flow_digest: str | None,
 ) -> None:
-    from backfill_source_approval import APPROVED_DAY
     from quotemux.infra.db.client import _acquire_connection, _release_connection
     from quotemux.infra.db.locks import acquire_stock_fact_publication_lock
 
@@ -242,36 +249,45 @@ def _write_fact_rows(
             # Reads after lock acquisition must see commits made while waiting.
             cursor.execute("set transaction isolation level read committed")
             acquire_stock_fact_publication_lock(cursor)
-            if active_stock_universe(trade_date, cursor=cursor) != markets:
-                raise RuntimeError(f"市场指标写入时日线股票池已变化: trade_date={trade_date}")
-            require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily", cursor=cursor)
-            cursor.execute(
-                "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
-                (trade_date,),
-            )
-            # The daily amount may have changed since the funding transaction.
-            # Check the locked funding rows against the same quotes as the indicators.
-            reviewed_quotes = None
-            if cursor.fetchone() is not None:
-                reviewed_quotes = _check_reviewed_quote_values(cursor, trade_date, rows)
-            elif trade_date == APPROVED_DAY:
-                raise RuntimeError("formal stock finance backfill lost committed dated quote coverage")
-            if funded_file is not None:
-                require_recorded_file_money_flow(
-                    trade_date, markets, *funded_file, cursor=cursor, reviewed_quotes=reviewed_quotes,
-                )
-            if funded_money_flow_digest is not None:
-                actual_digest = stock_money_flow_fact_digest(
-                    trade_date, markets, cursor=cursor, reviewed_quotes=reviewed_quotes,
-                )
-                if actual_digest != funded_money_flow_digest:
-                    raise RuntimeError(f"配对资金流事实在指标写入前发生变化: trade_date={trade_date}")
-            if funded_file is not None:
-                # Preserve the original JSON-to-double binding after the optional exact check.
-                rows = [tuple(float(value) if isinstance(value, FileFloat) else value for value in row) for row in rows]
-            cursor.executemany(statement, rows)
+            _write_fact_rows_with_cursor(cursor, trade_date, markets, statement, rows, funded_file, funded_money_flow_digest)
     finally:
         _release_connection(connection)
+
+
+def _write_fact_rows_with_cursor(
+    cursor, trade_date: str, markets: dict[str, str], statement: str, rows: list[tuple],
+    funded_file: tuple[list[dict[str, object]], str] | None, funded_money_flow_digest: str | None,
+) -> None:
+    from backfill_source_approval import APPROVED_DAY
+
+    if active_stock_universe(trade_date, cursor=cursor) != markets:
+        raise RuntimeError(f"市场指标写入时日线股票池已变化: trade_date={trade_date}")
+    require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily", cursor=cursor)
+    cursor.execute(
+        "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
+        (trade_date,),
+    )
+    # The daily amount may have changed since the funding transaction.
+    # Check the locked funding rows against the same quotes as the indicators.
+    reviewed_quotes = None
+    if cursor.fetchone() is not None:
+        reviewed_quotes = _check_reviewed_quote_values(cursor, trade_date, rows)
+    elif trade_date == APPROVED_DAY:
+        raise RuntimeError("formal stock finance backfill lost committed dated quote coverage")
+    if funded_file is not None:
+        require_recorded_file_money_flow(
+            trade_date, markets, *funded_file, cursor=cursor, reviewed_quotes=reviewed_quotes,
+        )
+    if funded_money_flow_digest is not None:
+        actual_digest = stock_money_flow_fact_digest(
+            trade_date, markets, cursor=cursor, reviewed_quotes=reviewed_quotes,
+        )
+        if actual_digest != funded_money_flow_digest:
+            raise RuntimeError(f"配对资金流事实在指标写入前发生变化: trade_date={trade_date}")
+    if funded_file is not None:
+        # Preserve the original JSON-to-double binding after the optional exact check.
+        rows = [tuple(float(value) if isinstance(value, FileFloat) else value for value in row) for row in rows]
+    cursor.executemany(statement, rows)
 
 
 def _file_decimal(value: FileFloat) -> Decimal:
