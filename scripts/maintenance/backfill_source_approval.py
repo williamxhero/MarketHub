@@ -325,6 +325,9 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
         date_field_at_location = False
     if not isinstance(record, dict) or not _code_matches(record.get(spec["code_field"]), code, market):
         raise ValueError("stock backfill original record has a different security code")
+    for column in CODE_COLUMNS & record.keys():
+        if _populated(record[column]) and not _code_matches(record[column], code, market):
+            raise ValueError("stock backfill original record has a different security code")
     market_column = spec.get("market_field")
     if market_column is not None and not _market_matches(record.get(market_column), market):
         raise ValueError("stock backfill original record market differs from the stock")
