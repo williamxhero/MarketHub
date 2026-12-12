@@ -12,8 +12,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from preflight import (
-    ScopeError, add_evidence_arguments, check_quote_values, compare_keys, prepare_recovery,
-    real_value, require, rows_by_key,
+    MARKET_PREFIXES, ScopeError, add_evidence_arguments, check_quote_values, compare_keys,
+    prepare_recovery, real_value, require, rows_by_key, scoped_rows,
 )
 from quotemux.infra.common import stock_market_name
 from quotemux.infra.db import config
@@ -35,7 +35,7 @@ ACTIVE_SQL = """
           and h.suspend_start_date <= %(day)s and h.suspend_end_date >= %(day)s
     ) as halted
     from ref.stock s
-    where s.market in ('SHSE', 'SZSE', 'BJSE') and s.code <> '000000'
+    where s.market in ('SHSE', 'SZSE') and s.code <> '000000'
       and s.listed_date <= %(day)s and (s.delisted_date is null or s.delisted_date > %(day)s)
       and s.identity_status = 'authoritative'
       and not (s.market = 'SHSE' and left(s.code, 3) = '900')
@@ -48,12 +48,14 @@ def checked_payload(facts: dict) -> tuple[dict, dict]:
     daily, bands = {}, {}
     for key, row in facts["daily"].items():
         market, code = key
-        require(stock_market_name(code) == market, f"market does not match stock code: {key}")
+        require(market in MARKET_PREFIXES and stock_market_name(code) == market,
+                f"market does not match stock code: {key}")
         combined = {**row, "adj_factor": facts["adjustment_factors"][key]["adj_factor"]}
         daily[key] = tuple(combined[col] for col in DAILY_COLUMNS)
     for key, row in facts["price_bands"].items():
         market, code = key
-        require(stock_market_name(code) == market, f"market does not match stock code: {key}")
+        require(market in MARKET_PREFIXES and stock_market_name(code) == market,
+                f"market does not match stock code: {key}")
         bands[key] = tuple(row[col] for col in BAND_COLUMNS)
     return daily, bands
 
@@ -92,7 +94,7 @@ def check_reference(cursor, snapshot: dict, report: dict) -> list[tuple[str, str
 
 
 def read_target(cursor, table: str, columns: tuple[str, ...], day: str) -> dict:
-    statement = sql.SQL("select {} from {} where trade_date = %s").format(
+    statement = sql.SQL("select {} from {} where trade_date = %s and market in ('SHSE', 'SZSE')").format(
         sql.SQL(", ").join(map(sql.Identifier, ("market", "code", *columns))),
         sql.Identifier("fact", table),
     )
@@ -148,7 +150,7 @@ def factor_continuity(cursor, day: str, daily: dict) -> dict:
         if date is not None:
             rows = cursor.execute("""
                 select market, code, close, pre_close, adj_factor from fact.stock_daily_1d
-                where trade_date = %s and is_suspended is false
+                where trade_date = %s and market in ('SHSE', 'SZSE') and is_suspended is false
             """, (date,)).fetchall()
             for row in rows:
                 key = row["market"], row["code"]
@@ -203,7 +205,13 @@ def stored_coverage_scope(cursor, report: dict, snapshot: dict, apply: bool) -> 
                baseline_active, baseline_halted, expected_priced, provisional_keys
         from audit.stock_daily_recovery_scope where trade_date = %s
     """, (report["target_trade_date"],)).fetchone()
-    require(previous is None or previous == scope, "a different coverage receipt already exists for this date")
+    if previous is not None:
+        # Recheck the original input pins and the entire current scope. Keep the
+        # stored historical receipt intact if its scoped content still agrees.
+        projected = {**previous, **{key: scoped_rows(previous[key], key) for key in (
+            "reviewed_changes", "baseline_active", "baseline_halted", "expected_priced", "provisional_keys",
+        )}}
+        require(projected == scope, "a different coverage receipt already exists for this date")
     return previous is not None, scope, True
 
 
