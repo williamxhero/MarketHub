@@ -77,6 +77,8 @@ POST http://<MARKETHUB_HOST>:<MARKETHUB_PORT>/api/admin/capture/run-due-async
 
 `--check-input` 仅做只读检查，同时提供审核三项参数可复核完整证据以及当前库的定日行情覆盖。`--inspect` 用原归一文件及摘要回查旧批次和新批次，无须重新读取审核原件。
 
+正式目标日的资金流、市场指标和 `audit.stock_daily_financial_review` 在一个数据库事务中提交。先提交数据库，再保存版本 8 的文件回执。遇到文件回执写入失败，可用同一批次 ID、相同路径和原审核材料重跑。入口会比对已提交的审核、定日行情、两表数值及来源，核对成功时只恢复缺失的文件回执。历史两阶段回执仍可通过 `--inspect` 读取；遇到历史未确认状态，先按原回执对账。目标日之外继续使用既有分阶段入口。
+
 如果用户选择 Task Center，先读取其 health、README、API schema 和现有任务，再按 schema 注册，禁止猜 payload 或覆盖现有任务。
 
 如果用户选择 systemd，创建 service/timer 时使用用户确认的环境文件和绝对脚本路径，并执行 daemon-reload、enable --now 及一次手动运行。

@@ -238,22 +238,25 @@ def _has_price_band_handler(archive: tarfile.TarFile) -> bool:
     return any(isinstance(node, ast.FunctionDef) and node.name == attribute for node in _module_body(archive, module_path))
 
 
-def _has_required_stock_source_approval(archive: tarfile.TarFile) -> bool:
+def _has_required_stock_backfill_module(
+    archive: tarfile.TarFile, module: str, required: set[str],
+) -> bool:
     root = "MarketHub/scripts/maintenance"
     controller = f"{root}/run_stock_backfill_pair.py"
     if controller not in archive.getnames():
         return True
-    requires_approval = any(
-        isinstance(node, ast.ImportFrom) and node.module == "backfill_source_approval"
-        for node in _module_body(archive, controller)
+    required_by_controller = any(
+        isinstance(node, ast.ImportFrom) and node.module == module
+        for statement in _module_body(archive, controller)
+        for node in ast.walk(statement)
     )
-    if not requires_approval:
+    if not required_by_controller:
         return True
-    approval = f"{root}/backfill_source_approval.py"
-    if approval not in archive.getnames():
+    member = f"{root}/{module}.py"
+    if member not in archive.getnames():
         return False
-    functions = {node.name for node in _module_body(archive, approval) if isinstance(node, ast.FunctionDef)}
-    return {"includes_approved_day", "review_source_approval", "require_approved_stock_scope"} <= functions
+    functions = {node.name for node in _module_body(archive, member) if isinstance(node, ast.FunctionDef)}
+    return required <= functions
 
 
 def check_stock_backfill_dependencies(archive: tarfile.TarFile) -> None:
@@ -263,8 +266,15 @@ def check_stock_backfill_dependencies(archive: tarfile.TarFile) -> None:
         missing.append("QuoteMux capture maintenance lock")
     if not _has_price_band_handler(archive):
         missing.append("a_stock_data price-band snapshot handler")
-    if not _has_required_stock_source_approval(archive):
+    if not _has_required_stock_backfill_module(
+        archive, "backfill_source_approval",
+        {"includes_approved_day", "review_source_approval", "require_approved_stock_scope"},
+    ):
         missing.append("MarketHub dated stock backfill source approval")
+    if not _has_required_stock_backfill_module(
+        archive, "atomic_stock_finance", {"apply_approved_finance", "read_current_finance_review"},
+    ):
+        missing.append("MarketHub atomic dated stock finance writer")
     if missing:
         raise ValueError(f"stock backfill dependencies missing: {', '.join(missing)}")
 

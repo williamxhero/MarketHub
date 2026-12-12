@@ -178,17 +178,13 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
 
 
 def read_backfill_worker_input(start_date: str, end_date: str, stage: str, state_path: Path) -> dict | None:
-    from backfill_source_approval import (
-        APPROVAL_PATH_ENV, APPROVAL_PIN_ENV, APPROVAL_RAW_ENV, APPROVED_DAY,
-        includes_approved_day, require_approved_stock_scope, review_source_approval,
-    )
+    from backfill_source_approval import APPROVED_DAY, includes_approved_day
 
-    requires_approval = includes_approved_day(start_date, end_date)
+    if includes_approved_day(start_date, end_date):
+        raise ValueError(f"{APPROVED_DAY} stock financial writes require the source-approved atomic paired batch")
     path = os.getenv(FILE_INPUT_ENV, "")
     digest = os.getenv(FILE_INPUT_SHA256_ENV, "")
     if not path and not digest:
-        if requires_approval:
-            raise ValueError(f"{APPROVED_DAY} stock financial writes require a source-approved paired file batch")
         return None
     intent_path = os.getenv(FILE_INTENT_ENV, "")
     intent_digest = os.getenv(FILE_INTENT_SHA256_ENV, "")
@@ -238,27 +234,7 @@ def read_backfill_worker_input(start_date: str, end_date: str, stage: str, state
     poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
     if poller.poll(0):
         raise ValueError("stock backfill file dispatch controller is no longer active")
-    days = read_backfill_file(Path(path), digest, start_date, end_date)
-    if requires_approval:
-        approval_path = os.getenv(APPROVAL_PATH_ENV, "")
-        approval_digest = os.getenv(APPROVAL_PIN_ENV, "")
-        raw_directory = os.getenv(APPROVAL_RAW_ENV, "")
-        if (start_date != APPROVED_DAY or end_date != APPROVED_DAY
-                or not approval_path or not approval_digest or not raw_directory
-                or identity.get("source_approval_sha256") != approval_digest):
-            raise ValueError("stock financial source approval does not match its paired batch intent")
-        roster_sha256 = review_source_approval(Path(approval_path), approval_digest, Path(raw_directory), digest, days)
-
-        from quotemux.infra.db.client import _acquire_connection, _release_connection
-
-        connection = _acquire_connection()
-        try:
-            with connection.transaction(), connection.cursor() as cursor:
-                cursor.execute("set transaction isolation level repeatable read read only")
-                require_approved_stock_scope(cursor, roster_sha256)
-        finally:
-            _release_connection(connection)
-    return days
+    return read_backfill_file(Path(path), digest, start_date, end_date)
 
 
 def backfill_file_rows(days: dict, trade_date: str, stage: str, markets: Mapping[str, str]) -> tuple[list[dict], str]:
