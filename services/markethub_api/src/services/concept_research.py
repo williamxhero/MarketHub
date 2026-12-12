@@ -572,15 +572,29 @@ def _finance_review_sql(trade_date: str, start_date: str, end_date: str) -> str:
     readable = "false"
     if could_include_reviewed_day:
         # Old deployments cannot parse a reference to a function they do not have.
-        # This probe checks availability only. The fact statement reads the approval.
+        # Catalog OIDs also let restricted roles check availability without resolving
+        # names in the audit schema. The fact statement reads the approval.
         availability = query_dataframe("""
             select exists (
-                select from pg_catalog.pg_namespace n
-                where n.nspname = 'audit'
+                select from pg_catalog.pg_proc p
+                join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+                where n.nspname = 'audit' and p.proname = 'stock_daily_financial_readable'
+                  and p.pronargs = 1 and p.proargtypes[0] = 'pg_catalog.date'::pg_catalog.regtype
                   and pg_catalog.has_schema_privilege(n.oid, 'USAGE')
-                  and pg_catalog.has_function_privilege(
-                      pg_catalog.to_regprocedure('audit.stock_daily_financial_readable(pg_catalog.date)'), 'EXECUTE'
-                  )
+                  and pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
+            ) and not exists (
+                select from (values
+                    ('audit', 'stock_daily_financial_read_identity'),
+                    ('audit', 'stock_daily_financial_review'),
+                    ('audit', 'stock_daily_recovery_scope'),
+                    ('fact', 'stock_market_indicators_daily')
+                ) required(schema_name, table_name)
+                where not exists (
+                    select from pg_catalog.pg_class relation
+                    join pg_catalog.pg_namespace n on n.oid = relation.relnamespace
+                    where n.nspname = required.schema_name and relation.relname = required.table_name
+                      and pg_catalog.has_table_privilege(relation.oid, 'SELECT')
+                )
             ) as available
         """)
         if not availability.empty and bool(availability.iloc[0]["available"]):
