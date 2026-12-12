@@ -125,6 +125,53 @@ create table if not exists audit.stock_daily_adjustment_basis_review (
     recorded_at_utc timestamptz not null default clock_timestamp()
 );
 
+create table if not exists audit.stock_daily_reviewed_fact_identity (
+    trade_date date primary key references audit.stock_daily_adjustment_basis_review (trade_date),
+    approval_sha256 text not null check (approval_sha256 ~ '^[0-9a-f]{64}$'),
+    fact_rehearsal_sha256 text not null check (fact_rehearsal_sha256 ~ '^[0-9a-f]{64}$'),
+    daily_values_sha256 text not null check (daily_values_sha256 ~ '^[0-9a-f]{64}$'),
+    recorded_at_utc timestamptz not null default clock_timestamp()
+);
+
+-- Binary64 encodings keep the recovered values independent of text formatting.
+-- Loaded timestamps are metadata and do not change the reviewed quote values.
+create or replace function audit.stock_daily_recovery_value_sha256(reviewed_day date)
+returns text language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+    return (
+        select encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
+            market, code, to_char(trade_date, 'YYYY-MM-DD'),
+            encode(float8send(open), 'hex'), encode(float8send(high), 'hex'),
+            encode(float8send(low), 'hex'), encode(float8send(close), 'hex'),
+            encode(float8send(volume), 'hex'), encode(float8send(amount), 'hex'),
+            is_suspended, is_st, encode(float8send(pre_close), 'hex'),
+            encode(float8send(change), 'hex'), encode(float8send(pct_chg), 'hex'),
+            encode(float8send(adj_factor), 'hex')
+        ) order by market collate "C", code collate "C")::text, 'UTF8')), 'hex')
+        from fact.stock_daily_1d
+        where trade_date = reviewed_day and market in ('SHSE', 'SZSE')
+    );
+end;
+$$;
+
+create or replace function audit.stock_daily_recovery_publication_review(reviewed_day date)
+returns table(approval_sha256 text, fact_rehearsal_sha256 text, daily_values_sha256 text)
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+    select identity.approval_sha256, identity.fact_rehearsal_sha256, identity.daily_values_sha256
+    from audit.stock_daily_reviewed_fact_identity identity
+    join audit.stock_daily_adjustment_basis_review basis using (trade_date)
+    join audit.stock_daily_recovery_scope scope using (trade_date)
+    where identity.trade_date = reviewed_day
+      and identity.approval_sha256 = basis.approval_sha256
+      and identity.fact_rehearsal_sha256 = basis.fact_rehearsal_sha256
+      and identity.fact_rehearsal_sha256 = scope.fact_rehearsal_sha256
+      and identity.daily_values_sha256 = audit.stock_daily_recovery_value_sha256(reviewed_day);
+$$;
+
 insert into audit.dataset_version_state(dataset_id,baseline_id,generation)
 select dataset_id,md5(dataset_id || clock_timestamp()::text || random()::text || txid_current()::text),1
 from unnest(array[
@@ -175,6 +222,7 @@ values
     ('stock_daily_1d','ref','trade_calendar','query_read_v3'),
     ('stock_daily_1d','ref','stock_code_migration','query_read_v3'),
     ('stock_daily_1d','audit','stock_daily_recovery_scope','query_read_v3'),
+    ('stock_daily_1d','audit','stock_daily_reviewed_fact_identity','query_read_v3'),
     ('stock_bar_1m','audit','stock_bar_1m_write_event','query_read_v3'),
     ('stock_bar_1m','fact','stock_daily_1d','query_read_v3'),
     ('stock_bar_1m','fact','stock_suspension_history','query_read_v3'),
@@ -297,6 +345,7 @@ begin
     if to_regprocedure('audit.bump_market_data_version()') is not null then
         foreach target in array array[
             to_regclass('audit.stock_daily_recovery_scope'),
+            to_regclass('audit.stock_daily_reviewed_fact_identity'),
             to_regclass('ref.stock_code_migration')
         ] loop
             if target is not null and not exists (

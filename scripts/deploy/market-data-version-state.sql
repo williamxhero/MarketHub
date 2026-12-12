@@ -65,6 +65,7 @@ begin
         'ref.stock'::regclass,
         'ref.trade_calendar'::regclass,
         to_regclass('audit.stock_daily_recovery_scope'),
+        to_regclass('audit.stock_daily_reviewed_fact_identity'),
         to_regclass('ref.stock_code_migration')
     ]
     loop

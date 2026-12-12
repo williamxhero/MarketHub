@@ -313,6 +313,32 @@ def _basis_review_exists(cursor, report: dict, basis: AdjustmentBasis) -> bool:
     return stored is not None
 
 
+def _record_reviewed_daily_values(cursor, report: dict, basis: AdjustmentBasis) -> str:
+    day = report["target_trade_date"]
+    digest = cursor.execute(
+        "select audit.stock_daily_recovery_value_sha256(%s::date) as digest", (day,),
+    ).fetchone()["digest"]
+    require(digest is not None, "approved recovery has no daily value identity")
+    expected = {
+        "approval_sha256": basis.approval_sha256,
+        "fact_rehearsal_sha256": report["fact_rehearsal_sha256"],
+        "daily_values_sha256": digest,
+    }
+    actual = cursor.execute("""
+        select approval_sha256, fact_rehearsal_sha256, daily_values_sha256
+        from audit.stock_daily_reviewed_fact_identity where trade_date = %s
+    """, (day,)).fetchone()
+    if actual is None:
+        actual = cursor.execute("""
+            insert into audit.stock_daily_reviewed_fact_identity
+                (trade_date, approval_sha256, fact_rehearsal_sha256, daily_values_sha256)
+            values (%s, %s, %s, %s)
+            returning approval_sha256, fact_rehearsal_sha256, daily_values_sha256
+        """, (day, basis.approval_sha256, report["fact_rehearsal_sha256"], digest)).fetchone()
+    require(actual == expected, "stored daily value identity differs from the approved recovery")
+    return digest
+
+
 def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expected_database: str, apply: bool,
             *, require_factor_continuity: bool = False, basis: AdjustmentBasis | None = None) -> dict:
     from adjustment_basis import FORMAL_FACTOR_DAY
@@ -320,6 +346,7 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
     day = report["target_trade_date"]
     require(basis is None or day == FORMAL_FACTOR_DAY, "adjustment basis approval does not apply to this recovery date")
     require_strict_continuity = require_factor_continuity or basis is not None
+    approved_values_sha256 = None
     rehearsal_only = apply and day == FORMAL_FACTOR_DAY and basis is None
     if rehearsal_only:
         require(expected_database.endswith("_rehearsal"),
@@ -404,6 +431,8 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
                 require(saved == {"approval_sha256": basis.approval_sha256,
                                   "fact_rehearsal_sha256": report["fact_rehearsal_sha256"]},
                         "stored adjustment basis review differs from the approved evidence")
+            if basis is not None:
+                approved_values_sha256 = _record_reviewed_daily_values(cursor, report, basis)
     result = {
         "format": "markethub-dated-stock-recovery-run-v1",
         "target_trade_date": day,
@@ -427,6 +456,8 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
             adjustment_basis_review_present=basis_exists or apply,
             adjustment_basis_review_written=apply and not basis_exists,
         )
+    if approved_values_sha256 is not None:
+        result["approved_daily_values_sha256"] = approved_values_sha256
     return result
 
 
