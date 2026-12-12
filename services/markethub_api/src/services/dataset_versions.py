@@ -24,6 +24,10 @@ STOCK_DAILY_DATASET_ID = "stock_daily_1d"
 STOCK_1M_DATASET_ID = "stock_bar_1m"
 # The same source generation may already have an immutable three-market publication.
 STOCK_DAILY_SCOPE = "SHSE,SZSE"
+DATED_RECOVERY_QUOTE_PINS = ("approval_sha256", "fact_rehearsal_sha256", "daily_values_sha256")
+DATED_RECOVERY_FORMAL_PINS = (
+    *DATED_RECOVERY_QUOTE_PINS, "catalog_release_review_sha256", "catalog_recovery_identity_sha256",
+)
 STOCK_1M_SCOPE = "SHSE,SZSE"
 READ_MODEL_DATASET_IDS = frozenset((STOCK_DAILY_DATASET_ID, STOCK_1M_DATASET_ID, "future_bar_1m"))
 _CAPABILITY_DATASET_IDS = {

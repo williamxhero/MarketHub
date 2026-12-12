@@ -12,7 +12,13 @@ from typing import BinaryIO, Iterator
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from quotemux.infra.db.client import query_dataframe
-from services.dataset_versions import STOCK_DAILY_SCOPE, dataset_version_from_state, has_current_stock_daily_scope
+from services.dataset_versions import (
+    DATED_RECOVERY_FORMAL_PINS,
+    DATED_RECOVERY_QUOTE_PINS,
+    STOCK_DAILY_SCOPE,
+    dataset_version_from_state,
+    has_current_stock_daily_scope,
+)
 from services.market_data_version import current_market_data_version
 from starlette.background import BackgroundTask
 
@@ -116,13 +122,12 @@ def _includes_dated_recovery(manifest: dict[str, object]) -> bool:
     return covers_recovery
 
 
-def _has_dated_recovery_review(manifest: dict[str, object]) -> bool:
+def _has_dated_recovery_review(manifest: dict[str, object], pins: tuple[str, ...]) -> bool:
     review = manifest.get("dated_recovery_review")
-    digests = {"approval_sha256", "fact_rehearsal_sha256", "daily_values_sha256"}
     return (
-        isinstance(review, dict) and set(review) == digests | {"trade_date"}
+        isinstance(review, dict) and set(review) == {*pins, "trade_date"}
         and review["trade_date"] == DATED_RECOVERY_DAY.isoformat()
-        and all(isinstance(review[key], str) and SHA256_RE.fullmatch(review[key]) for key in digests)
+        and all(isinstance(review[key], str) and SHA256_RE.fullmatch(review[key]) for key in pins)
     )
 
 
@@ -153,9 +158,10 @@ def _check_dated_recovery_mapping(
     mapping: dict[str, object] | None = None, *, is_current: bool | None = None,
 ) -> None:
     market_version = manifest.get("market_data_version")
-    has_review = _has_dated_recovery_review(manifest)
+    formal_review = _has_dated_recovery_review(manifest, DATED_RECOVERY_FORMAL_PINS)
+    legacy_review = not formal_review and _has_dated_recovery_review(manifest, DATED_RECOVERY_QUOTE_PINS)
     if not isinstance(market_version, str) or MARKET_VERSION_RE.fullmatch(market_version) is None or (
-        "dated_recovery_review" in manifest and not has_review
+        "dated_recovery_review" in manifest and not (formal_review or legacy_review)
     ):
         raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "定日发布清单无效"})
     if mapping is None:
@@ -163,7 +169,7 @@ def _check_dated_recovery_mapping(
     if mapping is None:
         raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "市场版本没有发布映射"})
     _check_manifest_mapping(dataset_version, path, market_version, digest, mapping)
-    if not has_review:
+    if not formal_review:
         if is_current is None:
             is_current = current_market_data_version() == market_version
         if is_current:

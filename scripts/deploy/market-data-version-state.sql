@@ -67,6 +67,7 @@ begin
         to_regclass('audit.stock_daily_recovery_scope'),
         to_regclass('audit.stock_daily_adjustment_basis_review'),
         to_regclass('audit.stock_daily_reviewed_fact_identity'),
+        to_regclass('audit.stock_daily_catalog_recovery_review'),
         to_regclass('audit.stock_daily_financial_review'),
         to_regclass('audit.stock_daily_financial_read_identity'),
         to_regclass('ref.stock_code_migration')
