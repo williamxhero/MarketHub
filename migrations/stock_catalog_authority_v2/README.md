@@ -61,7 +61,7 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
     -DatedCatalogOrdinaryFactsReview FACT_REVIEW.json
 ```
 
-预检对照当前三仓生成的归档清单，并用归档中固定的 V2 校验器联合核对沪深证据、已安装回放回执和独立确认的普通股事实回执。普通股事实回执须事先按原始行情文件生成，本命令校验其绑定和定日范围。成功后输出一行 `markethub-dated-stock-catalog-release-review-v1` JSON，含三个 Git 提交、各材料摘要、沪深 `L/P/D` 计数、普通股事实计数及 `production_admission=false`。此模式无需远端参数，在任何传输、远端查询或数据库操作前完成。实时发布使用原有参数组。
+预检对照当前三仓生成的归档清单，并用归档中固定的 V2 校验器联合核对沪深证据、已安装回放回执和独立确认的普通股事实回执。普通股事实回执须事先按原始行情文件生成，本命令校验其绑定和定日范围。成功后输出一行 `markethub-dated-stock-catalog-release-review-v1` JSON，含三个 Git 提交、各材料摘要、沪深 `L/P/D` 计数、普通股事实计数及 `production_admission=false`。此模式无需远端参数，在任何传输、远端查询或数据库操作前完成。
 
 ### 隔离库接收复演
 
@@ -75,6 +75,26 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 在已有 MarketHub 目录表的本机隔离库中，可同时传 `--record-rehearsal --stage-dated-rehearsal`。独立发布审批的 `member_sha256` 另外固定同一候选归档内的 `MarketHub/migrations/stock_catalog_authority_v2/dated_rehearsal.sql` 和 `MarketHub/services/markethub_api/src/services/stock_catalog_publication.py`。按原路径提取 `dated_rehearsal.sql`。候选和市场覆盖校验通过后，事务同时保存复演回执和既有目录版本表、明细表中的定日 `mhc-v2-…` 版本。`readmodel.stock_catalog_dated_rehearsal` 关联回执摘要和版本。来源记录为 `exchange_catalog_v2`，同步时间取沪深各自最后一份覆盖证据中较晚的观察时间，`fresh_through` 记录目标日。板块、行业及地区在来源没有供应时留空，现发行人日期等证据继续保存在回执名册。
 
-返回 `rehearsal.dated_catalog` 的日期、版本、行数和写入状态。内部目录读函数可用该版本读回 `L/P/D`，默认视图按该版本状态过滤已退出上市的证券。事务核验版本来源、实时映射约束及定日数据的不可变触发器。相同审批与数据重试逐项核对已保存内容。实时版本解析和当前发布入口均校验 Tushare V1 来源。复演不会产生公共 API 的当前版本或可用数据版本映射，`production_admission` 为 `false`。
+返回 `rehearsal.dated_catalog` 的日期、版本、行数和写入状态。内部目录读函数可用该版本读回 `L/P/D`，默认视图按该版本状态过滤已退出上市的证券。事务核验版本来源、实时映射约束及定日数据的不可变触发器。相同审批与数据重试逐项核对已保存内容。复演不会产生公共 API 的当前版本或可用数据版本映射，`production_admission` 为 `false`。
 
 使用定日目录复演并联合校验普通 A 股事实时，发布审批还须在 `member_sha256` 固定 `MarketHub/migrations/stock_daily_dated_recovery_20261205/` 下的 `preflight.py`、`recover.py`、`publish.py` 和 `publish_impl.py`。正常入口 `publish.py` 先核对有效数据库目标并读取固定回执，随后验证普通事实预检、恢复、导出实现和生命周期复核器的摘要，再从已核实字节执行这些模块。该入口在复演和导出期间复用同一数据库连接，并保留服务端库名与地址回读。普通 V1 导出继续使用既有配置连接。旧回执需使用新归档重新复演，以记录这些摘要。
+
+### 沪深实时目录发布
+
+从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟、北京时间 15:30 和本库沪深开市日历确定该日期，两市必须完整且一致。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`dated_rehearsal.sql` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。
+
+另由独立验收方交付 `markethub-live-stock-catalog-approval-v1` 及单独存放的 SHA-256。审批固定 `target_trade_date`、`database_name`、`expected_previous_catalog_version`、`catalog_approval_sha256`、`release_approval_sha256`、`membership_sha256` 和 `mode`，并明确 `independent_live_publication_review=true`。首次发布时 `expected_previous_catalog_version` 填空字符串，已有目录时填切换前的完整版本。演练用 `mode=rehearsal`，连接配置由 `MARKETHUB_CATALOG_V2_REHEARSAL_DSN` 提供，库名须以 `_rehearsal` 结尾。
+
+```sh
+python -IB migrations/stock_catalog_authority_v2/publish_live.py \
+    --target-trade-date YYYY-MM-DD --evidence-root EVIDENCE_DIRECTORY \
+    --approval CATALOG_APPROVAL.json --approval-sha256 CATALOG_SHA256 \
+    --release-archive RELEASE.tgz --release-receipt NATIVE_RELEASE.json \
+    --runtime-replay SOURCE_REPLAY.json --release-approval RELEASE_APPROVAL.json \
+    --release-approval-sha256 RELEASE_APPROVAL_SHA256 \
+    --live-approval LIVE_APPROVAL.json --live-approval-sha256 LIVE_APPROVAL_SHA256
+```
+
+成功回执给出 `mhc-live-v2-…` 版本和 `data_version`。目录明细、名称历史快照、审批记录、公共版本映射及当前指针同一事务生效。安装后的数据库约束只让已准入的实时 V2 或既有 V1 成为公共目录。使用 `/api/stocks/catalog` 和返回的 `data_version` 固定分页，默认包含 `L/P`，可显式查询 `D`。当前版本再次收到同一审批时读回原验收结果。演练回执记录 `production_admission=false`。
+
+正式切换须另有 `mode=production` 的独立审批和实际部署许可。在获准的服务器本机用 `MARKETHUB_CATALOG_V2_LIVE_DSN` 提供批准库的连接配置，并显式传入 `--apply-production`。连接仅接受本机套接字或数字回环地址，校验会话中的库名。定日复演版和演练审批不可用于正式切换。

@@ -184,6 +184,11 @@ def publish_stock_name_history_snapshot(
         "where catalog_version=%s",
         (catalog_version,),
     ).fetchone()
+    match_identity = ""
+    if catalog_version.startswith("mhc-live-v2-"):
+        # Historical references can contain records left by providers outside the
+        # live catalog's approved markets. A bare code does not prove identity.
+        match_identity = "and catalog.exchange=history.market "
     source_rows = _fetch_rows(
         connection.execute(
             "select history.market,history.code,history.name,history.valid_from as start_date,"
@@ -192,7 +197,8 @@ def publish_stock_name_history_snapshot(
             "from ref.stock_name_history history "
             "left join readmodel.stock_catalog_item catalog "
             "on catalog.catalog_version=%s and catalog.code=history.code "
-            "order by history.code,history.valid_from,history.valid_to nulls last,"
+            + match_identity
+            + "order by history.code,history.valid_from,history.valid_to nulls last,"
             "history.name,history.market",
             (catalog_version,),
         )
