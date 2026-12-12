@@ -65,6 +65,7 @@ begin
         'ref.stock'::regclass,
         'ref.trade_calendar'::regclass,
         to_regclass('audit.stock_daily_recovery_scope'),
+        to_regclass('audit.stock_daily_adjustment_basis_review'),
         to_regclass('audit.stock_daily_reviewed_fact_identity'),
         to_regclass('audit.stock_daily_financial_review'),
         to_regclass('audit.stock_daily_financial_read_identity'),

@@ -191,8 +191,8 @@ as $$
       and identity.daily_values_sha256 = audit.stock_daily_recovery_value_sha256(reviewed_day);
 $$;
 
--- Bind the original receipt format to values encoded identically on write and
--- read in PostgreSQL. The existing signed input and Python digests stay intact.
+-- Bind the financial receipt to the independently approved quote publication.
+-- The original receipt and its stored digest are retained across upgrades.
 create or replace function audit.stock_daily_financial_read_identity_sha256(reviewed_day date)
 returns text language plpgsql stable
 set search_path = pg_catalog, pg_temp
@@ -206,13 +206,23 @@ begin
         return null;
     end if;
 
-    select jsonb_build_array(to_jsonb(receipt) - 'recorded_at_utc', to_jsonb(scope) - 'recorded_at_utc')
-    into approved_basis
-    from audit.stock_daily_financial_review receipt
-    join audit.stock_daily_recovery_scope scope using (trade_date)
-    where receipt.trade_date = reviewed_day
-      and receipt.fact_rehearsal_sha256 = scope.fact_rehearsal_sha256
-      and receipt.quote_values_sha256 = audit.stock_daily_recovery_value_sha256(reviewed_day);
+    begin
+        select jsonb_build_array(
+            'stock_daily_financial_read_with_quote_review_v1',
+            to_jsonb(receipt) - 'recorded_at_utc',
+            to_jsonb(scope) - 'recorded_at_utc',
+            to_jsonb(quote)
+        )
+        into approved_basis
+        from audit.stock_daily_financial_review receipt
+        join audit.stock_daily_recovery_scope scope using (trade_date)
+        cross join audit.stock_daily_recovery_publication_review(reviewed_day) quote
+        where receipt.trade_date = reviewed_day
+          and receipt.fact_rehearsal_sha256 = quote.fact_rehearsal_sha256
+          and receipt.quote_values_sha256 = quote.daily_values_sha256;
+    exception when insufficient_privilege or undefined_table or undefined_column or undefined_function then
+        return null;
+    end;
 
     if approved_basis is null or exists (
         select from fact.stock_daily_1d
@@ -282,15 +292,15 @@ after insert on audit.stock_daily_financial_review
 for each row when (new.trade_date = date '2026-11-19')
 execute function audit.capture_stock_daily_financial_read_identity();
 
--- Invalidate an existing research dataset once, before creating new state or
--- replacing managed dependencies.
+-- Invalidate the old research version once when the quote review starts
+-- governing financial reads.
 update audit.dataset_version_state
 set generation = generation + 1, updated_at_utc = clock_timestamp()
 where dataset_id = 'stock_research_daily'
   and not exists (
       select from audit.dataset_version_dependency
       where dataset_id = 'stock_research_daily'
-        and source_schema = 'audit' and source_table = 'stock_daily_financial_read_identity'
+        and source_schema = 'audit' and source_table = 'stock_daily_adjustment_basis_review'
   );
 
 insert into audit.dataset_version_state(dataset_id,baseline_id,generation)
@@ -372,6 +382,8 @@ values
     ('stock_research_daily','fact','stock_listing_board_history','query_read_v3'),
     ('stock_research_daily','fact','stock_market_indicators_daily','query_read_v3'),
     ('stock_research_daily','fact','stock_money_flow_daily','query_read_v3'),
+    ('stock_research_daily','audit','stock_daily_adjustment_basis_review','query_read_v3'),
+    ('stock_research_daily','audit','stock_daily_reviewed_fact_identity','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_financial_review','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_recovery_scope','query_read_v3'),
     ('stock_research_daily','audit','stock_daily_financial_read_identity','query_read_v3'),
@@ -470,6 +482,7 @@ begin
     if to_regprocedure('audit.bump_market_data_version()') is not null then
         foreach target in array array[
             to_regclass('audit.stock_daily_recovery_scope'),
+            to_regclass('audit.stock_daily_adjustment_basis_review'),
             to_regclass('audit.stock_daily_reviewed_fact_identity'),
             to_regclass('audit.stock_daily_financial_review'),
             to_regclass('audit.stock_daily_financial_read_identity'),

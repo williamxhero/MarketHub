@@ -16,7 +16,7 @@ from backfill_contracts import (
     require_complete_rows,
     stock_universe_digest,
 )
-from backfill_source_approval import APPROVED_DAY
+from backfill_source_approval import APPROVED_DAY, require_approved_stock_quote
 
 
 FINANCIAL_REVIEW_FIELDS = (
@@ -152,10 +152,11 @@ def apply_approved_finance(
         raise RuntimeError("a different stock financial review is already committed for this date")
 
     cursor.execute("lock table fact.stock_daily_1d in share mode")
+    approved_quote = require_approved_stock_quote(cursor)
     markets = active_stock_universe(APPROVED_DAY, cursor=cursor)
-    quote = _quote_proof(cursor, markets)
-    if quote["stock_universe_sha256"] != stock_universe_sha256:
+    if stock_universe_digest(markets) != stock_universe_sha256:
         raise RuntimeError("approved stock universe differs from committed dated quote coverage")
+    quote = {key: approved_quote[key] for key in ("fact_rehearsal_sha256", "quote_values_sha256")}
     if stored is None:
         _ensure_financial_schema(cursor)
     cursor.execute("""
@@ -169,7 +170,7 @@ def apply_approved_finance(
             select audit.stock_daily_financial_readable(trade_date) as readable
             from audit.stock_daily_financial_read_identity where trade_date = %s::date
         """, (APPROVED_DAY,)).fetchone()
-        if identity_status is not None and not identity_status["readable"]:
+        if identity_status is None or not identity_status["readable"]:
             raise RuntimeError("committed stock financial read identity no longer matches the database")
         return stored
 
@@ -178,8 +179,8 @@ def apply_approved_finance(
     money_flow._write_rows(APPROVED_DAY, markets, funds, source=funding_source, cursor=cursor)
     indicators._write_rows(APPROVED_DAY, markets, metrics, metrics, metrics, source=indicator_source,
                            funded_file=(funds, funding_source), cursor=cursor)
-    if _quote_proof(cursor, markets) != quote:
-        raise RuntimeError("committed dated quote coverage changed during stock financial recovery")
+    if require_approved_stock_quote(cursor) != approved_quote:
+        raise RuntimeError("approved dated quote publication review changed during stock financial recovery")
     receipt = {**identity, **quote, **_read_financial_digests(cursor, markets, days)}
     saved = cursor.execute(sql.SQL("""
         insert into audit.stock_daily_financial_review (trade_date, {}) values (%s::date, {}) returning {}
