@@ -231,14 +231,7 @@ def _inspect(args, lifecycle):
         )
     if approval["membership_sha256"] != review["membership_sha256"]:
         raise LivePublicationError("live approval belongs to a different catalog membership")
-    observed = max(
-        lifecycle._utc(
-            lifecycle._read_pinned(args.evidence_root / f"{pin}.json", pin)["observed_at_utc"],
-            "catalog source observation",
-        )
-        for market in review["markets"].values()
-        for pin in (market["snapshot_sha256"], *market["event_sha256"])
-    )
+    observed = lifecycle._source_observed_at(review, args.evidence_root)
     return target, approval, live_pin, release, review, observed
 
 
