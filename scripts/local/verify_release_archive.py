@@ -4,6 +4,9 @@ import argparse
 import ast
 from hashlib import sha256
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path, PurePosixPath
 import runpy
 import tarfile
@@ -259,6 +262,28 @@ def _has_required_stock_backfill_module(
     return required <= functions
 
 
+def _check_bash_syntax(path: str, source: bytes) -> None:
+    # Windows' system bash.exe launches WSL. Use the local Git for Windows
+    # parser instead, without sourcing startup files or executing the script.
+    if os.name == "nt":
+        git = shutil.which("git.exe")
+        parser = Path(git).resolve().parents[1] / "bin/bash.exe" if git else None
+    else:
+        parser = shutil.which("bash")
+    if not parser or b"\0" in source:
+        raise ValueError(f"cannot check Bash syntax: {path}")
+    env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+    try:
+        result = subprocess.run(
+            [parser, "--noprofile", "--norc", "-n"], input=source, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"cannot check Bash syntax: {path}") from exc
+    if result.returncode:
+        raise ValueError(f"invalid Bash syntax: {path}")
+
+
 def _check_backfill_scripts(archive: tarfile.TarFile) -> None:
     root = "MarketHub/scripts/maintenance"
     installer = "MarketHub/install_markethub.py"
@@ -287,6 +312,8 @@ def _check_backfill_scripts(archive: tarfile.TarFile) -> None:
                     raise ValueError(f"missing or empty backfill script: {path}")
                 if name.endswith(".py"):
                     compile(source, path, "exec", dont_inherit=True)
+                elif name.endswith(".sh"):
+                    _check_bash_syntax(path, source)
             if not scripts:
                 raise ValueError("empty BACKFILL_SCRIPTS declaration")
 
@@ -301,7 +328,7 @@ def _check_backfill_scripts(archive: tarfile.TarFile) -> None:
     )
     if required:
         bridge = f"{root}/backfill_phields.py"
-        if scripts is not None and not {"backfill_source_approval.py", "backfill_phields.py"} <= scripts:
+        if scripts is None or not {"backfill_source_approval.py", "backfill_phields.py"} <= scripts:
             raise ValueError("BACKFILL_SCRIPTS omits the phields approval dependency")
         if bridge not in names or not any(
             isinstance(node, ast.FunctionDef) and node.name == "replay" for node in _module_body(archive, bridge)
