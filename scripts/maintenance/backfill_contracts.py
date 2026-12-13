@@ -122,6 +122,8 @@ def require_non_tushare_source_package(package_id: str) -> str:
 
 
 def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_date: str) -> dict:
+    from backfill_source_approval import APPROVED_DAY
+
     if not path.is_absolute() or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
         raise ValueError("stock backfill requires an absolute input path and a SHA-256")
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -145,6 +147,9 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
     for day, sections in days.items():
         if not isinstance(sections, dict) or set(sections) != {"money_flow", "market_indicators"}:
             raise ValueError(f"stock backfill input must cover both stages: {day}")
+        indicator_literals = REVIEWED_INDICATOR_FIELDS
+        if day == APPROVED_DAY:
+            indicator_literals = indicator_literals | {"dv_ratio", "dv_ttm"}
         for stage, entry in sections.items():
             if not isinstance(entry, dict) or set(entry) != {"provider", "raw_sha256", "rows"}:
                 raise ValueError(f"invalid input provenance: {day} {stage}")
@@ -170,7 +175,7 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
                 if stage == "money_flow":
                     rows[index] = row = FileMoneyFlowRow(row)
                 for field, value in row.items():
-                    if stage == "market_indicators" and field in REVIEWED_INDICATOR_FIELDS:
+                    if stage == "market_indicators" and field in indicator_literals:
                         continue
                     if isinstance(value, FileFloat):
                         row[field] = float(value)

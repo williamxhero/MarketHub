@@ -116,15 +116,17 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 在已安装的金融配对维护入口使用 `--source-approval`、`--source-approval-sha256` 和 `--source-raw-directory`。预检加 `--check-input`，并给出同一份 `--input-bundle` 和 `--input-sha256`。独立审查方应另行提供审批固定摘要。新配对审批使用 `markethub-stock-backfill-source-approval-v2`。审批沿用目标日、归一输入、沪深证券键及字段定义，并在资金流、市场指标两段分别加入 `original_index_sha256`。
 
-在原件目录放置 `<原件摘要>.raw` 和 `<索引摘要>.index.json`。索引的 `format` 为 `markethub-stock-backfill-originals-index-v1`，`stage` 为 `money_flow` 或 `market_indicators`。另填该段的 `provider`、`effective_trade_date`、完整归一输入的 `input_sha256`、`objects` 和 `rows`。
+在原件目录放置 `<原件摘要>.raw` 和 `<索引摘要>.index.json`。正式配对使用 `format=markethub-stock-backfill-originals-index-v2`，`stage` 为 `money_flow` 或 `market_indicators`。另填该段的 `provider`、`effective_trade_date`、完整归一输入的 `input_sha256`、`objects` 和 `rows`。
 
 | 索引字段 | 填写方式 |
 | --- | --- |
 | `objects` | 以审批固定的原件摘要为键。每项的 `format` 为 `json` 或 `csv`，支持 gzip 原件。填写原始行的 `code_field`、`date_field`，也可用 `market_field` 声明市场列。JSON 文件统一在外层声明交易日时，使用从文件根开始的 `date_pointer` 代替 `date_field`。行内明确的交易日也须一致。 |
 | `rows` | 以六位归一证券代码为键，填入 `normalized_row_sha256` 和 `fields`。行摘要对读入后的归一行用 ASCII 转义、排序键及紧凑分隔符序列化，再计算 SHA-256。完整输入摘要继续固定原文件字节的数值写法。 |
-| `fields` | 每字段填出一条或多条来源引用。每条含 `raw_sha256`、`record`、`field`。JSON 的 `record` 是从文件根到原始行的 JSON Pointer，CSV 则从表头后的第一行按 0 开始计数。`field` 是该行的原始数值字段名。 |
+| `fields` | 每个财务字段填写 `value`、`decimal_shift` 和 `support`。`value` 是用于核算数值的来源单元格，`support` 是补充引用列表，可填 `[]`。每条引用包含 `raw_sha256`、`record` 和 `field`。JSON 的 `record` 是从文件根到原始行的 JSON Pointer，CSV 则从表头后的第一行按 0 开始计数。`field` 是该行的原始数值字段名。 |
 
-两个索引均须覆盖沪深 5,216 个交易证券键。资金流索引逐证券覆盖 `main_inflow`、`main_outflow`、`net_inflow`、`active_buy_amount`，市场指标索引覆盖 `turnover_rate`、`total_mv`、`float_mv`、`total_share`、`float_share`、`free_share`、`dv_ratio`、`dv_ttm`。入口核对原件字节、键、明确声明的市场、交易日期和引用的数值字段，每个归一字段须有不同的单元格引用集合。独立审查仍须确认日期口径、字段含义、单位换算、计算和来源权益。原有 `--inspect` 入口可只读回查历史收据。
+`decimal_shift` 是 `-12` 到 `12` 之间的整数。入口用精确十进制比较 `value × 10^decimal_shift` 与归一输入文件中的数值。单位相同填 `0`，股数由股换算为万股填 `-4`。`support` 的引用也须通过原件、证券、市场、日期和数值字段校验。每个归一字段的 `value` 及其完整引用集合须与其他字段区分，同一集合中各引用须唯一。
+
+两个索引均须覆盖沪深 5,216 个交易证券键。资金流索引逐证券覆盖 `main_inflow`、`main_outflow`、`net_inflow`、`active_buy_amount`，市场指标索引覆盖 `turnover_rate`、`total_mv`、`float_mv`、`total_share`、`float_share`、`free_share`、`dv_ratio`、`dv_ttm`。需要计算的金融指标由相应来源包生成带日期的计算结果，`value` 引用该结果的原件单元格。上游原件继续留存，可用 `support` 列出相关数值。独立审查仍须确认日期口径、字段含义、单位换算、计算和来源权益。原有 `--inspect` 入口可只读回查历史收据。
 
 ### 沪深实时目录发布
 
