@@ -1392,12 +1392,12 @@ def _require_local_catalog_dsn(dsn: str, *, approved_database: str | None = None
 
 
 def _source_observed_at(result: dict, directory: Path) -> datetime:
-    observations = []
-    for market in result["markets"].values():
-        latest = market["event_sha256"][-1] if market["event_sha256"] else market["snapshot_sha256"]
-        doc = _read_pinned(directory / f"{latest}.json", latest)
-        observations.append(_utc(doc["observed_at_utc"], "catalog source observation"))
-    return max(observations)
+    # Segments are ordered by business dates, not by when their evidence was obtained.
+    return max(
+        _utc(_read_pinned(directory / f"{pin}.json", pin)["observed_at_utc"], "catalog source observation")
+        for market in result["markets"].values()
+        for pin in (market["snapshot_sha256"], *market["event_sha256"])
+    )
 
 
 def main() -> int:
