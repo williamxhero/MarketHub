@@ -12,9 +12,10 @@ import threading
 from typing import Callable, Protocol
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 from fastapi import HTTPException
 from quotemux.infra.common import split_csv, stock_market_name
-from quotemux.infra.db.client import query_dataframe, stream_query_batches
+from quotemux.infra.db.client import query_dataframe as _query_dataframe, stream_query_batches
 from quotemux.source_packages.registry import get_default_source_package_registry
 from routers.stock_quote_models import CurrentStockQuoteItem, CurrentStockQuotesMeta, CurrentStockQuotesQueryResult
 from services.common import is_beijing_stock, require_adjust, require_quote_freq
@@ -587,6 +588,20 @@ def get_current_quotes(request: CurrentBarRequest) -> CurrentStockQuotesQueryRes
     return _GATEWAY.get_current_quotes(request)
 
 
+def query_dataframe(
+    query: str, params: tuple[object, ...] = (), *, optional_health: bool = False
+) -> pd.DataFrame:
+    if not optional_health:
+        return _query_dataframe(query, params)
+    # Optional staging failures must not trigger QuoteMux's shared cooldown.
+    # Exhaust the single-row aggregate to release the cursor before returning.
+    try:
+        rows = [row for batch in stream_query_batches(query, params, batch_size=1) for row in batch]
+        return pd.DataFrame(rows)
+    except Exception:
+        return pd.DataFrame()
+
+
 def get_current_bar_health() -> dict[str, object]:
     """Operational state for mutable current Bars, intentionally separate from historical publication."""
     try:
@@ -594,7 +609,8 @@ def get_current_bar_health() -> dict[str, object]:
         clock: dict[str, object] = {"status": "healthy"}
     except LiveClockUnhealthy as exc:
         clock = {"status": "unhealthy", "detail": str(exc)}
-    query = """
+    frame = query_dataframe(
+        """
         select count(*) filter (where state='staged')::int as staged_count,
                count(*) filter (where state='staged' and interval_start +
                    (case freq when '30m' then interval '30 minutes' else interval '1 minute' end) + interval '7 seconds' < now())::int as overdue_staged_count,
@@ -609,20 +625,16 @@ def get_current_bar_health() -> dict[str, object]:
                max(selected_at) filter (where freq='1m') as last_selected_1m_at,
                max(selected_at) filter (where freq='30m') as last_selected_30m_at
         from live.stock_bar_selected
-        """
-    # Optional staging failures must not trigger query_dataframe's shared cooldown.
-    # Exhaust the single-row aggregate so the cursor is released before returning.
-    try:
-        rows = [row for batch in stream_query_batches(query, batch_size=1) for row in batch]
-    except Exception:
-        rows = []
-    if not rows:
+        """,
+        optional_health=True,
+    )
+    if frame.empty:
         return {
             "status": "unhealthy", "capabilities": ["1m", "30m"], "clock": clock,
             "worker": {"status": "unknown"}, "providers": {"primary": "mootdx", "fallback": "opentdx", "validator": "efinance"},
             "finalizer": {"status": "unknown"}, "detail": "live staging state is unavailable",
         }
-    row = rows[0]
+    row = frame.iloc[0]
     staged_count = int(row.get("staged_count", 0) or 0)
     overdue_staged_count = int(row.get("overdue_staged_count", 0) or 0)
     failed_count = int(row.get("failed_count", 0) or 0)
