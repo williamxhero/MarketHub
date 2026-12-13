@@ -4,6 +4,9 @@ import argparse
 import ast
 from hashlib import sha256
 import json
+import os
+import shutil
+import subprocess
 from pathlib import Path, PurePosixPath
 import runpy
 import tarfile
@@ -259,8 +262,83 @@ def _has_required_stock_backfill_module(
     return required <= functions
 
 
+def _check_bash_syntax(path: str, source: bytes) -> None:
+    # Windows' system bash.exe launches WSL. Use the local Git for Windows
+    # parser instead, without sourcing startup files or executing the script.
+    if os.name == "nt":
+        git = shutil.which("git.exe")
+        parser = Path(git).resolve().parents[1] / "bin/bash.exe" if git else None
+    else:
+        parser = shutil.which("bash")
+    if not parser or b"\0" in source:
+        raise ValueError(f"cannot check Bash syntax: {path}")
+    env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+    try:
+        result = subprocess.run(
+            [parser, "--noprofile", "--norc", "-n"], input=source, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"cannot check Bash syntax: {path}") from exc
+    if result.returncode:
+        raise ValueError(f"invalid Bash syntax: {path}")
+
+
+def _check_backfill_scripts(archive: tarfile.TarFile) -> None:
+    root = "MarketHub/scripts/maintenance"
+    installer = "MarketHub/install_markethub.py"
+    names = set(archive.getnames())
+    scripts = None
+    if installer in names:
+        # Inspect the static install plan without importing any archived code.
+        for node in _module_body(archive, installer):
+            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if not any(isinstance(t, ast.Name) and t.id == "BACKFILL_SCRIPTS" for t in targets):
+                continue
+            if scripts is not None or isinstance(node, ast.AugAssign) or not isinstance(node.value, (ast.Tuple, ast.List)):
+                raise ValueError("expected one literal BACKFILL_SCRIPTS declaration")
+            scripts = set()
+            for item in node.value.elts:
+                if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                    raise ValueError("invalid BACKFILL_SCRIPTS entry")
+                name = item.value
+                if not name or name in scripts or name in {".", ".."} or "/" in name or "\\" in name:
+                    raise ValueError(f"invalid backfill script name: {name!r}")
+                scripts.add(name)
+                path = f"{root}/{name}"
+                if path not in names or not (source := _archive_file(archive, path)).strip():
+                    raise ValueError(f"missing or empty backfill script: {path}")
+                if name.endswith(".py"):
+                    compile(source, path, "exec", dont_inherit=True)
+                elif name.endswith(".sh"):
+                    _check_bash_syntax(path, source)
+            if not scripts:
+                raise ValueError("empty BACKFILL_SCRIPTS declaration")
+
+    approval = f"{root}/backfill_source_approval.py"
+    if approval not in names:
+        return
+    required = any(
+        (isinstance(node, ast.Import) and any(alias.name == "backfill_phields" for alias in node.names))
+        or (isinstance(node, ast.ImportFrom) and node.module == "backfill_phields")
+        for statement in _module_body(archive, approval)
+        for node in ast.walk(statement)
+    )
+    if required:
+        bridge = f"{root}/backfill_phields.py"
+        if scripts is None or not {"backfill_source_approval.py", "backfill_phields.py"} <= scripts:
+            raise ValueError("BACKFILL_SCRIPTS omits the phields approval dependency")
+        if bridge not in names or not any(
+            isinstance(node, ast.FunctionDef) and node.name == "replay" for node in _module_body(archive, bridge)
+        ):
+            raise ValueError("missing backfill_phields.replay")
+
+
 def check_stock_backfill_dependencies(archive: tarfile.TarFile) -> None:
     """Check that required stock-backfill definitions are present in an open archive."""
+    _check_backfill_scripts(archive)
     missing = []
     if not _has_capture_maintenance_lock(archive):
         missing.append("QuoteMux capture maintenance lock")
