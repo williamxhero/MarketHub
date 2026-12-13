@@ -3918,6 +3918,7 @@
           "metrics": [
             "global_duplicate_stock_key_count",
             "global_stock_daily_core_null_count",
+            "global_stock_daily_invalid_volume_count",
             "global_stock_daily_without_ref_count",
             "global_active_stock_without_daily_count",
             "global_missing_board_type_column_count",
