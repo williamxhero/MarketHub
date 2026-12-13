@@ -27,6 +27,8 @@ from backfill_contracts import (
 )
 
 
+PHIELDS_PROVIDER = "phields_l2_archive"
+PHIELDS_INDEX = "markethub-phields-l2-originals-index-v1"
 APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
 # MarketHub #41 records the ordinary SH/SZ traded roster for this exact recovery.
@@ -132,6 +134,10 @@ def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -
         raise ValueError(f"source approval does not match the dated input provenance: {stage}")
     require_non_tushare_source_package(review["provider"])
     published = review["source_published_at"]
+    if review["provider"].casefold() == PHIELDS_PROVIDER and (
+        review["provider"] != PHIELDS_PROVIDER or stage != "money_flow" or published is None
+    ):
+        raise ValueError("phields requires its exact money flow provider and an explicit publication time")
     if published is not None and (
         not _text(published) or datetime.fromisoformat(published).utcoffset() is None
     ):
@@ -391,10 +397,72 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
     return (pin, position, field), number
 
 
+def _phields_yuan(row: dict, field: str) -> str:
+    # Use the original JSON literal. Neither float rounding nor a Decimal context
+    # rounding a sub-cent discrepancy away can establish an exact match.
+    amount = _normalized_number(row, field)
+    if not amount:
+        return "0.00"
+    if not -2 <= amount.adjusted() < 18:
+        raise ValueError(f"phields amount outside the supported range: {field}")
+    scaled = _shift_decimal(amount, 2)
+    cents = int(scaled)
+    if cents != scaled:
+        raise ValueError(f"phields requires exact cents: {field}")
+    sign = "-" if cents < 0 else ""
+    return f"{sign}{abs(cents) // 100}.{abs(cents) % 100:02d}"
+
+
+def _verify_phields(
+    directory_fd: int, stage: str, entry: dict, input_sha256: str, index: dict, approved: dict[str, int],
+) -> set[str]:
+    """Bind the independently approved index to raw shards and replay every amount."""
+    if (stage != "money_flow" or entry["provider"] != PHIELDS_PROVIDER
+            or not isinstance(index, dict) or index.get("format") != PHIELDS_INDEX):
+        raise ValueError("phields requires its dedicated money flow index")
+
+    import backfill_phields as source
+
+    # The calendar is the primary object. The index pins the other six
+    # originals as well. No generic CSV or caller-provided receipt is evidence.
+    expected = {
+        "format": PHIELDS_INDEX, "stage": stage, "provider": PHIELDS_PROVIDER,
+        "effective_trade_date": TARGET_TRADE_DATE, "input_sha256": input_sha256,
+        "revision": source.REVISION, "algorithm": source.ALGORITHM,
+        "calculation_sha256": source.CALCULATION_SHA256, "objects": source.OBJECTS,
+    }
+    if ({k: x for k, x in index.items() if k != "rows"} != expected
+            or entry["raw_sha256"] != source.OBJECTS["ticker_calendar.parquet"]
+            or approved != source.SIZES):
+        raise ValueError("phields evidence differs from the fixed original set or calculation")
+
+    rows = entry["rows"]
+    bindings = index.get("rows")
+    if (len(rows) != 5216 or not _has_fields(bindings, {r["code"] for r in rows})
+            or len(bindings) != len(rows)
+            or stock_universe_digest({r["code"]: r["market"] for r in rows}) != TARGET_STOCK_UNIVERSE_SHA256):
+        raise ValueError("phields stock coverage mismatch")
+
+    stream = StringIO(newline="")
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(("symbol", "trade_date", *MONEY_FLOW_FIELDS))
+    for row in rows:
+        code = row["code"]
+        if (not _has_fields(row, {"code", "market", "trade_date", *MONEY_FLOW_FIELDS})
+                or row["trade_date"] != APPROVED_DAY or bindings[code] != _canonical_sha256(row)):
+            raise ValueError(f"phields normalized row mismatch: {code}")
+        symbol = code + (".SH" if row["market"] == "SHSE" else ".SZ")
+        writer.writerow((symbol, TARGET_TRADE_DATE, *(_phields_yuan(row, f) for f in MONEY_FLOW_FIELDS)))
+    source.replay(directory_fd, approved, stream.getvalue().encode("ascii"))
+    return set(approved)
+
+
 def _verify_index(
     directory_fd: int, stage: str, entry: dict, input_sha256: str, pin: str, approved_objects: dict[str, int],
 ) -> set[str]:
     index = _json(_read_evidence(directory_fd, f"{pin}.index.json", pin, MAX_ORIGINAL_INDEX_BYTES))
+    if entry["provider"].casefold() == PHIELDS_PROVIDER:
+        return _verify_phields(directory_fd, stage, entry, input_sha256, index, approved_objects)
     if isinstance(index, dict) and index.get("format") == "markethub-stock-backfill-originals-index-v1":
         raise ValueError(f"formal stock backfill requires a v2 originals index with numeric value bindings: {stage}")
     if (not _has_fields(index, {"format", "stage", "provider", "effective_trade_date", "input_sha256",
