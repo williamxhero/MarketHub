@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 from types import ModuleType
 from typing import TYPE_CHECKING
+import unicodedata
 
 import psycopg
 from psycopg import sql
@@ -407,6 +408,14 @@ def _load_catalog_review(path: Path, pin: str, report: dict, daily: dict, bands:
     listed = {key for key, row in catalog.items() if row["status"] == "L"}
     priced = set(daily) - {cdr}
     compare_keys(set(bands) - {cdr}, listed, "formal ordinary catalog L partition")
+    st_index = DAILY_COLUMNS.index("is_st")
+    for key in sorted(priced):
+        require(key in listed, f"priced ordinary security missing from dated L membership: {key}")
+        name = catalog[key].get("name")
+        require(isinstance(name, str) and name.strip(), f"missing dated listing name: {key}")
+        normalized = "".join(unicodedata.normalize("NFKC", name).split()).upper()
+        require(daily[key][st_index] is normalized.startswith(("ST", "*ST")),
+                f"daily is_st differs from dated listing name: {key}")
     roster_sha256 = sha256(json.dumps(sorted(listed), separators=(",", ":")).encode("ascii")).hexdigest()
     require(ordinary["roster_sha256"] == roster_sha256
             and ordinary["unpriced_listed_securities"] == [list(key) for key in sorted(listed - priced)]
