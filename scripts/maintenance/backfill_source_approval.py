@@ -15,6 +15,8 @@ import stat
 from zlib import error as ZlibError
 
 from backfill_contracts import (
+    FileFloat,
+    FileMoneyFlowRow,
     MARKET_SCOPE,
     MAX_FILE_INPUT_BYTES,
     MONEY_FLOW_FIELDS,
@@ -30,7 +32,7 @@ TARGET_TRADE_DATE = "2026-11-19"
 # MarketHub #41 records the ordinary SH/SZ traded roster for this exact recovery.
 TARGET_STOCK_UNIVERSE_SHA256 = "f46a35f56e840f2855a544fe9bd02db28215c5d7de6f4d190dbacf351f865cf3"
 APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v2"
-ORIGINAL_INDEX_FORMAT = "markethub-stock-backfill-originals-index-v1"
+ORIGINAL_INDEX_FORMAT = "markethub-stock-backfill-originals-index-v2"
 APPROVAL_PATH_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL"
 APPROVAL_PIN_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL_SHA256"
 APPROVAL_RAW_ENV = "MARKETHUB_BACKFILL_SOURCE_RAW_DIRECTORY"
@@ -84,10 +86,17 @@ def _reject_constant(constant: str) -> None:
     raise ValueError(f"invalid JSON constant in source evidence: {constant}")
 
 
+def _decimal_literal(literal: str) -> Decimal:
+    # A valid zero may have an exponent outside the Decimal constructor's range.
+    if not literal.lower().partition("e")[0].strip("+-0."):
+        return Decimal(0)
+    return Decimal(literal)
+
+
 def _json(data: bytes) -> object:
     try:
         return json.loads(
-            data, object_pairs_hook=unique_json_keys, parse_constant=_reject_constant, parse_float=Decimal,
+            data, object_pairs_hook=unique_json_keys, parse_constant=_reject_constant, parse_float=_decimal_literal,
         )
     except InvalidOperation as exc:
         raise ValueError("original JSON contains an invalid numeric value") from exc
@@ -253,17 +262,49 @@ def _populated(value: object) -> bool:
     return value is not None and (not isinstance(value, str) or bool(value.strip()))
 
 
-def _source_number(value: object) -> bool:
+def _source_number(value: object) -> Decimal | None:
     if type(value) is int:
-        return True
+        return Decimal(value)
     if isinstance(value, Decimal):
-        return value.is_finite()
+        return value if value.is_finite() else None
     if not isinstance(value, str) or not CSV_JSON_NUMBER.fullmatch(value.strip()):
-        return False
+        return None
     try:
-        return Decimal(value.strip()).is_finite()
+        number = _decimal_literal(value.strip())
     except InvalidOperation:
-        return False
+        return None
+    return number if number.is_finite() else None
+
+
+def _normalized_number(row: dict, field: str) -> Decimal:
+    value = row[field]
+    if type(value) is int:
+        return Decimal(value)
+    if isinstance(value, float) and math.isfinite(value):
+        try:
+            if isinstance(row, FileMoneyFlowRow) and field in row.literals:
+                return row.amount(field)
+            if isinstance(value, FileFloat):
+                exact = _decimal_literal(value.literal)
+                if exact.is_finite() and (value or not exact):
+                    return exact
+        except (InvalidOperation, RuntimeError) as exc:
+            raise ValueError(f"invalid normalized financial number: {field}") from exc
+    raise ValueError(f"invalid normalized financial number: {field}")
+
+
+def _shift_decimal(value: Decimal, shift: int) -> Decimal:
+    if not value:
+        return Decimal(0)
+    sign, digits, exponent = value.as_tuple()
+    # Moving the exponent is exact and does not materialize a power of ten.
+    try:
+        shifted = Decimal((sign, digits, exponent + shift))
+    except (InvalidOperation, OverflowError) as exc:
+        raise ValueError("shifted original financial number is outside the decimal range") from exc
+    if not shifted.is_finite():
+        raise ValueError("shifted original financial number is outside the decimal range")
+    return shifted
 
 
 def _unpack_original(payload: bytes) -> bytes:
@@ -305,7 +346,7 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
     return spec, document, date_pointer
 
 
-def _source_cell(reference: object, originals: dict, code: str, market: str) -> tuple:
+def _source_cell(reference: object, originals: dict, code: str, market: str) -> tuple[tuple, Decimal]:
     if (not _has_fields(reference, {"raw_sha256", "record", "field"})
             or not _digest(reference["raw_sha256"]) or not _text(reference["field"])):
         raise ValueError("invalid stock backfill original field reference")
@@ -344,15 +385,18 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
     }
     if field in identity_columns or date_field_at_location:
         raise ValueError("stock backfill original identity cannot supply a financial field")
-    if not _source_number(record.get(field)):
+    number = _source_number(record.get(field))
+    if number is None:
         raise ValueError("stock backfill original reference has no numeric financial field")
-    return pin, position, field
+    return (pin, position, field), number
 
 
 def _verify_index(
     directory_fd: int, stage: str, entry: dict, input_sha256: str, pin: str, approved_objects: dict[str, int],
 ) -> set[str]:
     index = _json(_read_evidence(directory_fd, f"{pin}.index.json", pin, MAX_ORIGINAL_INDEX_BYTES))
+    if isinstance(index, dict) and index.get("format") == "markethub-stock-backfill-originals-index-v1":
+        raise ValueError(f"formal stock backfill requires a v2 originals index with numeric value bindings: {stage}")
     if (not _has_fields(index, {"format", "stage", "provider", "effective_trade_date", "input_sha256",
                                 "objects", "rows"})
             or index["format"] != ORIGINAL_INDEX_FORMAT or index["stage"] != stage
@@ -386,20 +430,26 @@ def _verify_index_row(binding: object, row: dict, fields: set[str], originals: d
         raise ValueError("normalized row SHA-256 disagrees")
     if not fields <= row.keys() or not _has_fields(binding["fields"], fields):
         raise ValueError("originals index has incomplete or unexpected field coverage")
-    for field in fields:
-        value = row[field]
-        if type(value) is not int and not (isinstance(value, float) and math.isfinite(value)):
-            raise ValueError(f"invalid normalized financial number: {field}")
     used_pins: set[str] = set()
+    assigned_value_cells = set()
     assigned_cell_groups = set()
-    for field, refs in binding["fields"].items():
-        if not isinstance(refs, list) or not refs:
-            raise ValueError(f"original financial field has no references: {field}")
-        cells = frozenset(_source_cell(ref, originals, row["code"], row["market"]) for ref in refs)
-        if len(cells) != len(refs):
+    for field, financial in binding["fields"].items():
+        if not _has_fields(financial, {"value", "decimal_shift", "support"}):
+            raise ValueError(f"original financial field requires a value, decimal shift and support list: {field}")
+        shift, support = financial["decimal_shift"], financial["support"]
+        if type(shift) is not int or not -12 <= shift <= 12 or not isinstance(support, list):
+            raise ValueError(f"invalid original financial field decimal shift or support: {field}")
+        anchor, original = _source_cell(financial["value"], originals, row["code"], row["market"])
+        cells = frozenset([anchor, *(_source_cell(ref, originals, row["code"], row["market"])[0] for ref in support)])
+        if len(cells) != len(support) + 1:
             raise ValueError(f"duplicate original financial field reference: {field}")
         if cells in assigned_cell_groups:
             raise ValueError(f"original cell group reused for distinct financial fields: {field}")
+        if anchor in assigned_value_cells:
+            raise ValueError(f"original value cell reused for distinct financial fields: {field}")
+        if _shift_decimal(original, shift) != _normalized_number(row, field):
+            raise ValueError(f"normalized financial number differs from its shifted original value: {field}")
+        assigned_value_cells.add(anchor)
         assigned_cell_groups.add(cells)
         used_pins.update(pin for pin, _, _ in cells)
     return used_pins
