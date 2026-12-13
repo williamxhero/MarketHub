@@ -161,6 +161,7 @@ BACKFILL_SCRIPTS = (
     "atomic_stock_finance.py",
     "backfill_contracts.py",
     "backfill_source_approval.py",
+    "backfill_phields.py",
     "backfill_stock_money_flow.py",
     "backfill_stock_market_indicators.py",
     "backfill_stock_price_band.py",
