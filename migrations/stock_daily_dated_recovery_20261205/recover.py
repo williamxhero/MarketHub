@@ -135,8 +135,16 @@ def adjusted_interval(price, factor) -> tuple[Fraction, Fraction]:
             (price + HALF_CENT) * (factor + HALF_FACTOR_UNIT))
 
 
+def _stored_neighbors(cursor, date: str, market: str) -> list[dict]:
+    return cursor.execute("""
+        select market, code, close, pre_close, adj_factor, amount, volume from fact.stock_daily_1d
+        where trade_date = %s and market = %s and is_suspended is false
+    """, (date, market)).fetchall()
+
+
 def _market_factor_continuity(
     cursor, day: str, market: str, daily: dict, approved_sessions: dict[str, BasisSession] | None = None,
+    *, preview: dict | None = None,
 ) -> dict:
     # Select by calendar, never by the closest available price. Every intervening
     # calendar date must be explicitly closed, including weekends and holidays.
@@ -177,20 +185,46 @@ def _market_factor_continuity(
         disjoint = []
         approved = approved_sessions[side] if approved_sessions is not None else None
         compared_codes = set()
+        waived = set()
         if approved is not None:
             require(date is not None and approved.trade_date == date,
                     f"approved factor {side} does not match the adjacent open session: {market}")
+        if approved is not None and preview is not None and date is not None:
+            waived.update(row["code"] for row in cursor.execute("""
+                select code from fact.stock_suspension_history
+                where market = %s and status = 'suspended'
+                  and suspend_start_date <= %s and suspend_end_date >= %s
+            """, (market, date, date)).fetchall())
+            if side == "previous":
+                lifecycle_rows = cursor.execute(
+                    "select code from ref.stock "
+                    "where market = %s and identity_status = 'authoritative' "
+                    "and listed_date > %s and listed_date <= %s",
+                    (market, date, day),
+                ).fetchall()
+            else:
+                lifecycle_rows = cursor.execute(
+                    "select code from ref.stock "
+                    "where market = %s and identity_status = 'authoritative' "
+                    "and delisted_date > %s and delisted_date <= %s",
+                    (market, day, date),
+                ).fetchall()
+            waived.update(row["code"] for row in lifecycle_rows)
+            waived.intersection_update(code for _, code in daily)
         if date is not None:
-            rows = cursor.execute("""
-                select market, code, close, pre_close, adj_factor, amount, volume from fact.stock_daily_1d
-                where trade_date = %s and market = %s and is_suspended is false
-            """, (date, market)).fetchall()
+            if preview is not None and date in preview:
+                rows = preview[date][market]
+            else:
+                rows = _stored_neighbors(cursor, date, market)
             for row in rows:
                 key = row["market"], row["code"]
                 if key not in daily:
                     continue
                 price, factor = row["close" if previous else "pre_close"], row["adj_factor"]
                 usable = all(real_value(x) and x > 0 for x in (price, factor))
+                if preview is not None:
+                    require(usable and all(real_value(x) and x > 0 for x in (row["amount"], row["volume"])),
+                            f"unusable adjacent traded quote: {market}:{key[1]} {date}")
                 if approved is not None:
                     traded = all(real_value(x) and x > 0 for x in (row["amount"], row["volume"]))
                     require(usable and traded and approved.factors.get(key[1]) == factor,
@@ -205,10 +239,37 @@ def _market_factor_continuity(
                 if hi < target_lo or target_hi < lo:
                     disjoint.append(list(key))
         if approved is not None:
-            missing_trades = {code for code, factor in approved.factors.items() if factor is not None} - compared_codes
-            require(not missing_trades, f"approved factor {side} has missing traded quotes: {market} {sorted(missing_trades)[:5]}")
-        result[side] = {"trade_date": date, "compared": compared, "missing": len(daily) - compared,
-                        "disjoint_keys": sorted(disjoint)}
+            if preview is None:
+                missing_trades = {
+                    code for code, factor in approved.factors.items() if factor is not None
+                } - compared_codes
+                require(
+                    not missing_trades,
+                    f"approved factor {side} has missing traded quotes: {market} "
+                    f"{sorted(missing_trades)[:5]}",
+                )
+            else:
+                scoped_codes = {code for _, code in daily}
+                contradictory = compared_codes & waived
+                require(
+                    not contradictory,
+                    f"a security is both traded and waived: {market} {sorted(contradictory)[:5]}",
+                )
+                missing_trades = scoped_codes - compared_codes - waived
+                require(
+                    not missing_trades,
+                    f"approved {side} quote gap: {market} {sorted(missing_trades)[:5]}",
+                )
+        side_result = {
+            "trade_date": date,
+            "compared": compared,
+            "missing": len(daily) - compared,
+            "disjoint_keys": sorted(disjoint),
+        }
+        if preview is not None:
+            side_result["missing"] = max(0, side_result["missing"] - len(waived))
+            side_result["waived_missing"] = len(waived)
+        result[side] = side_result
     status = "incomplete" if target_is_open is not True or unpaired else "consistent"
     if result["previous"]["disjoint_keys"] or result["next"]["disjoint_keys"]:
         status = "disjoint"
@@ -218,6 +279,7 @@ def _market_factor_continuity(
 
 def factor_continuity(
     cursor, day: str, daily: dict, *, markets: Iterable[str] = (), basis: AdjustmentBasis | None = None,
+    preview: dict | None = None,
 ) -> dict:
     """Compare only observed pairs. Overlap does not certify the absolute factor basis."""
     per_market = {}
@@ -227,7 +289,9 @@ def factor_continuity(
     for market in sorted(represented):
         scoped_daily = {key: row for key, row in daily.items() if key[0] == market}
         sessions = basis.sessions[market] if basis is not None else None
-        per_market[market] = _market_factor_continuity(cursor, day, market, scoped_daily, sessions)
+        per_market[market] = _market_factor_continuity(
+            cursor, day, market, scoped_daily, sessions, preview=preview,
+        )
 
     result = {}
     for side in ("previous", "next"):
