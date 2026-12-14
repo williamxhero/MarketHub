@@ -29,11 +29,13 @@ from quotemux.infra.db import config
 from recover import (
     BAND_COLUMNS,
     DAILY_COLUMNS,
+    adjusted_interval,
     check_existing,
     check_reference,
     checked_payload,
     factor_continuity,
     read_target,
+    real_value,
     stored_coverage_scope,
 )
 
@@ -41,6 +43,225 @@ WINDOW_APPROVAL_FORMAT = "markethub-dated-adjustment-window-approval-v1"
 WINDOW_INPUT_FORMAT = "markethub-dated-stock-recovery-window-v1"
 WINDOW_SESSION_FORMAT = "markethub-adjustment-window-session-v1"
 SIDES = {"previous", "target", "next"}
+
+
+def _window_market_continuity(
+    cursor,
+    day: str,
+    market: str,
+    daily: dict,
+    approved_sessions: dict[str, Session],
+    candidates: dict[str, dict[str, list[dict]]],
+    reviewed_changes: list[dict],
+) -> dict:
+    neighbors = cursor.execute(
+        """
+        with target as (
+            select (select is_open from ref.trade_calendar
+                    where exchange = %(market)s and trade_date = %(day)s) as is_open
+        ), adjacent(side, neighbor) as (
+            select 'previous', max(trade_date) from ref.trade_calendar
+            where exchange = %(market)s and is_open and trade_date < %(day)s
+            union all
+            select 'next', min(trade_date) from ref.trade_calendar
+            where exchange = %(market)s and is_open and trade_date > %(day)s
+        )
+        select side, target.is_open as target_is_open,
+               case when target.is_open and abs(neighbor - %(day)s::date) - 1 = (
+            select count(distinct trade_date) from ref.trade_calendar
+            where exchange = %(market)s and is_open is false
+              and trade_date > least(neighbor, %(day)s::date)
+              and trade_date < greatest(neighbor, %(day)s::date)
+        ) then to_char(neighbor, 'YYYY-MM-DD') end as trade_date
+        from adjacent cross join target
+        """,
+        {"day": day, "market": market},
+    ).fetchall()
+    target_open = neighbors[0]["target_is_open"]
+    target_session = approved_sessions["target"]
+    require(
+        target_open is True and target_session.trade_date == day,
+        f"approved factor target has no matching open session: {market}",
+    )
+    expected_target = {code: row[-1] for (_, code), row in daily.items()}
+    require(
+        target_session.factors == expected_target,
+        f"approved target factors differ from recovery: {market}",
+    )
+    unpaired = set(daily)
+    result = {}
+    for neighbor in neighbors:
+        side, neighbor_day = neighbor["side"], neighbor["trade_date"]
+        previous = side == "previous"
+        approved = approved_sessions[side]
+        require(
+            neighbor_day is not None and approved.trade_date == neighbor_day,
+            f"approved factor {side} does not match the adjacent open session: {market}",
+        )
+        lifecycle_waivers = set()
+        for change in reviewed_changes:
+            if change["market"] != market:
+                continue
+            effective = change["effective_date"]
+            if previous and change["action"] == "listed" and neighbor_day < effective <= day:
+                lifecycle_waivers.add((market, change["code"]))
+            if not previous and change["action"] == "delisted" and day < effective <= neighbor_day:
+                lifecycle_waivers.add((market, change["code"]))
+        lifecycle_query = (
+            "select code from ref.stock where market = %s and identity_status = 'authoritative' "
+            "and listed_date > %s and listed_date <= %s"
+            if previous
+            else "select code from ref.stock where market = %s "
+            "and identity_status = 'authoritative' "
+            "and delisted_date > %s and delisted_date <= %s"
+        )
+        lifecycle_waivers.update(
+            (market, row["code"])
+            for row in cursor.execute(
+                lifecycle_query,
+                (market, neighbor_day, day) if previous else (market, day, neighbor_day),
+            ).fetchall()
+        )
+        lifecycle_waivers.intersection_update(daily)
+        halted = {
+            (market, row["code"])
+            for row in cursor.execute(
+                """select code from fact.stock_suspension_history
+                   where market = %s and status = 'suspended'
+                     and suspend_start_date <= %s and suspend_end_date >= %s""",
+                (market, neighbor_day, neighbor_day),
+            ).fetchall()
+        }
+        waived = (lifecycle_waivers | halted) & set(daily)
+        rows = (
+            candidates[neighbor_day][market]
+            if neighbor_day in candidates
+            else cursor.execute(
+                """select market, code, close, pre_close, adj_factor, amount, volume
+               from fact.stock_daily_1d
+               where trade_date = %s and market = %s and is_suspended is false""",
+                (neighbor_day, market),
+            ).fetchall()
+        )
+        compared_codes, disjoint = set(), []
+        target_index = DAILY_COLUMNS.index("pre_close" if previous else "close")
+        compared = 0
+        for row in rows:
+            key = row["market"], row["code"]
+            if key not in daily:
+                continue
+            price, factor = row["close" if previous else "pre_close"], row["adj_factor"]
+            require(
+                all(
+                    real_value(value) and value > 0
+                    for value in (price, factor, row["amount"], row["volume"])
+                ),
+                f"unusable adjacent traded quote: {market}:{key[1]} {neighbor_day}",
+            )
+            require(
+                approved.factors.get(key[1]) == factor,
+                f"factor differs from adjacent quote: {market}:{key[1]} {neighbor_day}",
+            )
+            require(
+                key not in waived,
+                f"a security is both traded and waived: {market}:{key[1]} {neighbor_day}",
+            )
+            compared_codes.add(key[1])
+            compared += 1
+            unpaired.discard(key)
+            low, high = adjusted_interval(price, factor)
+            target_low, target_high = adjusted_interval(daily[key][target_index], daily[key][-1])
+            if high < target_low or target_high < low:
+                disjoint.append(list(key))
+        missing = (
+            {code for _, code in daily}
+            - compared_codes
+            - {code for venue, code in waived if venue == market}
+        )
+        allowed_nulls = {code for code, factor in approved.factors.items() if factor is None}
+        missing -= allowed_nulls
+        require(not missing, f"approved {side} quote gap: {market} {sorted(missing)[:5]}")
+        result[side] = {
+            "trade_date": neighbor_day,
+            "compared": compared,
+            "missing": max(0, len(daily) - compared - len(waived) - len(allowed_nulls)),
+            "waived_missing": len(waived | {(market, code) for code in allowed_nulls}),
+            "disjoint_keys": sorted(disjoint),
+        }
+    status = "incomplete" if target_open is not True or unpaired else "consistent"
+    if any(result[side]["disjoint_keys"] for side in ("previous", "next")):
+        status = "disjoint"
+    return {
+        **result,
+        "target_is_open": target_open,
+        "status": status,
+        "unpaired_keys": [list(key) for key in sorted(unpaired)],
+    }
+
+
+def _window_factor_continuity(cursor, day, daily, basis, candidates, reviewed_changes) -> dict:
+    per_market = {}
+    for market in sorted({venue for venue, _ in daily} | set(MARKET_PREFIXES)):
+        scoped = {key: row for key, row in daily.items() if key[0] == market}
+        per_market[market] = _window_market_continuity(
+            cursor,
+            day,
+            market,
+            scoped,
+            basis.sessions[market],
+            candidates,
+            reviewed_changes,
+        )
+    combined = {}
+    for side in ("previous", "next"):
+        reports = [data[side] for data in per_market.values()]
+        dates = {item["trade_date"] for item in reports}
+        combined[side] = {
+            "trade_date": next(iter(dates)) if len(dates) == 1 else None,
+            "compared": sum(item["compared"] for item in reports),
+            "missing": sum(item["missing"] for item in reports),
+            "disjoint_keys": sorted(key for item in reports for key in item["disjoint_keys"]),
+        }
+    statuses = {item["status"] for item in per_market.values()}
+    status = (
+        "disjoint"
+        if "disjoint" in statuses
+        else "consistent"
+        if statuses == {"consistent"}
+        else "incomplete"
+    )
+    return {
+        **combined,
+        "status": status,
+        "unpaired_keys": sorted(
+            key for item in per_market.values() for key in item["unpaired_keys"]
+        ),
+        "markets": per_market,
+    }
+
+
+def _diagnostic_basis(basis: AdjustmentBasis, daily: dict) -> AdjustmentBasis:
+    """Project approved sessions to target-day keys for the legacy diagnostic."""
+    scope_codes = {
+        market: {code for venue, code in daily if venue == market} for market in MARKET_PREFIXES
+    }
+    return AdjustmentBasis(
+        basis.approval_sha256,
+        {
+            market: {
+                side: Session(
+                    session.trade_date,
+                    {
+                        code: value
+                        for code, value in session.factors.items()
+                        if code in scope_codes[market]
+                    },
+                )
+                for side, session in series.items()
+            }
+            for market, series in basis.sessions.items()
+        },
+    )
 
 
 def _object(value: object, fields: set[str], label: str) -> dict:
@@ -465,23 +686,24 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 ).hexdigest(),
             }
             basis_view = _for_target(basis, day)
+            diagnostic_basis = _diagnostic_basis(basis_view, daily)
             try:
                 before = factor_continuity(
                     cursor,
                     day,
                     daily,
                     markets=set(MARKET_PREFIXES),
-                    basis=basis_view,
+                    basis=diagnostic_basis,
                 )
             except ScopeError as error:
                 before = {"status": "rejected", "reason": str(error)}
-            result = factor_continuity(
+            result = _window_factor_continuity(
                 cursor,
                 day,
                 daily,
-                markets=set(MARKET_PREFIXES),
-                basis=basis_view,
-                preview=candidates,
+                basis_view,
+                candidates,
+                report["reviewed_changes"],
             )
             market_details = {
                 market: {
