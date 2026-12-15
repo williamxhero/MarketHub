@@ -29,6 +29,16 @@ from backfill_contracts import (
 
 PHIELDS_PROVIDER = "phields_l2_archive"
 PHIELDS_INDEX = "markethub-phields-l2-originals-index-v1"
+SUPERMIND_PROVIDER = "supermind_archive"
+SUPERMIND_INDEX = "markethub-supermind-originals-index-v1"
+SUPERMIND_ALGORITHM = "shsz-same-day-v1"
+SUPERMIND_CALCULATION_SHA256 = "698d439a76cefe41af41b454171056d0e4797eda2a00e77d3ccda269f378bb5b"
+SUPERMIND_INPUTS = {
+    "quote": "4712d7b0c961056d12f96ea4694f95a03a43ddbfdd47d27fec7c5b65af051fe9",
+    "valuation": "4c29e3e08c064ffe4118a59be7994271784501105c5f3985582313f7dbe22ee4",
+}
+SUPERMIND_SIZES = {SUPERMIND_INPUTS["quote"]: 572197, SUPERMIND_INPUTS["valuation"]: 1152490}
+SUPERMIND_REPLAY_FIELDS = {"total_share", "float_share", "total_mv", "float_mv", "turnover_rate"}
 APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
 # MarketHub #41 records the ordinary SH/SZ traded roster for this exact recovery.
@@ -151,6 +161,10 @@ def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -
         review["provider"] != PHIELDS_PROVIDER or stage != "money_flow" or published is None
     ):
         raise ValueError("phields requires its exact money flow provider and an explicit publication time")
+    if review["provider"].casefold() == SUPERMIND_PROVIDER and (
+        review["provider"] != SUPERMIND_PROVIDER or stage != "market_indicators" or published is None
+    ):
+        raise ValueError("supermind requires its exact market indicators provider and an explicit publication time")
     if published is not None and (
         not _text(published) or datetime.fromisoformat(published).utcoffset() is None
     ):
@@ -511,12 +525,105 @@ def _verify_phields(
     return set(approved)
 
 
+def _replay_supermind(directory_fd: int) -> list[dict[str, str]]:
+    try:
+        from quotemux_packages.supermind_archive import review
+    except ImportError as exc:
+        raise ValueError("supermind archive review package is required") from exc
+
+    raw = {
+        kind: _read_evidence(directory_fd, f"{pin}.raw", pin, SUPERMIND_SIZES[pin], size=SUPERMIND_SIZES[pin])
+        for kind, pin in SUPERMIND_INPUTS.items()
+    }
+    result = review(raw["quote"], raw["valuation"])
+    expected = {
+        "source": "supermind", "algorithm": SUPERMIND_ALGORITHM, "trade_date": TARGET_TRADE_DATE,
+        "inputs": SUPERMIND_INPUTS, "scope_sha256": TARGET_STOCK_UNIVERSE_SHA256,
+        "sha256": SUPERMIND_CALCULATION_SHA256,
+    }
+    if (not isinstance(result, dict) or result.get("admitted") is not False
+            or any(result.get(key) != value for key, value in expected.items())):
+        raise ValueError("supermind review identity, algorithm or calculation receipt differs")
+    payload = result.get("csv")
+    if type(payload) is not bytes or sha256(payload).hexdigest() != SUPERMIND_CALCULATION_SHA256:
+        raise ValueError("supermind replay output bytes differ from the fixed calculation")
+    return _read_csv_records(payload)
+
+
+def _verify_supermind(
+    directory_fd: int, stage: str, entry: dict, input_sha256: str, index: object, approved: dict[str, int],
+) -> set[str]:
+    if (stage != "market_indicators" or entry["provider"] != SUPERMIND_PROVIDER
+            or not isinstance(index, dict) or index.get("format") != SUPERMIND_INDEX):
+        raise ValueError("supermind requires its dedicated market indicators index")
+    expected = {
+        "format": SUPERMIND_INDEX, "stage": stage, "provider": SUPERMIND_PROVIDER,
+        "effective_trade_date": TARGET_TRADE_DATE, "input_sha256": input_sha256,
+        "algorithm": SUPERMIND_ALGORITHM, "calculation_sha256": SUPERMIND_CALCULATION_SHA256,
+        "inputs": SUPERMIND_INPUTS,
+    }
+    if ({key: value for key, value in index.items() if key not in {"objects", "rows"}} != expected
+            or entry["raw_sha256"] != SUPERMIND_INPUTS["quote"]):
+        raise ValueError("supermind index differs from the fixed originals or calculation")
+    schemas = index.get("objects")
+    if (not isinstance(schemas, dict) or not schemas or not all(_digest(pin) for pin in schemas)
+            or schemas.keys() & SUPERMIND_SIZES.keys()
+            or approved.keys() != schemas.keys() | SUPERMIND_SIZES.keys()
+            or any(approved[pin] != size for pin, size in SUPERMIND_SIZES.items())):
+        raise ValueError("supermind requires the exact fixed originals and declared supplemental objects")
+
+    fields = set(STAGE_UNITS[stage])
+    row_fields = fields | {"code", "market", "trade_date"}
+    rows = {}
+    for row in entry["rows"]:
+        if (not _has_fields(row, row_fields) or not isinstance(row["code"], str)
+                or row["market"] not in ("SHSE", "SZSE") or row["trade_date"] != APPROVED_DAY
+                or row["code"] in rows):
+            raise ValueError("supermind input has an invalid or duplicate normalized stock row")
+        rows[row["code"]] = row
+    bindings = index.get("rows")
+    if (len(rows) != 5216 or not _has_fields(bindings, set(rows))
+            or stock_universe_digest({code: row["market"] for code, row in rows.items()})
+            != TARGET_STOCK_UNIVERSE_SHA256):
+        raise ValueError("supermind stock coverage mismatch")
+
+    originals = {
+        raw_pin: _read_original(directory_fd, raw_pin, approved[raw_pin], spec)
+        for raw_pin, spec in schemas.items()
+    }
+    direct_fields = fields - SUPERMIND_REPLAY_FIELDS
+    replay_fields = {"symbol", "trade_date", *SUPERMIND_REPLAY_FIELDS}
+    used_pins: set[str] = set()
+    seen: set[str] = set()
+    for original in _replay_supermind(directory_fd):
+        if not _has_fields(original, replay_fields) or original["trade_date"] != TARGET_TRADE_DATE:
+            raise ValueError("supermind replay has unexpected fields or trade date")
+        code, _, suffix = original["symbol"].partition(".")
+        row = rows.get(code)
+        market = {"SH": "SHSE", "SZ": "SZSE"}.get(suffix)
+        if row is None or code in seen or row["market"] != market:
+            raise ValueError(f"supermind replay stock key differs from the normalized input: {original['symbol']}")
+        seen.add(code)
+        try:
+            for field in SUPERMIND_REPLAY_FIELDS:
+                if _source_number(original[field]) != _normalized_number(row, field):
+                    raise ValueError(f"normalized financial number differs from the exact supermind replay: {field}")
+            used_pins.update(_verify_index_row(bindings[code], row, direct_fields, originals))
+        except ValueError as exc:
+            raise ValueError(f"stock backfill originals index {stage}.{code}: {exc}") from exc
+    if seen != rows.keys() or used_pins != schemas.keys():
+        raise ValueError("supermind replay is incomplete or the index includes unused supplemental objects")
+    return used_pins | SUPERMIND_SIZES.keys()
+
+
 def _verify_index(
     directory_fd: int, stage: str, entry: dict, input_sha256: str, pin: str, approved_objects: dict[str, int],
 ) -> set[str]:
     index = _json(_read_evidence(directory_fd, f"{pin}.index.json", pin, MAX_ORIGINAL_INDEX_BYTES))
     if entry["provider"].casefold() == PHIELDS_PROVIDER:
         return _verify_phields(directory_fd, stage, entry, input_sha256, index, approved_objects)
+    if entry["provider"].casefold() == SUPERMIND_PROVIDER:
+        return _verify_supermind(directory_fd, stage, entry, input_sha256, index, approved_objects)
     if isinstance(index, dict) and index.get("format") == "markethub-stock-backfill-originals-index-v1":
         raise ValueError(f"formal stock backfill requires a v2 originals index with numeric value bindings: {stage}")
     if (not _has_fields(index, {"format", "stage", "provider", "effective_trade_date", "input_sha256",
