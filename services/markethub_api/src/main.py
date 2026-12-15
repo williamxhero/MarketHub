@@ -55,17 +55,29 @@ from starlette.routing import Match
 
 
 SYNC_ROUTE_THREAD_TOKENS = 100
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# Source releases keep the console beside the API. A wheel can live at
+# any depth and must not search unrelated ancestors for a console.
+_API_ROOT = Path(__file__).resolve().parent
+PROJECT_ROOT = (
+    _API_ROOT.parent.parent.parent
+    if _API_ROOT.parts[-3:] == ("services", "markethub_api", "src")
+    else _API_ROOT
+)
 CONSOLE_ROOT = PROJECT_ROOT / "services" / "markethub_console"
 CONSOLE_DIST_ROOT = CONSOLE_ROOT / "dist"
 CONSOLE_WEB_ROOT = CONSOLE_ROOT / "web"
 
 
-def _console_index_path() -> Path:
-    dist_index = CONSOLE_DIST_ROOT / "index.html"
-    if dist_index.is_file():
-        return dist_index
-    return CONSOLE_WEB_ROOT / "index.html"
+def _console_index_html() -> str:
+    for root in (CONSOLE_DIST_ROOT, CONSOLE_WEB_ROOT):
+        index = root / "index.html"
+        if not index.is_file():
+            continue
+        try:
+            return index.read_text(encoding="utf-8")
+        except (FileNotFoundError, IsADirectoryError):
+            continue
+    raise HTTPException(status_code=503, detail="MarketHub 管理控制台未安装")
 
 
 def _get_cors_origins() -> list[str]:
@@ -248,7 +260,7 @@ async def console() -> RedirectResponse:
 @app.get("/admin", response_class=HTMLResponse)
 @app.get("/admin/", response_class=HTMLResponse)
 async def admin_console() -> HTMLResponse:
-    return HTMLResponse(_console_index_path().read_text(encoding="utf-8"))
+    return HTMLResponse(_console_index_html())
 
 
 @app.get("/admin-console", response_class=HTMLResponse)

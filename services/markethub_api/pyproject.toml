@@ -23,4 +23,9 @@ py-modules = ["data_threads", "main", "openapi_docs"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["core*", "routers*", "services*"]
+include = ["core*", "routers*", "services*", "static"]
+namespaces = true
+
+[tool.setuptools.package-data]
+services = ["data_health_checks.json"]
+static = ["index.html", "favicon.svg"]
