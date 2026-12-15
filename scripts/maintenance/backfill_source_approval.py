@@ -47,9 +47,19 @@ VENUE_NAMES = {
     "SHSE": {"SH", "SHSE", "SSE", "XSHG", "SHANGHAI", "上海", "沪", "沪市", "上交所", "上海证券交易所"},
     "SZSE": {"SZ", "SZSE", "XSHE", "SHENZHEN", "深圳", "深", "深市", "深交所", "深圳证券交易所"},
 }
-MARKET_COLUMNS = {"market", "exchange", "venue"}
-DATE_COLUMNS = {"trade_date", "tradeDate", "trading_date"}
-CODE_COLUMNS = {"code", "symbol", "ticker", "stock_code", "stockCode", "security_code", "sec_code", "ts_code"}
+# Canonical names are only for checking identities. Raw field references
+# still use the exact original headings. Keep report/listing dates distinct.
+MARKET_COLUMNS = {"market", "exchange", "venue", "trademarket", "交易所", "交易市场"}
+# Eastmoney RPT_VALUEANALYSIS_DET board identifiers, scoped to TRADE_MARKET.
+TRADE_MARKET_CODES = {
+    "SHSE": {"069001001001", "069001001003", "069001001006"},
+    "SZSE": {"069001002001", "069001002002", "069001002005"},
+}
+DATE_COLUMNS = {"tradedate", "tradingdate", "交易日", "交易日期"}
+CODE_COLUMNS = {
+    "code", "symbol", "ticker", "stockcode", "securitycode", "seccode",
+    "secucode", "tscode", "证券代码", "股票代码",
+}
 STAGE_UNITS = {
     "money_flow": dict.fromkeys(MONEY_FLOW_FIELDS, "yuan"),
     "market_indicators": {
@@ -260,8 +270,17 @@ def _code_matches(value: object, code: str, market: str) -> bool:
     )
 
 
-def _market_matches(value: object, market: str) -> bool:
-    return isinstance(value, str) and value.strip().upper() in VENUE_NAMES[market]
+def _identity_key(column: str) -> str:
+    return "".join(column.casefold().split()).replace("_", "").replace("-", "")
+
+
+def _market_matches(value: object, market: str, column: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    token = value.strip().upper()
+    return token in VENUE_NAMES[market] or (
+        _identity_key(column) == "trademarket" and token in TRADE_MARKET_CODES[market]
+    )
 
 
 def _populated(value: object) -> bool:
@@ -372,23 +391,26 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
         date_field_at_location = False
     if not isinstance(record, dict) or not _code_matches(record.get(spec["code_field"]), code, market):
         raise ValueError("stock backfill original record has a different security code")
-    for column in CODE_COLUMNS & record.keys():
-        if _populated(record[column]) and not _code_matches(record[column], code, market):
-            raise ValueError("stock backfill original record has a different security code")
     market_column = spec.get("market_field")
-    if market_column is not None and not _market_matches(record.get(market_column), market):
+    if market_column is not None and not _market_matches(record.get(market_column), market, market_column):
         raise ValueError("stock backfill original record market differs from the stock")
-    for column in MARKET_COLUMNS & record.keys():
-        if _populated(record[column]) and not _market_matches(record[column], market):
-            raise ValueError("stock backfill original record market differs from the stock")
     if date_pointer is None and not _date_matches(record.get(spec["date_field"])):
         raise ValueError("stock backfill original record date differs from the target")
-    for column in DATE_COLUMNS & record.keys():
-        if _populated(record[column]) and not _date_matches(record[column]):
-            raise ValueError("stock backfill original record date differs from the target")
-    identity_columns = CODE_COLUMNS | MARKET_COLUMNS | DATE_COLUMNS | {
-        spec["code_field"], spec.get("date_field"), market_column,
-    }
+    identity_columns = {spec["code_field"], spec.get("date_field"), market_column}
+    for column, value in record.items():
+        key = _identity_key(column)
+        if key in CODE_COLUMNS:
+            if _populated(value) and not _code_matches(value, code, market):
+                raise ValueError("stock backfill original record has a different security code")
+        elif key in MARKET_COLUMNS:
+            if _populated(value) and not _market_matches(value, market, column):
+                raise ValueError("stock backfill original record market differs from the stock")
+        elif key in DATE_COLUMNS:
+            if _populated(value) and not _date_matches(value):
+                raise ValueError("stock backfill original record date differs from the target")
+        else:
+            continue
+        identity_columns.add(column)
     if field in identity_columns or date_field_at_location:
         raise ValueError("stock backfill original identity cannot supply a financial field")
     number = _source_number(record.get(field))
