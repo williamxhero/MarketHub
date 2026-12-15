@@ -7,6 +7,7 @@ import json
 from argparse import Namespace
 from dataclasses import dataclass
 from datetime import date
+from fractions import Fraction
 from hashlib import sha256
 from itertools import pairwise
 from pathlib import Path
@@ -29,6 +30,8 @@ from quotemux.infra.db import config
 from recover import (
     BAND_COLUMNS,
     DAILY_COLUMNS,
+    HALF_CENT,
+    HALF_FACTOR_UNIT,
     adjusted_interval,
     check_existing,
     check_reference,
@@ -45,6 +48,36 @@ WINDOW_SESSION_FORMAT = "markethub-adjustment-window-session-v1"
 SIDES = {"previous", "target", "next"}
 
 
+def _check_factor_path_edge(reachable, key, left, right) -> None:
+    left_day, left_close, left_factor = left
+    right_day, right_pre_close, right_factor = right
+    last = reachable.get(key)
+    if last is not None and last[0] == left_day:
+        _, left_low, left_high = last
+    else:
+        factor = Fraction(str(left_factor))
+        left_low = max(0, factor - HALF_FACTOR_UNIT)
+        left_high = factor + HALF_FACTOR_UNIT
+
+    left_price = Fraction(str(left_close))
+    right_price = Fraction(str(right_pre_close))
+    factor = Fraction(str(right_factor))
+    # Project the feasible left interval through the overlapping adjusted prices.
+    low = max(
+        0,
+        factor - HALF_FACTOR_UNIT,
+        left_low * max(0, left_price - HALF_CENT) / (right_price + HALF_CENT),
+    )
+    high = factor + HALF_FACTOR_UNIT
+    if right_price > HALF_CENT:
+        high = min(high, left_high * (left_price + HALF_CENT) / (right_price - HALF_CENT))
+    require(
+        low <= high,
+        f"factor path is infeasible for {key[0]}:{key[1]} on {right_day} (from {left_day})",
+    )
+    reachable[key] = (right_day, low, high)
+
+
 def _window_market_continuity(
     cursor,
     day: str,
@@ -53,6 +86,7 @@ def _window_market_continuity(
     approved_sessions: dict[str, Session],
     candidates: dict[str, dict[str, list[dict]]],
     reviewed_changes: list[dict],
+    path_edges: dict[str, list[tuple]] | None = None,
 ) -> dict:
     neighbors = cursor.execute(
         """
@@ -173,6 +207,11 @@ def _window_market_continuity(
             target_low, target_high = adjusted_interval(daily[key][target_index], daily[key][-1])
             if high < target_low or target_high < low:
                 disjoint.append(list(key))
+            elif path_edges is not None and (previous or neighbor_day not in candidates):
+                target = day, daily[key][target_index], daily[key][-1]
+                adjacent = neighbor_day, price, factor
+                left, right = (adjacent, target) if previous else (target, adjacent)
+                path_edges[side].append((key, left, right))
         missing = (
             {code for _, code in daily}
             - compared_codes
@@ -197,7 +236,9 @@ def _window_market_continuity(
     }
 
 
-def _window_factor_continuity(cursor, day, daily, basis, candidates, reviewed_changes) -> dict:
+def _window_factor_continuity(
+    cursor, day, daily, basis, candidates, reviewed_changes, path_edges=None,
+) -> dict:
     per_market = {}
     for market in sorted({venue for venue, _ in daily} | set(MARKET_PREFIXES)):
         scoped = {key: row for key, row in daily.items() if key[0] == market}
@@ -209,6 +250,7 @@ def _window_factor_continuity(cursor, day, daily, basis, candidates, reviewed_ch
             basis.sessions[market],
             candidates,
             reviewed_changes,
+            path_edges,
         )
     combined = {}
     for side in ("previous", "next"):
@@ -631,6 +673,7 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                     if k[0] == market
                 ]
         summaries, continuity_before, continuity_joint = [], [], []
+        reachable = {}
         for day in dates:
             report, snapshot, daily, bands = prepared[day]
             for market in MARKET_PREFIXES:
@@ -695,6 +738,7 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 )
             except ScopeError as error:
                 before = {"status": "rejected", "reason": str(error)}
+            path_edges = {"previous": [], "next": []}
             result = _window_factor_continuity(
                 cursor,
                 day,
@@ -702,6 +746,7 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 basis_view,
                 candidates,
                 report["reviewed_changes"],
+                path_edges,
             )
             market_details = {
                 market: {
@@ -723,6 +768,10 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 f"unpaired_count={len(result['unpaired_keys'])} "
                 f"unpaired_examples={result['unpaired_keys'][:5]}",
             )
+            # Dates are ordered, and each internal edge is collected only as a previous edge.
+            for side in ("previous", "next"):
+                for key, left, right in path_edges[side]:
+                    _check_factor_path_edge(reachable, key, left, right)
             summaries.append(summary)
             continuity_before.append({"trade_date": day, **before})
             continuity_joint.append({"trade_date": day, **result})
