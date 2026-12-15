@@ -60,6 +60,9 @@ CODE_COLUMNS = {
     "code", "symbol", "ticker", "stockcode", "securitycode", "seccode",
     "secucode", "tscode", "证券代码", "股票代码",
 }
+SECURITY_CODE_TOKEN = re.compile(
+    r"(?:[A-Z\u4e00-\u9fff]+\.?)?[0-9]{6}|[0-9]{6}\.[A-Z\u4e00-\u9fff]+"
+)
 STAGE_UNITS = {
     "money_flow": dict.fromkeys(MONEY_FLOW_FIELDS, "yuan"),
     "market_indicators": {
@@ -219,9 +222,19 @@ def _pointer_tokens(location: object) -> tuple[str, ...]:
     return tuple(token.replace("~1", "/").replace("~0", "~") for token in location[1:].split("/"))
 
 
-def _follow_pointer(document: object, tokens: tuple[str, ...]) -> object:
-    for token in tokens:
+def _follow_pointer(
+    document: object, tokens: tuple[str, ...], *, file_date_code_column: str | None = None,
+) -> object:
+    for depth, token in enumerate(tokens):
         if isinstance(document, dict) and token in document:
+            if file_date_code_column is not None and (
+                SECURITY_CODE_TOKEN.fullmatch(token.strip().upper()) is not None
+                or any(
+                    _is_security_record_column(column, value, file_date_code_column, at_root=depth == 0)
+                    for column, value in document.items()
+                )
+            ):
+                raise ValueError("original stock backfill file date points into a security record")
             document = document[token]
         elif isinstance(document, list) and JSON_ARRAY_INDEX.fullmatch(token):
             position = int(token)
@@ -272,6 +285,20 @@ def _code_matches(value: object, code: str, market: str) -> bool:
 
 def _identity_key(column: str) -> str:
     return "".join(column.casefold().split()).replace("_", "").replace("-", "")
+
+
+def _is_security_record_column(column: str, value: object, declared: str, *, at_root: bool) -> bool:
+    key = _identity_key(column)
+    # A zero-valued root response code is API status, even when rows also use `code`.
+    if at_root and key == "code" and type(value) in (int, str) and str(value).strip() == "0":
+        return False
+    if key == declared:
+        return True
+    if key not in CODE_COLUMNS:
+        return False
+    if type(value) is int:
+        return 1 <= value <= 999999
+    return isinstance(value, str) and SECURITY_CODE_TOKEN.fullmatch(value.strip().upper()) is not None
 
 
 def _market_matches(value: object, market: str, column: str) -> bool:
@@ -366,8 +393,12 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
         raise ValueError(f"invalid stock backfill originals object schema: {pin}")
     payload = _unpack_original(_read_evidence(directory_fd, f"{pin}.raw", pin, MAX_FILE_INPUT_BYTES, size=size))
     document = _json(payload) if format_name == "json" else _read_csv_records(payload)
-    if date_pointer is not None and not _date_matches(_follow_pointer(document, date_pointer)):
-        raise ValueError(f"original stock backfill file date differs from the target: {pin}")
+    if date_pointer is not None:
+        code_column = _identity_key(spec["code_field"])
+        if not date_pointer or not _date_matches(
+            _follow_pointer(document, date_pointer, file_date_code_column=code_column)
+        ):
+            raise ValueError(f"original stock backfill file date differs from the target: {pin}")
     return spec, document, date_pointer
 
 
@@ -382,13 +413,11 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
     if spec["format"] == "json":
         position = _pointer_tokens(location)
         record = _follow_pointer(document, position)
-        date_field_at_location = position + (field,) == date_pointer
     else:
         if type(location) is not int or not 0 <= location < len(document):
             raise ValueError("original CSV record number is absent")
         position = location
         record = document[position]
-        date_field_at_location = False
     if not isinstance(record, dict) or not _code_matches(record.get(spec["code_field"]), code, market):
         raise ValueError("stock backfill original record has a different security code")
     market_column = spec.get("market_field")
@@ -396,9 +425,12 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
         raise ValueError("stock backfill original record market differs from the stock")
     if date_pointer is None and not _date_matches(record.get(spec["date_field"])):
         raise ValueError("stock backfill original record date differs from the target")
+    file_date_column = _identity_key(date_pointer[-1]) if date_pointer is not None else None
     identity_columns = {spec["code_field"], spec.get("date_field"), market_column}
     for column, value in record.items():
         key = _identity_key(column)
+        if key == file_date_column and not _date_matches(value):
+            raise ValueError("stock backfill original record date differs from the target")
         if key in CODE_COLUMNS:
             if _populated(value) and not _code_matches(value, code, market):
                 raise ValueError("stock backfill original record has a different security code")
@@ -408,10 +440,10 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
         elif key in DATE_COLUMNS:
             if _populated(value) and not _date_matches(value):
                 raise ValueError("stock backfill original record date differs from the target")
-        else:
+        elif key != file_date_column:
             continue
         identity_columns.add(column)
-    if field in identity_columns or date_field_at_location:
+    if field in identity_columns:
         raise ValueError("stock backfill original identity cannot supply a financial field")
     number = _source_number(record.get(field))
     if number is None:
