@@ -178,14 +178,12 @@ def _window_market_continuity(
             - compared_codes
             - {code for venue, code in waived if venue == market}
         )
-        allowed_nulls = {code for code, factor in approved.factors.items() if factor is None}
-        missing -= allowed_nulls
         require(not missing, f"approved {side} quote gap: {market} {sorted(missing)[:5]}")
         result[side] = {
             "trade_date": neighbor_day,
             "compared": compared,
-            "missing": max(0, len(daily) - compared - len(waived) - len(allowed_nulls)),
-            "waived_missing": len(waived | {(market, code) for code in allowed_nulls}),
+            "missing": len(missing),
+            "waived_missing": len(waived),
             "disjoint_keys": sorted(disjoint),
         }
     status = "incomplete" if target_open is not True or unpaired else "consistent"
