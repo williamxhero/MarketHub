@@ -16,9 +16,11 @@ import psycopg
 from adjustment_basis import DECIMAL_FACTOR, AdjustmentBasis
 from preflight import (
     MARKET_PREFIXES,
+    MAX_BYTES,
     SHA256,
     ScopeError,
     child,
+    exact_day,
     fact_number,
     ordinary_a_share,
     prepare_recovery,
@@ -90,6 +92,7 @@ def _window_market_continuity(
     candidates: dict[str, dict[str, list[dict]]],
     reviewed_changes: list[dict],
     path_edges: dict[str, list[tuple]] | None = None,
+    edition_boundaries: list | None = None,
 ) -> dict:
     neighbors = cursor.execute(
         """
@@ -186,6 +189,14 @@ def _window_market_continuity(
             if key not in daily:
                 continue
             price, factor = row["close" if previous else "pre_close"], row["adj_factor"]
+            if edition_boundaries is not None and neighbor_day not in candidates:
+                # Only the quote comes from storage. A missing approved factor
+                # must fail even when a legacy multiplier is available.
+                factor = approved.factors.get(key[1])
+                edition_boundaries.append(
+                    (neighbor_day, market, key[1], side, price,
+                     row["volume"], row["amount"], factor)
+                )
             require(
                 all(
                     real_value(value) and value > 0
@@ -239,6 +250,7 @@ def _window_market_continuity(
 
 def _window_factor_continuity(
     cursor, day, daily, basis, candidates, reviewed_changes, path_edges=None,
+    edition_boundaries=None,
 ) -> dict:
     per_market = {}
     for market in sorted({venue for venue, _ in daily} | set(MARKET_PREFIXES)):
@@ -252,6 +264,7 @@ def _window_factor_continuity(
             candidates,
             reviewed_changes,
             path_edges,
+            edition_boundaries,
         )
     combined = {}
     for side in ("previous", "next"):
@@ -543,7 +556,8 @@ def verify_window_basis(
                     _object(row, {"code", "adj_factor"}, "factor row")
                     code, token = row["code"], row["adj_factor"]
                     require(
-                        ordinary_a_share(market, code) and code in expected_codes and code not in factors,
+                        ordinary_a_share(market, code)
+                        and code in expected_codes and code not in factors,
                         "unexpected or duplicate basis factor",
                     )
                     if token is None and side != "target":
@@ -609,6 +623,240 @@ def verify_window_basis(
 
 def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_database: str) -> dict:
     """Evaluate a reviewed window in a single database snapshot. This function never writes."""
+    return _preview(conn, manifest_path, manifest_pin, expected_database, edition=False)
+
+
+EDITION_FORMAT = "markethub-isolated-factor-edition-v1"
+
+
+def _encode(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _digest(value) -> str:
+    return sha256(_encode(value)).hexdigest()
+
+
+def _legacy_receipt(cursor, report):
+    # The stored receipt pins the original fact package. Validate every other
+    # field against the new evidence and retain both pins in the sidecar.
+    available = cursor.execute(
+        "select to_regclass('audit.stock_daily_recovery_scope') is not null as present"
+    ).fetchone()["present"]
+    if not available:
+        return report
+    row = cursor.execute(
+        "select fact_rehearsal_sha256 from audit.stock_daily_recovery_scope where trade_date=%s",
+        (report["target_trade_date"],),
+    ).fetchone()
+    if row is None:
+        return report
+    pin = row["fact_rehearsal_sha256"]
+    require(isinstance(pin, str) and SHA256.fullmatch(pin), "invalid historical fact receipt")
+    return {**report, "fact_rehearsal_sha256": pin}
+
+
+def _edition_session(daily, bands, stored, stored_bands):
+    require(stored.keys() == daily.keys(), "edition requires exact stored daily keys")
+    require(stored_bands.keys() == bands.keys(), "edition requires exact stored band keys")
+    factors = []
+    for key in sorted(daily):
+        require(stored[key][:-1] == daily[key][:-1], f"stored quote differs for {key}")
+        old, new = stored[key][-1], daily[key][-1]
+        require(old is None or (real_value(old) and old > 0), f"invalid legacy factor for {key}")
+        factors.append([*key, old, new])
+    return {
+        "stored_daily_sha256": _digest([(*k, *stored[k]) for k in sorted(stored)]),
+        "stored_bands_sha256": _digest([(*k, *stored_bands[k]) for k in sorted(stored_bands)]),
+        "changed_nonempty": sum(old is not None and old != new for _, _, old, new in factors),
+        "factors": factors,
+    }
+
+
+def preview_edition(conn, manifest_path: Path, manifest_pin: str, expected_database: str) -> dict:
+    """Build an isolated review artifact. No database or publication state is changed."""
+    result = _preview(conn, manifest_path, manifest_pin, expected_database, edition=True)
+    result["snapshot_sha256"] = _snapshot_digest(result)
+    for session, continuity in zip(
+        result["sessions"], result["factor_continuity_joint_window"], strict=True
+    ):
+        session["session_sha256"] = _session_digest(result, session, continuity)
+    _validate_edition(result)
+    result["edition_id"] = _digest(result)
+    require(len(_encode(result)) + 2 <= MAX_BYTES, "edition exceeds the local evidence limit")
+    return result
+
+
+def _snapshot_digest(doc):
+    # Bind each slice to the entire observed window, including other days
+    # whose stored values may differ under the same approved source release.
+    return _digest([
+        [{k: v for k, v in row.items() if k != "session_sha256"} for row in doc["sessions"]],
+        doc["factor_continuity_joint_window"],
+    ])
+
+
+def _session_digest(doc, session, continuity):
+    # Make a slice from a different release detectable even after repackaging.
+    return _digest([
+        doc["manifest_sha256"], doc["window_basis_approval_sha256"], doc["basis_id"],
+        doc["provider"], doc["release"], doc["database"], doc["boundary_sha256"],
+        doc["snapshot_sha256"],
+        {k: v for k, v in session.items() if k != "session_sha256"}, continuity,
+    ])
+
+
+def _validate_session(doc, session, continuity):
+    require(isinstance(session, dict) and isinstance(continuity, dict), "invalid edition session")
+    day = session.get("trade_date")
+    require(isinstance(day, str) and exact_day(day), "invalid edition date")
+    require(
+        continuity.get("trade_date") == day and continuity.get("status") == "consistent"
+        and continuity.get("unpaired_keys") == []
+        and session.get("session_sha256") == _session_digest(doc, session, continuity),
+        "edition session mismatch",
+    )
+    for field in (
+        "reference_sha256", "notice_receipt_sha256", "fact_rehearsal_sha256",
+        "native_release_archive_sha256", "coverage_scope_sha256",
+        "stored_daily_sha256", "stored_bands_sha256",
+    ):
+        require(_pin(session.get(field)), f"missing edition evidence: {field}")
+    require(
+        _text(session.get("baseline_release"))
+        and type(session.get("coverage_schema_ready")) is bool
+        and type(session.get("missing_reference")) is int and session["missing_reference"] >= 0,
+        "invalid edition reference",
+    )
+    old_pin = session.get("stored_fact_rehearsal_sha256")
+    require(
+        type(session.get("coverage_receipt_exists")) is bool
+        and "stored_fact_rehearsal_sha256" in session
+        and (not session["coverage_receipt_exists"] or session["coverage_schema_ready"])
+        and (_pin(old_pin) if session["coverage_receipt_exists"] else old_pin is None),
+        "invalid stored receipt observation",
+    )
+    rows = session.get("factors")
+    require(isinstance(rows, list) and rows, "missing edition factors")
+    sizes = dict.fromkeys(MARKET_PREFIXES, 0)
+    last = None
+    changed = empty = 0
+    for row in rows:
+        require(isinstance(row, list) and len(row) == 4, "invalid edition factor row")
+        market, code, old, new = row
+        require(
+            ordinary_a_share(market, code) and (last is None or last < (market, code))
+            and (old is None or (real_value(old) and old > 0)) and real_value(new) and new > 0,
+            "invalid or unordered edition factor",
+        )
+        sizes[market] += 1
+        last = market, code
+        empty += old is None
+        changed += old is not None and old != new
+    for field, expected in (
+        ("empty_factor", empty), ("changed_nonempty", changed), ("existing_daily", len(rows)),
+        ("missing_daily", 0), ("missing_bands", 0),
+    ):
+        require(type(session.get(field)) is int and session[field] == expected, f"invalid {field}")
+    markets = _object(continuity.get("markets"), set(MARKET_PREFIXES), "edition markets")
+    for market, size in sizes.items():
+        data = markets[market]
+        require(
+            size and isinstance(data, dict) and data.get("status") == "consistent"
+            and data.get("target_is_open") is True and data.get("unpaired_keys") == [],
+            "invalid market continuity",
+        )
+        for name in ("previous", "next"):
+            side = data.get(name)
+            require(
+                isinstance(side, dict) and side.get("missing") == 0
+                and side.get("disjoint_keys") == []
+                and all(type(side.get(k)) is int and side[k] >= 0
+                        for k in ("compared", "waived_missing"))
+                and side["compared"] + side["waived_missing"] == size,
+                "incomplete edition boundary",
+            )
+
+
+def _pin(value):
+    return isinstance(value, str) and SHA256.fullmatch(value) is not None
+
+
+def _validate_edition(doc):
+    require(
+        doc.get("format") == EDITION_FORMAT and doc.get("mode") == "isolated_review"
+        and doc.get("read_only") is True and doc.get("production_admission") is False
+        and type(doc.get("production_writes")) is int and doc["production_writes"] == 0
+        and doc.get("stored_fact_receipt_verified") is False
+        and doc.get("external_capture_or_fetch") is False
+        and doc.get("continuity_mode") == "reviewed_edition_with_stored_quotes"
+        and doc.get("factor_columns") == ["market", "code", "stored", "reviewed"],
+        "invalid isolated edition contract",
+    )
+    require(
+        all(_text(doc.get(k)) for k in ("basis_id", "release", "database", "provider"))
+        and all(_pin(doc.get(k)) for k in (
+            "window_basis_approval_sha256", "manifest_sha256", "boundary_sha256",
+            "window_fact_rehearsal_sha256", "snapshot_sha256",
+        )),
+        "missing edition identity",
+    )
+    sessions, joint = doc.get("sessions"), doc.get("factor_continuity_joint_window")
+    require(
+        isinstance(sessions, list) and isinstance(joint, list) and len(sessions) == len(joint) >= 2,
+        "invalid edition window",
+    )
+    for session, continuity in zip(sessions, joint, strict=True):
+        _validate_session(doc, session, continuity)
+    require(doc["snapshot_sha256"] == _snapshot_digest(doc), "mixed edition snapshots")
+    dates = [s["trade_date"] for s in sessions]
+    for i, joint_day in enumerate(joint):
+        for side, step in (("previous", -1), ("next", 1)):
+            edges = [row[side] for row in joint_day["markets"].values()]
+            for edge in edges:
+                neighbor = edge.get("trade_date")
+                require(
+                    isinstance(neighbor, str) and exact_day(neighbor)
+                    and (neighbor < dates[i] if step < 0 else neighbor > dates[i])
+                    and (not 0 <= i + step < len(dates) or neighbor == dates[i + step]),
+                    "invalid edition neighbor",
+                )
+            neighbors = {edge["trade_date"] for edge in edges}
+            require(
+                joint_day.get(side) == {
+                    "trade_date": next(iter(neighbors)) if len(neighbors) == 1 else None,
+                    "compared": sum(edge["compared"] for edge in edges),
+                    "missing": 0,
+                    "disjoint_keys": [],
+                },
+                "edition boundary totals differ",
+            )
+    require(
+        len({s["native_release_archive_sha256"] for s in sessions}) == 1
+        and len({s["baseline_release"] for s in sessions}) == 1,
+        "mixed edition source releases",
+    )
+    window = [{k: s[k] for k in ("trade_date", "fact_rehearsal_sha256")} for s in sessions]
+    require(
+        dates == sorted(set(dates)) and _digest(window) == doc["window_fact_rehearsal_sha256"],
+        "edition window identity mismatch",
+    )
+
+
+def read_edition(path: Path, file_sha256: str, edition_id: str) -> dict:
+    """Read only an explicitly pinned review artifact, with no current/latest fallback."""
+    doc = read_json(path, file_sha256, parse_float=fact_number)
+    require(
+        isinstance(edition_id, str) and SHA256.fullmatch(edition_id)
+        and doc.get("edition_id") == edition_id
+        and _digest({k: v for k, v in doc.items() if k != "edition_id"}) == edition_id,
+        "factor edition identity mismatch",
+    )
+    _validate_edition(doc)
+    return doc
+
+
+def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: bool) -> dict:
     manifest, records = read_window(manifest_path, manifest_pin)
     dates = [r[0]["target_trade_date"] for r in records]
     require(
@@ -628,6 +876,9 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
     )
     with conn.transaction(), conn.cursor(row_factory=dict_row) as cursor:
         cursor.execute("set transaction isolation level repeatable read read only")
+        if edition:
+            # PostgreSQL aborts if a policy would silently hide inventory.
+            cursor.execute("set local row_security = off")
         cursor.execute("set local statement_timeout = '60s'")
         cursor.execute("set local lock_timeout = '2s'")
         transaction = cursor.execute("""
@@ -675,6 +926,7 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 ]
         summaries, continuity_before, continuity_joint = [], [], []
         reachable = {}
+        boundaries = [] if edition else None
         for day in dates:
             report, snapshot, daily, bands = prepared[day]
             for market in MARKET_PREFIXES:
@@ -687,23 +939,28 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                     f"{market} target is not an open session: {day}",
                 )
             missing_references = check_reference(cursor, snapshot, report)
+            receipt_report = _legacy_receipt(cursor, report) if edition else report
             receipt_exists, coverage_scope, schema_ready = stored_coverage_scope(
                 cursor,
-                report,
+                receipt_report,
                 snapshot,
                 apply=False,
             )
             current_daily = read_target(cursor, "stock_daily_1d", DAILY_COLUMNS, day)
             current_bands = read_target(cursor, "stock_price_band_daily", BAND_COLUMNS, day)
-            check_existing(current_daily, daily, "daily", allow_null_factor=True)
-            check_existing(current_bands, bands, "price bands")
-            require(
-                all(
-                    row[-1] is None or row[-1] == daily[key][-1]
-                    for key, row in current_daily.items()
-                ),
-                "a nonempty target factor conflicts with candidate edition",
-            )
+            if edition:
+                check_existing(current_bands, bands, "price bands")
+                edition_data = _edition_session(daily, bands, current_daily, current_bands)
+            else:
+                check_existing(current_daily, daily, "daily", allow_null_factor=True)
+                check_existing(current_bands, bands, "price bands")
+                require(
+                    all(
+                        row[-1] is None or row[-1] == daily[key][-1]
+                        for key, row in current_daily.items()
+                    ),
+                    "a nonempty target factor conflicts with candidate edition",
+                )
             summary = {
                 "trade_date": day,
                 "reference_sha256": report["reference_sha256"],
@@ -728,17 +985,24 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 ).hexdigest(),
             }
             basis_view = _for_target(basis, day)
-            diagnostic_basis = _diagnostic_basis(basis_view, daily)
-            try:
-                before = factor_continuity(
-                    cursor,
-                    day,
-                    daily,
-                    markets=set(MARKET_PREFIXES),
-                    basis=diagnostic_basis,
+            if edition:
+                summary.update(edition_data)
+                summary["stored_fact_rehearsal_sha256"] = (
+                    receipt_report["fact_rehearsal_sha256"] if receipt_exists else None
                 )
-            except ScopeError as error:
-                before = {"status": "rejected", "reason": str(error)}
+            else:
+                diagnostic_basis = _diagnostic_basis(basis_view, daily)
+                try:
+                    before = factor_continuity(
+                        cursor,
+                        day,
+                        daily,
+                        markets=set(MARKET_PREFIXES),
+                        basis=diagnostic_basis,
+                    )
+                except ScopeError as error:
+                    before = {"status": "rejected", "reason": str(error)}
+                continuity_before.append({"trade_date": day, **before})
             path_edges = {"previous": [], "next": []}
             result = _window_factor_continuity(
                 cursor,
@@ -748,6 +1012,7 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 candidates,
                 report["reviewed_changes"],
                 path_edges,
+                boundaries,
             )
             market_details = {
                 market: {
@@ -774,9 +1039,8 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
                 for key, left, right in path_edges[side]:
                     _check_factor_path_edge(reachable, key, left, right)
             summaries.append(summary)
-            continuity_before.append({"trade_date": day, **before})
             continuity_joint.append({"trade_date": day, **result})
-        return {
+        result = {
             "format": "markethub-dated-stock-window-preflight-v1",
             "database": database,
             "mode": "checked",
@@ -806,6 +1070,19 @@ def preview_window(conn, manifest_path: Path, manifest_pin: str, expected_databa
             "factor_continuity_joint_window": continuity_joint,
             "external_capture_or_fetch": False,
         }
+        if edition:
+            del result["factor_continuity_before_window"]
+            result.update(
+                format=EDITION_FORMAT,
+                mode="isolated_review",
+                stored_fact_receipt_verified=False,
+                continuity_mode="reviewed_edition_with_stored_quotes",
+                manifest_sha256=manifest_pin,
+                basis_id=basis.basis_id,
+                boundary_sha256=_digest(sorted(boundaries)),
+                factor_columns=["market", "code", "stored", "reviewed"],
+            )
+        return result
 
 
 def _for_target(window: WindowBasis, day: str):
@@ -819,6 +1096,10 @@ def main() -> int:
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--expect-database", required=True)
+    parser.add_argument(
+        "--isolated-edition", action="store_true",
+        help="Emit a separately pinned review artifact only. Never applies or publishes facts.",
+    )
     args = parser.parse_args()
     try:
         with psycopg.connect(
@@ -830,8 +1111,12 @@ def main() -> int:
             connect_timeout=config.DB_CONNECT_TIMEOUT,
             row_factory=dict_row,
         ) as conn:
-            result = preview_window(conn, args.manifest, args.manifest_sha256, args.expect_database)
-        print(json.dumps(result, sort_keys=True))
+            preview = preview_edition if args.isolated_edition else preview_window
+            result = preview(conn, args.manifest, args.manifest_sha256, args.expect_database)
+        if args.isolated_edition:
+            print(_encode(result).decode("ascii"))
+        else:
+            print(json.dumps(result, sort_keys=True))
     except (
         ScopeError,
         OSError,
