@@ -21,7 +21,7 @@ from typing import Any
 
 DATASET_ID = "stock_daily_1d"
 PARTITION_SCHEMA_VERSION = "markethub-stock-daily-partition-v1"
-PARTITION_SOURCE_IDENTITY_VERSION = "markethub-stock-daily-source-v2"
+PARTITION_SOURCE_IDENTITY_VERSION = "markethub-stock-daily-source-v3"
 CLEANUP_SCHEMA_VERSION = "markethub-stock-daily-cleanup-v2"
 CLEANUP_POLICY_VERSION = "stock-daily-retention-v1"
 PARTITION_STATUSES = frozenset(
@@ -288,7 +288,9 @@ def _cleanup_partition_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
-def _manifest_candidates(dataset_root: Path, current_dataset_version: str) -> list[dict[str, Any]]:
+def _manifest_candidates(
+    dataset_root: Path, current_dataset_version: str, market_scope: str | None = None,
+) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     for manifest_path in sorted(dataset_root.glob("*/manifest.json")):
         if manifest_path.parent.name in {current_dataset_version, ".staging"}:
@@ -297,9 +299,19 @@ def _manifest_candidates(dataset_root: Path, current_dataset_version: str) -> li
             payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        if payload.get("dataset_id") != DATASET_ID:
+        if not isinstance(payload, dict) or payload.get("dataset_id") != DATASET_ID:
             continue
-        for partition in payload.get("partitions", []):
+        partitions = payload.get("partitions")
+        if not isinstance(partitions, list):
+            continue
+        if market_scope is not None and (
+            payload.get("market_scope") != market_scope
+            or any(not isinstance(partition, dict) or partition.get("market_scope") != market_scope
+                   or partition.get("source_identity_version") != PARTITION_SOURCE_IDENTITY_VERSION
+                   for partition in partitions)
+        ):
+            continue
+        for partition in partitions:
             if not isinstance(partition, dict):
                 continue
             candidate = dict(partition)
@@ -310,11 +322,11 @@ def _manifest_candidates(dataset_root: Path, current_dataset_version: str) -> li
 
 
 def discover_reusable_partitions(
-    dataset_root: Path, current_dataset_version: str
+    dataset_root: Path, current_dataset_version: str, *, market_scope: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return only frozen partitions whose referenced files still verify."""
     candidates: list[dict[str, Any]] = []
-    for item in _manifest_candidates(dataset_root, current_dataset_version):
+    for item in _manifest_candidates(dataset_root, current_dataset_version, market_scope):
         root = Path(str(item["root"]))
         try:
             _partition_evidence(root, item)

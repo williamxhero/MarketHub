@@ -684,16 +684,17 @@ create table if not exists readmodel.dataset_build_state (
 do $$
 begin
     if not exists (
-        select from pg_attribute
-        where attrelid = 'readmodel.dataset_build_state'::regclass
-          and attname = 'stock_daily_scope' and not attisdropped
+        select from pg_constraint
+        where conrelid = 'readmodel.dataset_build_state'::regclass
+          and conname = 'stock_daily_build_scope_v3'
     ) then
-        alter table readmodel.dataset_build_state add column stock_daily_scope text;
+        alter table readmodel.dataset_build_state add column if not exists stock_daily_scope text;
+        alter table readmodel.dataset_build_state drop constraint if exists stock_daily_build_scope;
         -- NOT VALID leaves legacy records intact. Check proposed rows before
-        -- ON CONFLICT so a rolling v1 builder cannot inherit a v2 scope tag.
-        alter table readmodel.dataset_build_state add constraint stock_daily_build_scope
+        -- ON CONFLICT so older builders cannot retain a current scope tag.
+        alter table readmodel.dataset_build_state add constraint stock_daily_build_scope_v3
             check (dataset_id <> 'stock_daily_1d'
-                   or stock_daily_scope is not distinct from 'shsz_ordinary_a_v2') not valid;
+                   or stock_daily_scope is not distinct from 'shsz_ordinary_a_v3') not valid;
         update audit.dataset_version_state
         set generation = generation + 1, updated_at_utc = clock_timestamp()
         where dataset_id in ('stock_daily_1d', 'stock_research_daily');

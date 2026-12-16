@@ -6,6 +6,7 @@ from datetime import date
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from quotemux.models import StockQuoteItem, StockQuotesMeta
+from quotemux.stock_scope import stock_in_scope
 from services.common import is_beijing_stock
 
 
@@ -110,13 +111,20 @@ class CurrentStockQuotesQueryResult(BaseModel):
     diagnostics: list[dict[str, object]] = Field(default_factory=list, description="validator、fallback 等不改变主结果语义的诊断信息。")
 
 
+def is_daily_window_code(code: object) -> bool:
+    return (
+        isinstance(code, str) and len(code) == 6 and code.isascii() and code.isdigit()
+        and code != "000000" and stock_in_scope(code)
+    )
+
+
 class StockDailyWindowQueryPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     data_version: str = Field(default="", description="兼容字段：/api/health 返回的全局市场事实版本。")
     dataset_version: str = Field(default="", description="推荐字段：/api/health.dataset_versions.stock_daily_1d。")
     freq: Literal["1d"] = Field(default="1d", description="固定为 1d。")
-    universe: Literal["codes", "all_a"] = Field(description="沪深精确代码集合或沪深全 A。")
+    universe: Literal["codes", "all_a"] = Field(description="沪深普通 A 股精确代码集合或全量。")
     codes: list[str] = Field(default_factory=list, description="universe=codes 时提交六位裸代码集合；不设代码数量上限。")
     start_date: str = Field(description="起始交易日，YYYY-MM-DD，闭区间。")
     end_date: str = Field(description="结束交易日，YYYY-MM-DD，闭区间。")
@@ -132,8 +140,8 @@ class StockDailyWindowQueryPayload(BaseModel):
         seen: set[str] = set()
         for value in values:
             code = value.strip()
-            if len(code) != 6 or not code.isascii() or not code.isdigit() or is_beijing_stock(code):
-                raise ValueError("codes 只接受沪深六位裸股票代码")
+            if not is_daily_window_code(code):
+                raise ValueError("codes 只接受沪深普通 A 股六位裸股票代码")
             if code not in seen:
                 normalized.append(code)
                 seen.add(code)

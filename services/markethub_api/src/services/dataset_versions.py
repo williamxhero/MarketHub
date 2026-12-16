@@ -22,8 +22,9 @@ DATASET_IDS = (
 )
 STOCK_DAILY_DATASET_ID = "stock_daily_1d"
 STOCK_1M_DATASET_ID = "stock_bar_1m"
-# The same source generation may already have an immutable three-market publication.
-STOCK_DAILY_SCOPE = "SHSE,SZSE"
+# An older publication at the same source generation may include other security classes.
+STOCK_DAILY_SCOPE = "shsz_ordinary_a_v2"
+STOCK_DAILY_SOURCE_IDENTITY_VERSION = "markethub-stock-daily-source-v3"
 DATED_RECOVERY_QUOTE_PINS = ("approval_sha256", "fact_rehearsal_sha256", "daily_values_sha256")
 DATED_RECOVERY_FORMAL_PINS = (
     *DATED_RECOVERY_QUOTE_PINS, "catalog_release_review_sha256", "catalog_recovery_identity_sha256",
@@ -59,7 +60,12 @@ def has_current_stock_daily_scope(manifest: dict[str, object]) -> bool:
     return (
         manifest.get("market_scope") == STOCK_DAILY_SCOPE
         and isinstance(partitions, list) and bool(partitions)
-        and all(isinstance(part, dict) and part.get("market_scope") == STOCK_DAILY_SCOPE for part in partitions)
+        and all(
+            isinstance(part, dict)
+            and part.get("market_scope") == STOCK_DAILY_SCOPE
+            and part.get("source_identity_version") == STOCK_DAILY_SOURCE_IDENTITY_VERSION
+            for part in partitions
+        )
     )
 
 
