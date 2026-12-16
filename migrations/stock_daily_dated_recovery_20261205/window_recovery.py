@@ -20,10 +20,12 @@ from preflight import (
     ScopeError,
     child,
     fact_number,
+    ordinary_a_share,
     prepare_recovery,
     read_json,
     read_verified,
     require,
+    scoped_rows,
 )
 from psycopg.rows import dict_row
 from quotemux.infra.db import config
@@ -37,6 +39,7 @@ from recover import (
     check_reference,
     checked_payload,
     factor_continuity,
+    read_adjacent_rows,
     read_target,
     real_value,
     stored_coverage_scope,
@@ -151,31 +154,29 @@ def _window_market_continuity(
         )
         lifecycle_waivers.update(
             (market, row["code"])
-            for row in cursor.execute(
-                lifecycle_query,
-                (market, neighbor_day, day) if previous else (market, day, neighbor_day),
-            ).fetchall()
+            for row in scoped_rows(
+                [{"market": market, **row} for row in cursor.execute(
+                    lifecycle_query,
+                    (market, neighbor_day, day) if previous else (market, day, neighbor_day),
+                ).fetchall()],
+                "adjacent lifecycle",
+            )
         )
         lifecycle_waivers.intersection_update(daily)
         halted = {
             (market, row["code"])
-            for row in cursor.execute(
+            for row in scoped_rows([{"market": market, **row} for row in cursor.execute(
                 """select code from fact.stock_suspension_history
                    where market = %s and status = 'suspended'
                      and suspend_start_date <= %s and suspend_end_date >= %s""",
                 (market, neighbor_day, neighbor_day),
-            ).fetchall()
+            ).fetchall()], "adjacent suspension")
         }
         waived = (lifecycle_waivers | halted) & set(daily)
         rows = (
             candidates[neighbor_day][market]
             if neighbor_day in candidates
-            else cursor.execute(
-                """select market, code, close, pre_close, adj_factor, amount, volume
-               from fact.stock_daily_1d
-               where trade_date = %s and market = %s and is_suspended is false""",
-                (neighbor_day, market),
-            ).fetchall()
+            else read_adjacent_rows(cursor, neighbor_day, market)
         )
         compared_codes, disjoint = set(), []
         target_index = DAILY_COLUMNS.index("pre_close" if previous else "close")
@@ -542,7 +543,7 @@ def verify_window_basis(
                     _object(row, {"code", "adj_factor"}, "factor row")
                     code, token = row["code"], row["adj_factor"]
                     require(
-                        isinstance(code, str) and code in expected_codes and code not in factors,
+                        ordinary_a_share(market, code) and code in expected_codes and code not in factors,
                         "unexpected or duplicate basis factor",
                     )
                     if token is None and side != "target":

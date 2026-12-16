@@ -21,8 +21,31 @@ import stat
 from urllib.parse import urlsplit
 
 
-MARKET_PREFIXES = {"SHSE": ("6",), "SZSE": ("0", "3")}
-HISTORICAL_BEIJING_MARKETS = ("BJSE", "BSE", "BJ")
+MARKET_PREFIXES = {
+    "SHSE": ("600", "601", "603", "605", "688"),
+    "SZSE": ("000", "001", "002", "003", "300", "301", "302"),
+}
+MARKET_ALIASES = {
+    "SHSE": ("SHSE", "SH", "SSE", "XSHG"),
+    "SZSE": ("SZSE", "SZ", "XSHE"),
+    "BJSE": ("BJSE", "BSE", "BJ", "XBEI", "XBSE", "BEIJING", "北交所", "北京证券交易所"),
+    "HKEX": ("HKEX", "HK", "HKSE", "SEHK", "XHKG", "香港", "港股", "港交所", "香港交易所"),
+}
+HISTORICAL_OUTSIDE = {
+    "SHSE": "(689|900)[0-9]{3}",
+    "SZSE": "(200|201)[0-9]{3}",
+    "BJSE": "(43|83|87|88|92)[0-9]{4}",
+    "HKEX": "[0-9]{4,5}",
+}
+# The original #90 recovery was reviewed against this exact three-market bundle.
+HISTORICAL_RECOVERY_PINS = frozenset({
+    (
+        "2026-11-19",
+        "e2156f91dba11b8efe91ab1890d0e686307e99ed769d77a127d2a480b40ae4cb",
+        "a1fd232541e3e55fbfbca900e0064f7b1a11437e69f2106d37a297b4a120c109",
+        "8c47fd142763efa50394c25bd3b053ef266bf24447fc5ee1c55e6ce009bf9f4a",
+    ),
+})
 AUTHORITY_HOSTS = {
     "SHSE": {"www.sse.com.cn", "static.sse.com.cn", "static.cninfo.com.cn"},
     "SZSE": {"www.szse.cn", "disc.static.szse.cn", "static.cninfo.com.cn"},
@@ -131,11 +154,59 @@ def exact_day(value: str) -> date:
     return day
 
 
+def ordinary_a_share(market: object, code: object) -> bool:
+    return (
+        isinstance(market, str) and market in MARKET_PREFIXES and isinstance(code, str)
+        and re.fullmatch(r"[0-9]{6}", code) is not None and code != "000000"
+        and code.startswith(MARKET_PREFIXES[market])
+    )
+
+
+def _confirmed_outside(market: object, code: object) -> bool:
+    return isinstance(code, str) and any(
+        market in MARKET_ALIASES[venue] and re.fullmatch(pattern, code) is not None
+        for venue, pattern in HISTORICAL_OUTSIDE.items()
+    )
+
+
+def legacy_scope_sql(market: str, code: str) -> str:
+    """Filter known archived security classes. Leave unknown rows for strict validation."""
+    outside = []
+    for venue, pattern in HISTORICAL_OUTSIDE.items():
+        aliases = ", ".join(f"'{alias}'" for alias in MARKET_ALIASES[venue])
+        outside.append(f"({market} in ({aliases}) and {code} ~ '^{pattern}$')")
+    return "(" + " or ".join(outside) + ") is not true"
+
+
+def _check_identity_aliases(row: dict, label: str) -> None:
+    market, code = row.get("market"), row.get("code")
+    aliases = next((group for group in MARKET_ALIASES.values() if market in group), ())
+    for field in ("exchange", "stock_market"):
+        value = row.get(field)
+        if value not in (None, ""):
+            require(isinstance(value, str) and value.strip().upper() in aliases,
+                    f"conflicting {label} {field}: {market}:{code}")
+    ts_code = row.get("ts_code")
+    if ts_code not in (None, ""):
+        require(isinstance(ts_code, str) and (
+            ts_code.strip().upper() == code
+            or any(ts_code.strip().upper() in {f"{venue}.{code}", f"{code}.{venue}"} for venue in aliases)
+        ), f"conflicting {label} ts_code: {market}:{code}")
+
+
 def scoped_rows(rows: list[dict], label: str) -> list[dict]:
-    """Project historical inputs without letting excluded rows affect scope checks."""
+    """Project pinned historical inputs after checking their original identities."""
     require(isinstance(rows, list), f"{label} is not a row list")
-    require(all(isinstance(row, dict) for row in rows), f"invalid {label} row")
-    return [row for row in rows if row.get("market") not in HISTORICAL_BEIJING_MARKETS]
+    selected = []
+    for row in rows:
+        require(isinstance(row, dict), f"invalid {label} row")
+        _check_identity_aliases(row, label)
+        market, code = row.get("market"), row.get("code")
+        if _confirmed_outside(market, code):
+            continue
+        require(ordinary_a_share(market, code), f"invalid {label} A-share identity: {market}:{code}")
+        selected.append(row)
+    return selected
 
 
 def rows_by_key(rows: list[dict], label: str) -> dict[tuple[str, str], dict]:
@@ -144,10 +215,8 @@ def rows_by_key(rows: list[dict], label: str) -> dict[tuple[str, str], dict]:
     for row in rows:
         require(isinstance(row, dict), f"invalid {label} row")
         market, code = row.get("market"), row.get("code")
-        require(isinstance(market, str) and market in MARKET_PREFIXES and isinstance(code, str)
-                and re.fullmatch(r"[0-9]{6}", code) is not None and code != "000000",
-                f"invalid {label} A-share identity")
-        require(code.startswith(MARKET_PREFIXES[market]), f"invalid {label} stock market or code: {market}:{code}")
+        require(ordinary_a_share(market, code), f"invalid {label} A-share identity: {market}:{code}")
+        _check_identity_aliases(row, label)
         key = market, code
         require(key not in result, f"duplicate {label} identity: {market}:{code}")
         result[key] = row
@@ -243,23 +312,35 @@ def check_quote_values(daily: dict, bands: dict) -> None:
                     f"daily prices outside price band: {key}")
 
 
-def checked_facts(target: date, manifest: dict, directory: Path, *, project_legacy: bool = False) -> dict:
+def _fact_artifact_rows(target: date, directory: Path, kind: str, item: dict) -> list[dict]:
+    require(type(item["bytes"]) is int and type(item["row_count"]) is int,
+            f"invalid {kind} file receipt")
+    file = child(directory, item["file"])
+    data = read_json(file, item["sha256"], size=item["bytes"], parse_float=FactNumberToken)
+    require(data["trade_date"] == target.isoformat(), f"wrong trade date for {kind}")
+    rows = data["rows"]
+    require(isinstance(rows, list) and len(rows) == item["row_count"], f"wrong row count for {kind}")
+    return rows
+
+
+def checked_facts(
+    target: date, manifest: dict, directory: Path, *, project_legacy: bool = False,
+    archived_cdr: dict[str, set[tuple[str, str]]] | None = None,
+) -> dict:
     artifacts = manifest["facts"]["input_artifacts"]
     require(set(artifacts) == set(ARTIFACTS), "rehearsal must contain all three fact files")
     facts = {}
     for kind in ARTIFACTS:
-        item = artifacts[kind]
-        require(type(item["bytes"]) is int and type(item["row_count"]) is int,
-                f"invalid {kind} file receipt")
-        file = child(directory, item["file"])
-        data = read_json(file, item["sha256"], size=item["bytes"], parse_float=FactNumberToken)
-        require(data["trade_date"] == target.isoformat(), f"wrong trade date for {kind}")
-        raw_rows = data["rows"]
-        require(isinstance(raw_rows, list) and len(raw_rows) == item["row_count"], f"wrong row count for {kind}")
+        raw_rows = _fact_artifact_rows(target, directory, kind, artifacts[kind])
         selected = scoped_rows(raw_rows, kind) if project_legacy else raw_rows
-        rows = rows_by_key(decode_fact_numbers(selected), kind)
+        if archived_cdr is not None:
+            archived_cdr[kind] = {
+                ("SHSE", row["code"]) for row in raw_rows
+                if row.get("market") == "SHSE" and re.fullmatch(r"689[0-9]{3}", str(row.get("code")))
+            }
+        rows = {key: decode_fact_numbers(row) for key, row in rows_by_key(selected, kind).items()}
         require(rows, f"no scoped {kind} rows")
-        require(all(row.get("trade_date", data["trade_date"]) == data["trade_date"] for row in rows.values()),
+        require(all(row.get("trade_date", target.isoformat()) == target.isoformat() for row in rows.values()),
                 f"wrong row trade date for {kind}")
         facts[kind] = rows
     check_quote_values(facts["daily"], facts["price_bands"])
@@ -286,10 +367,18 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
     require(receipt.get("catalog_population_complete") is False and receipt.get("production_writes") == 0
             and manifest.get("format") == "markethub-dated-stock-data-rehearsal-v1"
             and manifest.get("production_writes") == 0, "inputs must be scoped recovery evidence")
-    snapshot = {**snapshot, **{key: scoped_rows(snapshot[key], key) for key in ("active", "halted", "controls")}}
-    receipt = {**receipt, "identity_differences": scoped_rows(receipt["identity_differences"], "notice evidence")}
+    project_legacy = (
+        args.trade_date, args.reference_sha256, args.notices_sha256, args.facts_sha256,
+    ) in HISTORICAL_RECOVERY_PINS
+    if project_legacy:
+        snapshot = {**snapshot, **{key: scoped_rows(snapshot[key], key) for key in ("active", "halted", "controls")}}
+        receipt = {**receipt, "identity_differences": scoped_rows(receipt["identity_differences"], "notice evidence")}
     listed, halted, changes = reviewed_roster(target, snapshot, receipt, args.notices.parent)
-    facts = checked_facts(target, manifest, args.facts.parent, project_legacy=True)
+    archived_cdr = {}
+    facts = checked_facts(
+        target, manifest, args.facts.parent, project_legacy=project_legacy,
+        archived_cdr=archived_cdr if project_legacy else None,
+    )
     compare_keys(set(facts["daily"]), listed - halted, "daily")
     compare_keys(set(facts["price_bands"]), listed, "price bands")
     compare_keys(set(facts["adjustment_factors"]), listed - halted, "adjustment factors")
@@ -307,6 +396,7 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
                                   "priced": sum(entry[0] == market for entry in listed - halted)}
                          for market in MARKET_PREFIXES},
         "reviewed_changes": changes,
+        "archived_cdr_keys": sorted(set.intersection(*archived_cdr.values())) if archived_cdr else [],
         "priced": sorted(listed - halted),
         "suspended": sorted(halted),
         "catalog_authority_granted": False,
@@ -322,9 +412,9 @@ def preflight(args: argparse.Namespace) -> dict:
 
 
 def review_ordinary_facts(args: argparse.Namespace, *, broad: dict | None = None) -> dict:
-    """Verify the ordinary A-share projection of a checked broader recovery."""
-    if broad is None:
-        _, _, broad = prepare_recovery(args)
+    """Compare the approved draft with the checked ordinary A-share projection."""
+    report, _, projected = prepare_recovery(args)
+    require(broad is None or broad == projected, "ordinary draft differs from the verified recovery inputs")
     original = read_json(args.facts, args.facts_sha256)
     draft = read_json(args.ordinary_facts, args.ordinary_facts_sha256)
     require(draft.get("format") == ORDINARY_DRAFT_FORMAT and draft["target_trade_date"] == args.trade_date
@@ -351,24 +441,23 @@ def review_ordinary_facts(args: argparse.Namespace, *, broad: dict | None = None
             "unexpected depositary receipt notice origin")
     read_verified(evidence / f"{code}-sse-listing.html", exclusion["sha256"])
     excluded = market, code
-    require(all(excluded in rows for rows in broad.values()),
-            "depositary receipt is missing from the broader priced facts")
+    require(excluded in report["archived_cdr_keys"], "depositary receipt is missing from the original broader priced facts")
 
     manifests = draft["artifacts"]
     require(isinstance(manifests, dict) and set(manifests) == set(ARTIFACTS),
             "ordinary draft must contain all three fact files")
     for kind in ARTIFACTS:
-        projected, old = manifests[kind], original["facts"]["input_artifacts"][kind]
-        require(isinstance(projected, dict)
-                and (projected["input_file"], projected["input_sha256"], projected["input_rows"])
+        member, old = manifests[kind], original["facts"]["input_artifacts"][kind]
+        require(isinstance(member, dict)
+                and (member["input_file"], member["input_sha256"], member["input_rows"])
                 == (old["file"], old["sha256"], old["row_count"]),
                 f"ordinary {kind} does not identify its checked broader file")
     ordinary = checked_facts(exact_day(args.trade_date), {
         "facts": {"input_artifacts": manifests}, "source_inputs": draft["fact_sources"],
     }, directory)
     for kind, rows in ordinary.items():
-        expected = broad[kind]
-        compare_keys(set(rows), expected.keys() - {excluded}, f"ordinary {kind}")
+        expected = projected[kind]
+        compare_keys(set(rows), expected.keys(), f"ordinary {kind}")
         for key, row in rows.items():
             require(json.dumps(row, sort_keys=True) == json.dumps(expected[key], sort_keys=True),
                     f"ordinary {kind} changes a broader fact: {key}")
