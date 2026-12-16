@@ -276,6 +276,26 @@ _SHARE_UNIT_LABEL = rf"(?:(?:单位|units?):?)?{_SHARE_UNITS}"
 _SHARE_UNIT_SUFFIX = re.compile(
     rf"(?:\({_SHARE_UNIT_LABEL}\)|\[{_SHARE_UNIT_LABEL}\]|【{_SHARE_UNIT_LABEL}】|/{_SHARE_UNITS}|万股)$"
 )
+_EXCLUDED_VALUE_CLASS = (
+    r"(?:(?:沪深|沪市|深市|沪|深|上交所|深交所)?[bh][\s_-]*股|港股|港交所|香港(?:股票|交易所)?|"
+    r"(?:北交所|北京证券交易所)(?:股票|个股)?|[bh][\s_-]*shares?)"
+)
+_EXCLUDED_VALUE_VENUE = r"(?:hk|hkg|hkex|hkse|sehk|xhkg|bj|bjse|bse|xbei|xbse|beijing)"
+_EXCLUDED_VALUE_QUALIFIER = rf"\s*(?:{_EXCLUDED_VALUE_CLASS}|{_EXCLUDED_VALUE_VENUE})\s*"
+_EXCLUDED_VALUE_MARKER = re.compile(
+    rf"\({_EXCLUDED_VALUE_QUALIFIER}\)|\[{_EXCLUDED_VALUE_QUALIFIER}\]|【{_EXCLUDED_VALUE_QUALIFIER}】|"
+    rf"{_EXCLUDED_VALUE_CLASS}|(?:^|[\s_./:-]){_EXCLUDED_VALUE_VENUE}(?=$|[\s_./:%(【\[\-])"
+)
+# Currency qualifies a metric here only in combination with an explicit excluded class.
+_FOREIGN_AMOUNT_UNIT = r"(?:万|百万|千万|亿)?(?:港元|港币|美元|美金|hkd|usd)"
+_FOREIGN_AMOUNT_LABEL = rf"(?:(?:单位|units?):?)?{_FOREIGN_AMOUNT_UNIT}"
+_FOREIGN_AMOUNT_SUFFIX = re.compile(
+    rf"(?:\({_FOREIGN_AMOUNT_LABEL}\)|\[{_FOREIGN_AMOUNT_LABEL}\]|【{_FOREIGN_AMOUNT_LABEL}】|/?{_FOREIGN_AMOUNT_UNIT})$"
+)
+# These labels identify a metric family without enough detail to select a target on their own.
+_VALUE_FAMILIES = frozenset({
+    "市值", "marketcap", "marketcapitalization", "股息率", "股息收益率", "股利收益率", "dividendyield", "dividendrate",
+})
 
 
 def includes_approved_day(start_date: str, end_date: str) -> bool:
@@ -491,13 +511,24 @@ def _identity_key(column: str) -> str:
 
 
 def _require_financial_value_field(column: str, field: str) -> None:
-    key = _identity_key(unicodedata.normalize("NFKC", column))
+    heading = unicodedata.normalize("NFKC", column).casefold()
+    key = _identity_key(heading)
     share_key = _SHARE_UNIT_SUFFIX.sub("", key)
     if _MIXED_FLOAT_COUNT.fullmatch(share_key) or _SHARE_VALUE_FIELDS.get(share_key, field) != field:
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
     financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
     if _FINANCIAL_VALUE_FIELDS.get(financial_key, field) != field:
         raise ValueError(f"stock backfill original financial field cannot supply {field}: {column}")
+    if _FOREIGN_AMOUNT_SUFFIX.sub("", financial_key) in {"notlimitedmarketcapb", "notlimitedmarketcaph"}:
+        raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
+    for marker in _EXCLUDED_VALUE_MARKER.finditer(heading):
+        left = _identity_key(heading[:marker.start()]).rstrip("./:")
+        right = _identity_key(heading[marker.end():]).lstrip("./:")
+        remaining = _FOREIGN_AMOUNT_SUFFIX.sub("", left + right)
+        metric = _FINANCIAL_UNIT_SUFFIX.sub("", remaining)
+        if (metric in _FINANCIAL_VALUE_FIELDS or metric in _VALUE_FAMILIES
+                or _SHARE_UNIT_SUFFIX.sub("", remaining) in _SHARE_VALUE_FIELDS):
+            raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
 
 
 def _is_dividend_event_date(column: str) -> bool:
