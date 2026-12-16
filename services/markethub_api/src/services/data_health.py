@@ -10,10 +10,12 @@ from typing import Callable
 
 from core.config import DATA_ROOT
 from quotemux.capabilities.inventory import CapabilityDefinition, list_capability_definitions
+from quotemux.dated_stock_scope import dated_stock_day_condition, reviewed_stock_actions_sql
 from quotemux.infra.db.availability import get_fact_ref_availability
 from quotemux.infra.db.client import is_db_available, query_dataframe
-from quotemux.models import ConceptMoneyFlowItem
-from quotemux.store import load_store_result
+from quotemux.scoped_concept_reports import load_scoped_concept_report
+from quotemux.stock_scope import stock_market_condition
+from services.daily_coverage_read_model import _outside_share_sql
 from services.dataset_versions import STOCK_DAILY_SCOPE
 
 
@@ -35,6 +37,8 @@ KNOWN_OBJECT_NAMES = (
 STATUS_ORDER = {"healthy": 0, "not_applicable": 0, "unknown": 1, "warning": 2, "unhealthy": 3}
 SUMMARY_STATUSES = ("healthy", "warning", "unhealthy")
 DB_UNAVAILABLE_ERROR = "无法连接本地数据库"
+_HEALTH_SCOPE_REVISION = 2
+_STOCK_IDENTITY_UNAVAILABLE = "定日股票身份不可读取"
 
 OBJECT_PRIMARY_KEYS = {
     "fact.stock_daily_1d": ("market", "code", "trade_date"),
@@ -81,6 +85,98 @@ CORE_DATASET_FRESHNESS_OBJECTS = (
     "fact.concept_daily_1d",
     "fact.board_daily_1d",
 )
+_DATED_COVERAGE_OBJECTS = {
+    "fact.stock_daily_1d", "fact.stock_bar_1m", "fact.stock_bar_30m", "fact.concept_daily_1d",
+}
+
+
+_COMPLETED_TRADE_DAYS_SQL = """
+    completed_trade_days as (
+        select calendar.trade_date
+        from ref.trade_calendar calendar
+        cross join (select now() at time zone 'Asia/Shanghai' as current_time) clock
+        where calendar.exchange = 'SHSE'
+          and (calendar.trade_date < clock.current_time::date
+               or (calendar.trade_date = clock.current_time::date and clock.current_time::time >= time '15:05'))
+        group by calendar.trade_date
+        having count(*) = 1 and bool_and(calendar.is_open is true)
+    )
+"""
+
+
+def _archived_outside_stock(market: str, code: str) -> str:
+    """Recognize excluded observations without suppressing conflicting identity evidence."""
+    return f"(({_outside_share_sql(market, code)}) or ({market} = 'SZSE' and {code} = '000000')) is true"
+
+
+def _recovery_scope_availability() -> tuple[bool, bool] | None:
+    from services.dated_stock_coverage import COVERAGE_SCHEMA_SQL
+
+    frame = query_dataframe(COVERAGE_SCHEMA_SQL)
+    if frame.empty or not bool(frame.iloc[0].get("ready")):
+        return None
+    row = frame.iloc[0]
+    return bool(row["actions_available"]), bool(row["halts_available"])
+
+
+def _health_coverage_ctes(schemas: tuple[bool, bool]) -> str:
+    from services.dated_stock_coverage import dated_stock_coverage_ctes
+
+    return dated_stock_coverage_ctes(actions_available=schemas[0], halts_available=schemas[1])
+
+
+def _inactive_identity_sql(alias: str) -> str:
+    return f"""(
+        ({stock_market_condition(alias)}) is true
+        and not exists (
+            select from coverage_identity_issues issue
+            where issue.trade_date = {alias}.trade_date and (issue.code is null or issue.code = {alias}.code)
+        )
+        and (
+            exists (select from reviewed_stock_actions event
+                where (event.trade_date,event.market,event.code)=({alias}.trade_date,{alias}.market,{alias}.code)
+                  and event.action = 'delisted')
+            or exists (select from coverage_reference stock
+                where (stock.market,stock.code)=({alias}.market,{alias}.code)
+                  and stock.identity_status = 'authoritative' and isfinite(stock.listed_date)
+                  and (stock.listed_date > {alias}.trade_date or stock.delisted_date <= {alias}.trade_date)
+                  and not exists (select from ref.stock competing
+                      where competing.code = stock.code and competing.market is distinct from stock.market
+                        and (competing.listed_date is null or competing.listed_date <= {alias}.trade_date)
+                        and (competing.delisted_date is null or competing.delisted_date > {alias}.trade_date)))
+        )
+    )"""
+
+
+def _effective_membership_sql(alias: str, day: str) -> str:
+    return f"{alias}.valid_from <= {day} and ({alias}.valid_to is null or {alias}.valid_to >= {day})"
+
+
+def _effective_concept_membership_ctes() -> str:
+    """Read each effective membership interval before classifying its stock."""
+    return f"""
+        active_members as materialized (
+            select distinct day.trade_date,membership.concept_id,membership.stock_market as market,
+                            membership.stock_code as code
+            from ref.concept_stock_membership membership
+            join trade_dates day on {_effective_membership_sql('membership', 'day.trade_date')}
+        ), assessed_members as materialized (
+            select member.*, roster.code is not null as eligible,
+                   {_archived_outside_stock('member.market','member.code')} as outside,
+                   {_inactive_identity_sql('member')} as inactive
+            from active_members member left join coverage_roster roster using (trade_date,market,code)
+        ), concept_membership_issues as (
+            select trade_date,concept_id from assessed_members
+            where not (eligible or outside or inactive)
+            union all
+            select distinct bar.trade_date,bar.concept_id
+            from fact.concept_daily_1d bar join trade_dates using (trade_date)
+            where not exists (
+                select from active_members member
+                where (member.trade_date,member.concept_id)=(bar.trade_date,bar.concept_id)
+            )
+        )
+    """
 
 @dataclass(frozen=True)
 class CheckSpec:
@@ -131,6 +227,7 @@ def _compute_data_health() -> dict[str, object]:
     ])
     return {
         "market_scope": STOCK_DAILY_SCOPE,
+        "scope_revision": _HEALTH_SCOPE_REVISION,
         "status": status,
         "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "summary": summary,
@@ -154,7 +251,10 @@ def _read_latest_payload() -> dict[str, object]:
             payload = json.load(file)
     except (OSError, json.JSONDecodeError):
         return _empty_latest_payload()
-    if not isinstance(payload, dict) or payload.get("market_scope") != STOCK_DAILY_SCOPE:
+    if (
+        not isinstance(payload, dict) or payload.get("market_scope") != STOCK_DAILY_SCOPE
+        or payload.get("scope_revision") != _HEALTH_SCOPE_REVISION
+    ):
         return _empty_latest_payload()
     return payload
 
@@ -242,13 +342,20 @@ def _check_trade_calendar(objects: dict[str, dict[str, object]], db_available: b
         return {"status": "unhealthy", "recent_days": 0, "recent_open_days": 0, "max_trade_date": "", "issues": ["缺少 ref.trade_calendar，无法判断缺失日期是否为交易日"]}
     frame = query_dataframe(
         """
+        with calendar_days as (
+            select trade_date,count(*) = 1 and bool_and(is_open is not null) as valid,
+                   bool_and(is_open is true) as is_open
+            from ref.trade_calendar
+            where exchange = 'SHSE' and trade_date >= current_date - interval '90 days'
+              and trade_date < current_date
+            group by trade_date
+        )
         select
             count(*)::int as recent_days,
-            count(*) filter (where is_open)::int as recent_open_days,
+            count(*) filter (where valid and is_open)::int as recent_open_days,
+            count(*) filter (where not valid)::int as invalid_days,
             max(trade_date)::text as max_trade_date
-        from ref.trade_calendar
-        where exchange = 'SHSE' and trade_date >= current_date - interval '90 days'
-          and trade_date < current_date
+        from calendar_days
         """
     )
     if frame.empty:
@@ -256,12 +363,15 @@ def _check_trade_calendar(objects: dict[str, dict[str, object]], db_available: b
     row = frame.iloc[0]
     recent_days = int(row.get("recent_days", 0) or 0)
     recent_open_days = int(row.get("recent_open_days", 0) or 0)
+    invalid_days = int(row.get("invalid_days", 0) or 0)
     max_trade_date = "" if row.get("max_trade_date") is None else str(row.get("max_trade_date"))
     issues: list[str] = []
     if recent_days == 0:
         issues.append("ref.trade_calendar 最近 90 天没有日期记录")
     if recent_open_days == 0:
         issues.append("ref.trade_calendar 最近 90 天没有交易日记录")
+    if invalid_days:
+        issues.append(f"ref.trade_calendar 有 {invalid_days} 天开市证据重复或不完整")
     return {"status": "healthy" if issues == [] else "unhealthy", "recent_days": recent_days, "recent_open_days": recent_open_days, "max_trade_date": max_trade_date, "issues": issues}
 
 
@@ -289,11 +399,11 @@ def _core_dataset_freshness_checks(
     if str(calendar.get("status", "unhealthy")) != "healthy":
         return [CheckSpec(f"core_dataset_freshness:{object_name}", f"{object_name} 相对最新已完成交易日的新鲜度", "unknown", "未执行", "交易日历不可用，无法判断数据集新鲜度") for object_name in CORE_DATASET_FRESHNESS_OBJECTS]
     missing = [object_name for object_name in CORE_DATASET_FRESHNESS_OBJECTS if not _object_exists(object_name, objects)]
-    if missing:
+    if "fact.index_bar_1d" in missing:
         return [CheckSpec(f"core_dataset_freshness:{object_name}", f"{object_name} 相对最新已完成交易日的新鲜度", "unknown", "未执行", f"缺少依赖表：{', '.join(missing)}") for object_name in CORE_DATASET_FRESHNESS_OBJECTS]
     cached_metrics = check_cache.get("core_dataset_freshness")
     if cached_metrics is None:
-        metrics = _query_core_dataset_freshness()
+        metrics = _query_core_dataset_freshness(only_index=True) if missing else _query_core_dataset_freshness()
         check_cache["core_dataset_freshness"] = metrics
     elif isinstance(cached_metrics, dict):
         metrics = cached_metrics
@@ -308,35 +418,82 @@ def _core_dataset_freshness_checks(
     for object_name in CORE_DATASET_FRESHNESS_OBJECTS:
         latest_trade_date = str(metrics.get(object_name, "") or "")
         title = f"{object_name} 相对最新已完成交易日的新鲜度"
-        if latest_trade_date == target_trade_date:
+        if missing and object_name != "fact.index_bar_1d":
+            checks.append(CheckSpec(f"core_dataset_freshness:{object_name}", title, "unknown", "未执行", f"缺少依赖表：{', '.join(missing)}"))
+        elif object_name in {"fact.stock_daily_1d", "fact.concept_daily_1d"} and metrics.get("stock_identity_unavailable"):
+            checks.append(CheckSpec(f"core_dataset_freshness:{object_name}", title, "unknown", "未执行", "定日股票身份不可读取"))
+        elif object_name == "fact.concept_daily_1d" and metrics.get("concept_not_applicable"):
+            checks.append(CheckSpec(f"core_dataset_freshness:{object_name}", title, "not_applicable", "范围内无概念"))
+        elif latest_trade_date == target_trade_date:
             checks.append(CheckSpec(f"core_dataset_freshness:{object_name}", title, "healthy", f"最新交易日 {latest_trade_date}"))
         else:
             checks.append(CheckSpec(f"core_dataset_freshness:{object_name}", title, "unhealthy", "滞后", f"目标交易日 {target_trade_date}，最新 {latest_trade_date or '无数据'}"))
     return checks
 
 
-def _query_core_dataset_freshness() -> dict[str, str]:
-    frame = query_dataframe(
+def _query_core_dataset_freshness(*, only_index: bool = False) -> dict[str, str]:
+    schemas = None if only_index else _recovery_scope_availability()
+    board_latest = "null" if only_index else (
+        "(select max(rows.trade_date)::text from fact.board_daily_1d rows where rows.trade_date <= target.trade_date)"
+    )
+    if schemas is None:
+        scoped = """
+            stock_latest as (select null::date as trade_date),
+            concept_latest as (select null::date as trade_date),
+            concept_target_scope as (select false as all_outside)
         """
-        with local_clock as (
-            select now() at time zone 'Asia/Shanghai' as local_now
-        ), target as (
-            select max(calendar.trade_date) as trade_date
-            from ref.trade_calendar calendar
-            cross join local_clock
-            where calendar.exchange = 'SHSE' and calendar.is_open
-              and calendar.trade_date <= local_clock.local_now::date
-              and (
-                  calendar.trade_date < local_clock.local_now::date
-                  or local_clock.local_now::time >= time '15:05'
-              )
-        )
+    else:
+        scoped = f"""
+            candidate_stock_days as (select trade_date from completed_trade_days),
+            {reviewed_stock_actions_sql(schemas[0])},
+            stock_latest as (
+                select day.trade_date from completed_trade_days day
+                where exists (
+                    select from fact.stock_daily_1d daily where daily.trade_date = day.trade_date
+                      and {stock_market_condition('daily')} and {dated_stock_day_condition('daily')}
+                )
+                order by day.trade_date desc limit 1
+            ),
+            concept_latest as (
+                select day.trade_date from completed_trade_days day
+                where exists (
+                    select from fact.concept_daily_1d daily where daily.trade_date = day.trade_date
+                      and exists (
+                          select from (
+                              select member.stock_market as market, member.stock_code as code, day.trade_date
+                              from ref.concept_stock_membership member
+                              where member.concept_id = daily.concept_id
+                                and {_effective_membership_sql('member', 'day.trade_date')}
+                          ) candidate
+                          where {stock_market_condition('candidate')} and {dated_stock_day_condition('candidate')}
+                      )
+                )
+                order by day.trade_date desc limit 1
+            ),
+            concept_target_members as materialized (
+                select member.* from target
+                join ref.concept_stock_membership member on {_effective_membership_sql('member', 'target.trade_date')}
+            ),
+            concept_target_scope as (
+                select count(*) > 0 and bool_and({_archived_outside_stock('member.stock_market', 'member.stock_code')})
+                       and not exists (
+                           select from fact.concept_daily_1d bar join target using (trade_date)
+                           where not exists (select from concept_target_members known where known.concept_id = bar.concept_id)
+                       ) as all_outside
+                from concept_target_members member
+            )
+        """
+    frame = query_dataframe(f"""
+        with {_COMPLETED_TRADE_DAYS_SQL},
+        target as (select max(trade_date) as trade_date from completed_trade_days),
+        {scoped}
         select
             target.trade_date::text as target_trade_date,
-            (select max(rows.trade_date)::text from fact.stock_daily_1d rows cross join target where rows.market in ('SHSE','SZSE') and rows.trade_date <= target.trade_date) as stock_daily_1d,
-            (select max(rows.trade_date)::text from fact.index_bar_1d rows cross join target where rows.trade_date <= target.trade_date) as index_bar_1d,
-            (select max(rows.trade_date)::text from fact.concept_daily_1d rows cross join target where rows.trade_date <= target.trade_date) as concept_daily_1d,
-            (select max(rows.trade_date)::text from fact.board_daily_1d rows cross join target where rows.trade_date <= target.trade_date) as board_daily_1d
+            (select trade_date::text from stock_latest) as stock_daily_1d,
+            (select max(rows.trade_date)::text from fact.index_bar_1d rows where rows.trade_date <= target.trade_date) as index_bar_1d,
+            (select trade_date::text from concept_latest) as concept_daily_1d,
+            {board_latest} as board_daily_1d,
+            (select all_outside from concept_target_scope) as concept_not_applicable
         from target
         """
     )
@@ -349,6 +506,8 @@ def _query_core_dataset_freshness() -> dict[str, str]:
         "fact.index_bar_1d": str(row.get("index_bar_1d", "") or ""),
         "fact.concept_daily_1d": str(row.get("concept_daily_1d", "") or ""),
         "fact.board_daily_1d": str(row.get("board_daily_1d", "") or ""),
+        "stock_identity_unavailable": "true" if schemas is None else "",
+        "concept_not_applicable": "true" if row.get("concept_not_applicable") else "",
     }
 
 
@@ -648,24 +807,119 @@ def _concept_money_flow_value_check(target_trade_date: str, db_available: bool =
         return CheckSpec("money_flow_values_valid", title, "unknown", "未执行", DB_UNAVAILABLE_ERROR)
     if not _is_iso_date(target_trade_date):
         return CheckSpec("money_flow_values_valid", title, "unknown", "未执行", "无法确定最新已完成交易日")
-    identity = {"concept_id": "", "trade_date": target_trade_date, "scope": "concept", "limit": 10000, "offset": 0}
     try:
-        items, read_result = load_store_result("concepts.indicators.money_flow.snapshot", identity, ConceptMoneyFlowItem)
+        report = load_scoped_concept_report("money_flow", [], target_trade_date, target_trade_date)
     except Exception as error:
-        return CheckSpec("money_flow_values_valid", title, "unknown", "未执行", f"本地概念资金流快照读取失败: {type(error).__name__}")
-    if not bool(getattr(read_result, "hit", False) or getattr(read_result, "partial_hit", False)):
-        return CheckSpec("money_flow_values_valid", title, "unhealthy", "异常", f"最新已完成交易日 {target_trade_date} 无本地概念资金流快照")
-    matching_items = [item for item in items if item.trade_date == target_trade_date and item.scope == "concept"]
-    if matching_items == []:
-        return CheckSpec("money_flow_values_valid", title, "unhealthy", "异常", f"最新已完成交易日 {target_trade_date} 的概念资金流快照为空")
+        return CheckSpec("money_flow_values_valid", title, "unknown", "未执行", f"本地定日概念资金流读取失败: {type(error).__name__}")
+    if report.missing_keys:
+        return CheckSpec("money_flow_values_valid", title, "unhealthy", "异常", f"{target_trade_date} 概念资金流缺口 {len(report.missing_keys)} 组")
+    if not report.expected_keys:
+        return CheckSpec("money_flow_values_valid", title, "not_applicable", "范围内无概念")
     invalid_count = sum(
         1
-        for item in matching_items
+        for item in report.items
         if any(value is None or not math.isfinite(float(value)) for value in (item.inflow, item.outflow, item.net_inflow))
     )
     if invalid_count > 0:
         return CheckSpec("money_flow_values_valid", title, "unhealthy", "异常", f"概念资金流快照出现空值或非法数值: {invalid_count} 条")
-    return CheckSpec("money_flow_values_valid", title, "healthy", f"{target_trade_date} 快照 {len(matching_items)} 条均为有限数值")
+    return CheckSpec("money_flow_values_valid", title, "healthy", f"{target_trade_date} 快照 {len(report.items)} 条均为有限数值")
+
+
+def _recent_dated_coverage(
+    object_name: str, column: str, earliest: str, schemas: tuple[bool, bool],
+) -> tuple[int, int, int, bool] | None:
+    if object_name == "fact.concept_daily_1d":
+        observed = f"""
+            {_effective_concept_membership_ctes()},
+            member_state as (
+                select trade_date,bool_and(outside or inactive) as known_exclusion
+                from assessed_members group by trade_date
+            ), recent_days as (
+                select day.trade_date, issues.count as identity_issues,
+                       exists (
+                           select from fact.concept_daily_1d bar
+                           join assessed_members member using (trade_date,concept_id)
+                           where bar.trade_date = day.trade_date and member.eligible
+                       ) as observed
+                from trade_dates day left join member_state state using (trade_date)
+                cross join lateral (
+                    select count(*) from concept_membership_issues issue where issue.trade_date = day.trade_date
+                ) issues
+                where state.known_exclusion is not true or issues.count > 0
+            )
+        """
+    else:
+        matching_time = (
+            f"bar.{column} = day.trade_date" if column == "trade_date"
+            else f"bar.{column} >= day.trade_date and bar.{column} < day.trade_date + 1"
+        )
+        observed = f"""
+            recent_days as (
+                select day.trade_date,
+                       (select count(*) from coverage_identity_issues where trade_date = day.trade_date) as identity_issues,
+                       exists (
+                           select from {object_name} bar
+                           join coverage_roster roster on (roster.market,roster.code)=(bar.market,bar.code)
+                           where roster.trade_date = day.trade_date and {matching_time}
+                       ) as observed
+                from trade_dates day
+            )
+        """
+    frame = query_dataframe(
+        f"""
+        with coverage_bounds as (
+            select greatest((current_date - interval '90 days')::date, %s::date) as first_day,
+                   current_date - 1 as last_day, array[]::text[] as codes
+        ), {_health_coverage_ctes(schemas)},
+        trade_dates as (select trade_date from coverage_days where is_open),
+        {observed}
+        select count(*) filter (where observed)::int as actual_days, count(*)::int as expected_days,
+               coalesce(sum(identity_issues), 0)::int as identity_issues,
+               exists (select from trade_dates) as has_calendar
+        from recent_days
+        """,
+        (earliest,),
+    )
+    if frame.empty:
+        return None
+    row = frame.iloc[0]
+    return int(row["actual_days"]), int(row["expected_days"]), int(row["identity_issues"]), bool(row["has_calendar"])
+
+
+def _minute_gap_counts(
+    first_day: str, last_day: str, schemas: tuple[bool, bool], *, recent: bool = False,
+) -> dict[str, tuple[int, int]] | None:
+    lower = "greatest((current_date - interval '90 days')::date, %s::date)" if recent else "%s::date"
+    upper = "current_date - 1" if recent else "%s::date"
+    frame = query_dataframe(
+        f"""
+        with coverage_bounds as (
+            select {lower} as first_day, {upper} as last_day, array[]::text[] as codes
+        ), {_health_coverage_ctes(schemas)},
+        scoped_gaps as (
+            select gap.trade_date,gap.market,gap.code,
+                   state.code is not null and not state.covered_suspension as missing,
+                   state.code is null and not {_inactive_identity_sql('gap')} as unresolved_identity
+            from market_data_capture_gaps gap join coverage_days day on day.trade_date = gap.trade_date
+            left join coverage_rows state on (state.trade_date,state.code)=(gap.trade_date,gap.code)
+                and gap.market in ('',state.market)
+            where gap.capability_id = 'stocks.quotes.intraday' and day.is_open and gap.status <> 'resolved'
+              and not ({_archived_outside_stock('gap.market','gap.code')})
+        )
+        select trade_date::text as trade_date, count(*) filter (where missing)::int as unresolved_keys,
+               count(*) filter (where unresolved_identity)::int as unresolved_identities
+        from scoped_gaps group by trade_date
+        union all select null,0,0 where not exists (select from scoped_gaps)
+        """,
+        (first_day,) if recent else (first_day, last_day),
+    )
+    if not {"trade_date", "unresolved_keys", "unresolved_identities"}.issubset(frame.columns):
+        return None
+    return {
+        str(row.trade_date): (int(row.unresolved_keys), int(row.unresolved_identities))
+        for row in frame.itertuples(index=False)
+        if row.trade_date is not None
+    }
 
 
 def _recent_coverage_check(check_id: str, title: str, object_name: str, column: str, provider_earliest_date: str, objects: dict[str, dict[str, object]], db_available: bool, calendar: dict[str, object]) -> CheckSpec:
@@ -679,6 +933,8 @@ def _recent_coverage_check(check_id: str, title: str, object_name: str, column: 
         return CheckSpec(check_id, title, "unknown", "未执行", f"缺少依赖表 {object_name}")
     if not _is_iso_date(provider_earliest_date):
         return CheckSpec(check_id, title, "unknown", "未执行", f"provider_earliest_date 配置非法: {provider_earliest_date}")
+    if object_name in _DATED_COVERAGE_OBJECTS:
+        return _recent_dated_coverage_check(check_id, title, object_name, column, provider_earliest_date)
     frame = query_dataframe(
         f"""
         select count(distinct {column}::date)::int as actual_days
@@ -709,33 +965,42 @@ def _recent_coverage_check(check_id: str, title: str, object_name: str, column: 
         return CheckSpec(check_id, title, "unknown", "未执行", "provider 起点后的最近窗口没有交易日记录")
     if actual_days <= 0:
         return CheckSpec(check_id, title, "unhealthy", "异常", f"provider 起点 {provider_earliest_date} 后的最近窗口没有本地覆盖数据")
-    unresolved_keys = 0
-    if object_name == "fact.stock_bar_1m":
-        try:
-            gap_frame = query_dataframe(
-                """
-                select count(*)::int as unresolved_keys
-                from market_data_capture_gaps
-                where capability_id = 'stocks.quotes.intraday'
-                  and market not in ('BJSE','BSE','BJ')
-                  and code !~* '^(?:(?:BJSE|BSE|BJ)[.]?)?(?:[48][0-9]{5}|920[0-9]{3})(?:[.](?:BJSE|BSE|BJ))?$'
-                  and trade_date >= greatest((current_date - interval '90 days')::date, %s::date)
-                  and trade_date < current_date
-                  and status not in ('resolved', 'ineligible_suspended')
-                """,
-                (provider_earliest_date,),
-            )
-        except Exception as error:
-            return CheckSpec(check_id, title, "warning", "警告", f"无法核对近 90 天逐股票分钟缺口: {type(error).__name__}")
-        if gap_frame.empty or "unresolved_keys" not in gap_frame.columns:
-            return CheckSpec(check_id, title, "warning", "警告", "近 90 天逐股票分钟缺口查询无有效结果")
-        unresolved_keys = int(gap_frame.iloc[0]["unresolved_keys"] or 0)
-    if actual_days < expected_days or unresolved_keys:
+    if actual_days < expected_days:
         detail = f"provider 起点 {provider_earliest_date} 后的最近窗口覆盖 {actual_days}/{expected_days} 个交易日"
-        if unresolved_keys:
-            detail += f"；尚有 {unresolved_keys} 个逐股票分钟缺口"
         return CheckSpec(check_id, title, "warning", "警告", detail)
     return CheckSpec(check_id, title, "healthy", "正常")
+
+
+def _recent_dated_coverage_check(
+    check_id: str, title: str, object_name: str, column: str, provider_earliest_date: str,
+) -> CheckSpec:
+    schemas = _recovery_scope_availability()
+    if schemas is None:
+        return CheckSpec(check_id, title, "unknown", "未执行", _STOCK_IDENTITY_UNAVAILABLE)
+    coverage = _recent_dated_coverage(object_name, column, provider_earliest_date, schemas)
+    if coverage is None:
+        return CheckSpec(check_id, title, "unknown", "未执行", "覆盖检查查询无结果")
+    actual_days, expected_days, identity_issues, has_calendar = coverage
+    if expected_days == 0:
+        if object_name == "fact.concept_daily_1d" and has_calendar:
+            return CheckSpec(check_id, title, "not_applicable", "范围内无概念")
+        return CheckSpec(check_id, title, "unknown", "未执行", "provider 起点后的最近窗口没有交易日记录")
+    gap_count = 0
+    if object_name == "fact.stock_bar_1m":
+        gaps = _minute_gap_counts(provider_earliest_date, "", schemas, recent=True)
+        if gaps is None:
+            return CheckSpec(check_id, title, "warning", "警告", "近 90 天逐股票分钟缺口查询无有效结果")
+        gap_count = sum(gap[0] for gap in gaps.values())
+        identity_issues += sum(gap[1] for gap in gaps.values())
+    if actual_days == expected_days and not (gap_count or identity_issues):
+        return CheckSpec(check_id, title, "healthy", "正常")
+    detail = f"provider 起点 {provider_earliest_date} 后的最近窗口覆盖 {actual_days}/{expected_days} 个交易日"
+    if gap_count:
+        detail += f"；尚有 {gap_count} 个逐股票分钟缺口"
+    if identity_issues:
+        detail += f"；{identity_issues} 项身份未核实"
+    status, result = ("unhealthy", "异常") if actual_days == 0 else ("warning", "警告")
+    return CheckSpec(check_id, title, status, result, detail)
 
 
 def _recent_minute_session_check(
@@ -761,23 +1026,17 @@ def _recent_minute_session_check(
         return CheckSpec(check_id, title, "unknown", "未执行", f"缺少依赖表 {object_name}")
     if expected_minutes <= 0 or lookback_days <= 0:
         return CheckSpec(check_id, title, "unknown", "未执行", "分钟完整性检查配置非法")
+    schemas = _recovery_scope_availability()
+    if schemas is None:
+        return CheckSpec(check_id, title, "unknown", "未执行", _STOCK_IDENTITY_UNAVAILABLE)
     expected_frame = query_dataframe(
-        """
-        with clock as (
-            select
-                (now() at time zone 'Asia/Shanghai')::date as today,
-                (now() at time zone 'Asia/Shanghai')::time as now_time
-        )
-        select ref.trade_calendar.trade_date::text as trade_date
-        from ref.trade_calendar
-        cross join clock
-        where ref.trade_calendar.exchange = 'SHSE' and ref.trade_calendar.is_open
-          and ref.trade_calendar.trade_date >= clock.today - %s::int
-          and (
-              ref.trade_calendar.trade_date < clock.today
-              or (ref.trade_calendar.trade_date = clock.today and clock.now_time >= time '15:10')
-          )
-        order by ref.trade_calendar.trade_date desc
+        f"""
+        with {_COMPLETED_TRADE_DAYS_SQL}
+        select trade_date::text as trade_date from completed_trade_days
+        where trade_date >= (now() at time zone 'Asia/Shanghai')::date - %s::int
+          and (trade_date < (now() at time zone 'Asia/Shanghai')::date
+               or (now() at time zone 'Asia/Shanghai')::time >= time '15:10')
+        order by trade_date desc
         """,
         (lookback_days,),
     )
@@ -788,16 +1047,23 @@ def _recent_minute_session_check(
     last_day = max(expected_days)
     frame = query_dataframe(
         f"""
-        with minute_counts as (
+        with coverage_bounds as (
+            select %s::date as first_day, %s::date as last_day, array[]::text[] as codes
+        ), {_health_coverage_ctes(schemas)}, expected_by_day as (
+            select trade_date,count(*) filter (where not covered_suspension)::int as expected_stocks
+            from coverage_rows group by trade_date
+        ), minute_counts as (
             select
                 bars.{OBJECT_TIME_COLUMNS[object_name]}::date as trade_date,
                 bars.{OBJECT_TIME_COLUMNS[object_name]}::time as minute_time,
-                count(*)::int as row_count
+                count(distinct (bars.market,bars.code))::int as row_count
             from {object_name} bars
+            join coverage_rows roster on (roster.market,roster.code,roster.trade_date)
+                = (bars.market,bars.code,bars.{OBJECT_TIME_COLUMNS[object_name]}::date)
             where bars.{OBJECT_TIME_COLUMNS[object_name]} >= %s::timestamp
               and bars.{OBJECT_TIME_COLUMNS[object_name]} <= %s::timestamp
               and bars.{OBJECT_TIME_COLUMNS[object_name]}::date = any(%s::date[])
-              {_stock_scope_clause(object_name)}
+              and not roster.independently_halted
               and (
                   bars.{OBJECT_TIME_COLUMNS[object_name]}::time between time '09:31' and time '11:30'
                   or bars.{OBJECT_TIME_COLUMNS[object_name]}::time between time '13:01' and time '15:00'
@@ -805,53 +1071,42 @@ def _recent_minute_session_check(
             group by 1, 2
         )
         select
-            trade_date::text as trade_date,
-            count(*)::int as minute_count,
+            expected.trade_date::text as trade_date,
+            expected.expected_stocks,
+            count(minutes.minute_time)::int as minute_count,
             sum(row_count)::bigint as total_rows,
             min(minute_time)::text as first_minute,
             max(minute_time)::text as last_minute,
-            min(row_count)::int as min_rows_per_minute,
-            max(row_count)::int as max_rows_per_minute
-        from minute_counts
-        group by trade_date
-        order by trade_date desc
+            coalesce(min(row_count), 0)::int as min_rows_per_minute,
+            coalesce(max(row_count), 0)::int as max_rows_per_minute
+        from expected_by_day expected
+        left join minute_counts minutes using (trade_date)
+        group by expected.trade_date,expected.expected_stocks
+        order by expected.trade_date desc
         """,
-        (f"{first_day} 09:31:00", f"{last_day} 15:00:00", expected_days),
+        (first_day, last_day, f"{first_day} 09:31:00", f"{last_day} 15:00:00", expected_days),
     )
     rows_by_day = {str(row["trade_date"]): row for row in frame.to_dict("records")}
     issues: list[str] = []
-    gap_counts: dict[str, int] = {}
+    gap_counts: dict[str, tuple[int, int]] = {}
     if object_name == "fact.stock_bar_1m":
-        try:
-            gap_frame = query_dataframe(
-                """
-                select trade_date::text as trade_date, count(*)::int as unresolved_keys
-                from market_data_capture_gaps
-                where capability_id = 'stocks.quotes.intraday'
-                  and market not in ('BJSE','BSE','BJ')
-                  and code !~* '^(?:(?:BJSE|BSE|BJ)[.]?)?(?:[48][0-9]{5}|920[0-9]{3})(?:[.](?:BJSE|BSE|BJ))?$'
-                  and trade_date = any(%s::date[])
-                  and status not in ('resolved', 'ineligible_suspended')
-                group by trade_date
-                """,
-                (expected_days,),
-            )
-        except Exception as error:
-            return CheckSpec(check_id, title, "warning", "警告", f"无法核对逐股票分钟缺口: {type(error).__name__}")
-        if not gap_frame.empty and not {"trade_date", "unresolved_keys"}.issubset(gap_frame.columns):
-            return CheckSpec(check_id, title, "warning", "警告", "逐股票分钟缺口查询缺少必要字段")
-        gap_counts = {
-            str(row["trade_date"]): int(row["unresolved_keys"])
-            for row in gap_frame.to_dict("records")
-        }
+        scoped_gaps = _minute_gap_counts(first_day, last_day, schemas)
+        if scoped_gaps is None:
+            return CheckSpec(check_id, title, "warning", "警告", "逐股票分钟缺口查询无有效结果")
+        gap_counts = scoped_gaps
     for trade_date in expected_days:
         row = rows_by_day.get(trade_date, {})
-        unresolved_keys = gap_counts.get(trade_date, 0)
+        unresolved_keys, unresolved_identities = gap_counts.get(trade_date, (0, 0))
         if unresolved_keys:
             issues.append(f"{trade_date} 尚有 {unresolved_keys} 个股票日缺口")
+        if unresolved_identities:
+            issues.append(f"{trade_date} 尚有 {unresolved_identities} 个股票身份未核实")
         minute_count = int(row.get("minute_count", 0) or 0)
         min_rows = int(row.get("min_rows_per_minute", 0) or 0)
         max_rows = int(row.get("max_rows_per_minute", 0) or 0)
+        expected_stocks = int(row.get("expected_stocks", 0) or 0)
+        if row and expected_stocks == 0 and not unresolved_identities:
+            continue
         if minute_count <= 0:
             issues.append(f"{trade_date} 无 1m 数据")
             continue
@@ -862,8 +1117,8 @@ def _recent_minute_session_check(
             day_issues.append(f"分钟数 {minute_count}/{expected_minutes}")
         if first_minute != "09:31" or last_minute != "15:00":
             day_issues.append(f"首尾分钟 {first_minute}-{last_minute}")
-        if max_rows > 0 and min_rows < int(max_rows * min_row_ratio):
-            day_issues.append(f"每分钟股票数 {min_rows}-{max_rows}")
+        if min_rows < expected_stocks * min_row_ratio:
+            day_issues.append(f"每分钟股票数 {min_rows}-{max_rows}，预期 {expected_stocks}")
         if day_issues != []:
             issues.append(f"{trade_date} " + "，".join(day_issues))
     if issues != []:
@@ -953,6 +1208,20 @@ def _market_data_contract_checks(
     required = required_objects or list(MARKET_DATA_CONTRACT_REQUIRED_OBJECTS)
     unavailable_check = _market_data_contract_unavailable(metric_names, required, objects, db_available, calendar)
     if unavailable_check is not None:
+        if (
+            db_available and calendar.get("status") == "healthy"
+            and all(_object_exists(name, objects) for name in ("fact.index_bar_1d", "ref.index"))
+            and any(name.startswith(("first_stage_index_", "first_stage_ref_index_")) for name in metric_names)
+        ):
+            cache_key = f"health_reference_index:{index_code}"
+            if cache_key not in check_cache:
+                check_cache[cache_key] = _query_reference_index_contract_metrics(index_code)
+            index_metrics = check_cache[cache_key]
+            if isinstance(index_metrics, dict):
+                return [
+                    _market_data_contract_check(name, index_metrics) if name in index_metrics else check
+                    for name, check in zip(metric_names, unavailable_check, strict=True)
+                ]
         return unavailable_check
     metrics = _cached_market_data_contract_metrics(check_cache, index_code)
     if metrics == {}:
@@ -983,6 +1252,17 @@ def _cached_market_data_contract_metrics(check_cache: dict[str, object], index_c
 
 def _market_data_contract_check(metric_name: str, metrics: dict[str, int]) -> CheckSpec:
     expected, operator, title = MARKET_DATA_CONTRACT_EXPECTATIONS.get(metric_name, (0, "eq", metric_name))
+    is_concept_metric = (
+        metric_name.startswith("first_stage_concept") or metric_name.startswith("first_stage_incomplete_concept")
+        or metric_name.startswith("second_stage_") or metric_name == "global_duplicate_concept_key_count"
+    )
+    if is_concept_metric and metric_name != "second_stage_invalid_market_code_count":
+        if metrics.get("concept_not_applicable"):
+            return CheckSpec(f"market_data_contract:{metric_name}", title, "not_applicable", "范围内无概念")
+        if metrics.get("concept_unproven"):
+            return _unknown_market_data_contract_check(metric_name, "缺少当日有效概念成员证据")
+    if metric_name not in metrics:
+        return _unknown_market_data_contract_check(metric_name, "定日股票身份不可读取")
     actual = int(metrics.get(metric_name, 0) or 0)
     passed = actual >= expected if operator == "gte" else actual == expected
     check_id = f"market_data_contract:{metric_name}"
@@ -997,30 +1277,50 @@ def _unknown_market_data_contract_check(metric_name: str, error_text: str) -> Ch
     return CheckSpec(f"market_data_contract:{metric_name}", title, "unknown", "未执行", error_text)
 
 
-def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
+def _query_reference_index_contract_metrics(index_code: str) -> dict[str, int]:
+    """An independent reference index remains verifiable without a stock roster."""
     frame = query_dataframe(
-        """
-        with daily_stocks as not materialized (
-            select * from fact.stock_daily_1d where market in ('SHSE','SZSE')
+        f"""
+        with {_COMPLETED_TRADE_DAYS_SQL},
+        target as (select max(trade_date) as trade_date, %s::text as index_code from completed_trade_days),
+        recent_bars as (
+            select bar.* from fact.index_bar_1d bar join target on bar.index_code = target.index_code
+            where bar.trade_date <= target.trade_date order by bar.trade_date desc limit 6
+        )
+        select
+            (select count(*) from recent_bars)::int as first_stage_index_trade_date_count,
+            (select count(*) from recent_bars where open is null or high is null or low is null or close is null
+                or pre_close is null or volume is null or amount is null or pct_chg is null)::int as first_stage_index_core_null_count,
+            (select count(*) from recent_bars where volume <= 0 or amount <= 0)::int as first_stage_index_invalid_volume_amount_count,
+            (select count(*) from target where not exists (
+                select from ref.index directory where directory.index_code = target.index_code
+            ))::int as first_stage_ref_index_missing_count,
+            (select count(*) from ref.index directory join target on directory.index_code = target.index_code
+                where nullif(directory.index_name, '') is null or directory.index_name like '%%?%%')::int as first_stage_ref_index_bad_name_count
+        """,
+        (index_code,),
+    )
+    return {} if frame.empty else {str(key): int(value) for key, value in frame.iloc[0].items()}
+
+
+def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
+    schemas = _recovery_scope_availability()
+    if schemas is None:
+        return _query_reference_index_contract_metrics(index_code)
+    coverage = _health_coverage_ctes(schemas)
+    frame = query_dataframe(
+        f"""
+        with {_COMPLETED_TRADE_DAYS_SQL},
+        target as (
+            select max(trade_date) as trade_date, %s::varchar as index_code from completed_trade_days
+        ), coverage_bounds as (
+            select target.trade_date - 20 as first_day, target.trade_date as last_day, array[]::text[] as codes
+            from target
+        ), {coverage},
+        daily_stocks as not materialized (
+            select bar.* from fact.stock_daily_1d bar join coverage_roster using (market,code,trade_date)
         ), stock_catalog as not materialized (
-            select * from ref.stock where market in ('SHSE','SZSE')
-        ), stock_membership as not materialized (
-            select * from ref.concept_stock_membership where stock_market not in ('BJSE','BSE','BJ')
-        ), target as (
-            select least(
-                (select max(trade_date) from fact.index_bar_1d where index_code = %s),
-                (select max(trade_date) from fact.concept_daily_1d),
-                (select max(trade_date) from daily_stocks),
-                (select max(trade_date) from fact.board_daily_1d)
-            ) as trade_date,
-            %s::varchar as index_code
-        ), target_suspensions as (
-            select distinct suspension.market, suspension.code
-            from fact.stock_suspension_history suspension
-            cross join target
-            where suspension.market in ('SHSE','SZSE') and suspension.status = 'suspended'
-              and suspension.suspend_start_date <= target.trade_date
-              and suspension.suspend_end_date >= target.trade_date
+            select stock.* from ref.stock stock where {stock_market_condition('stock')}
         ), recent_index_bars as (
             select index_rows.*
             from fact.index_bar_1d index_rows
@@ -1029,80 +1329,44 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
               and index_rows.trade_date <= target.trade_date
             order by index_rows.trade_date desc
             limit 6
-        ), first_stage_trade_dates as (
-            select distinct concept_rows.trade_date
-            from fact.concept_daily_1d concept_rows
-            cross join target
-            where concept_rows.trade_date <= target.trade_date
-            order by concept_rows.trade_date desc
-            limit 3
         ), trade_dates as (
-            select distinct concept_rows.trade_date
-            from fact.concept_daily_1d concept_rows
-            cross join target
-            where concept_rows.trade_date <= target.trade_date
-            order by concept_rows.trade_date desc
-            limit 8
-        ), concept_snapshot_dates as (
-            select
-                membership.concept_id,
-                coalesce(
-                    max(membership.valid_from) filter (where membership.valid_from <= target.trade_date),
-                    min(membership.valid_from)
-                ) as valid_from
-            from stock_membership membership
-            cross join target
-            group by membership.concept_id
-        ), active_members as (
-            select distinct membership.concept_id, membership.stock_market, membership.stock_code
-            from stock_membership membership
-            join concept_snapshot_dates snapshot
-              on snapshot.concept_id = membership.concept_id
-             and snapshot.valid_from = membership.valid_from
-            cross join target
-            where membership.valid_to is null or membership.valid_to >= target.trade_date
-        ), member_counts as (
-            select concept_id, count(*) as member_count
-            from active_members
-            group by concept_id
-        ), eligible_concepts as (
-            select concept_rows.concept_id, concept_ref.name, member_counts.member_count
-            from fact.concept_daily_1d concept_rows
-            cross join target
-            join ref.concept concept_ref on concept_ref.concept_id = concept_rows.concept_id
-            join member_counts on member_counts.concept_id = concept_rows.concept_id
-            where concept_rows.trade_date = target.trade_date
-              and member_counts.member_count <= 500
-              and concept_ref.name is not null
-              and concept_ref.name <> ''
+            select trade_date from coverage_days where is_open order by trade_date desc limit 8
+        ), first_stage_trade_dates as (
+            select trade_date from trade_dates order by trade_date desc limit 3
+        ), {_effective_concept_membership_ctes()}, eligible_concepts as (
+            select member.trade_date,member.concept_id,count(*) as member_count
+            from assessed_members member
+            join ref.concept concept_ref on concept_ref.concept_id = member.concept_id
+            where member.eligible and nullif(concept_ref.name, '') is not null
+            group by member.trade_date,member.concept_id
+            having count(*) <= 500
+        ), comparable_concepts as (
+            select trade_date,concept_id from assessed_members
+            group by trade_date,concept_id
+            having bool_and(eligible)
         ), concept_coverage as (
-            select eligible_concepts.concept_id, count(concept_rows.trade_date) as bar_count
+            select eligible_concepts.concept_id,
+                   bool_and(concept_rows.trade_date is not null) as complete
             from eligible_concepts
-            cross join trade_dates
             left join fact.concept_daily_1d concept_rows
               on concept_rows.concept_id = eligible_concepts.concept_id
-             and concept_rows.trade_date = trade_dates.trade_date
+             and concept_rows.trade_date = eligible_concepts.trade_date
             group by eligible_concepts.concept_id
         ), first_stage_concept_coverage as (
-            select eligible_concepts.concept_id, count(concept_rows.trade_date) as bar_count
+            select eligible_concepts.concept_id,
+                   bool_and(concept_rows.trade_date is not null) as complete
             from eligible_concepts
-            cross join first_stage_trade_dates
+            join first_stage_trade_dates using (trade_date)
             left join fact.concept_daily_1d concept_rows
               on concept_rows.concept_id = eligible_concepts.concept_id
-             and concept_rows.trade_date = first_stage_trade_dates.trade_date
+             and concept_rows.trade_date = eligible_concepts.trade_date
             group by eligible_concepts.concept_id
         ), current_members as (
-            select membership.concept_id, membership.stock_market, membership.stock_code
-            from active_members membership
-            join eligible_concepts on eligible_concepts.concept_id = membership.concept_id
+            select member.concept_id,member.market as stock_market,member.code as stock_code
+            from assessed_members member
+            join eligible_concepts using (trade_date,concept_id)
             cross join target
-            join stock_catalog stock_ref
-              on stock_ref.market = membership.stock_market
-             and stock_ref.code = membership.stock_code
-             and stock_ref.listed_date <= target.trade_date
-             and (stock_ref.delisted_date is null or stock_ref.delisted_date > target.trade_date)
-             and not (stock_ref.market = 'SHSE' and left(stock_ref.code, 3) = '900')
-             and not (stock_ref.market = 'SZSE' and left(stock_ref.code, 3) = '200')
+            where member.trade_date = target.trade_date and member.eligible
         ), stock_history as (
             select
                 stock_rows.market,
@@ -1115,8 +1379,9 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
                 stock_rows.is_suspended,
                 lag(stock_rows.close) over(partition by stock_rows.market, stock_rows.code order by stock_rows.trade_date) as pre_close
             from daily_stocks stock_rows
-            cross join target
-            where stock_rows.trade_date between target.trade_date - interval '20 days' and target.trade_date
+            join coverage_rows state using (market,code,trade_date)
+            where state.bar_count = 1 and not state.independently_halted
+              and stock_rows.is_suspended is distinct from true
         ), current_stock as (
             select stock_history.*
             from stock_history
@@ -1151,7 +1416,10 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             select concept_rows.concept_id, concept_rows.amount, concept_rows.pct_chg
             from fact.concept_daily_1d concept_rows
             cross join target
-            join eligible_concepts on eligible_concepts.concept_id = concept_rows.concept_id
+            join eligible_concepts on (eligible_concepts.concept_id,eligible_concepts.trade_date)
+                                     = (concept_rows.concept_id,concept_rows.trade_date)
+            join comparable_concepts on (comparable_concepts.concept_id,comparable_concepts.trade_date)
+                                       = (concept_rows.concept_id,concept_rows.trade_date)
             where concept_rows.trade_date = target.trade_date
         ), latest_dates as (
             select 'fact.index_bar_1d' as table_name, max(index_rows.trade_date) as trade_date
@@ -1161,8 +1429,7 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             union all
             select 'fact.concept_daily_1d', max(concept_rows.trade_date)
             from fact.concept_daily_1d concept_rows
-            cross join target
-            where concept_rows.trade_date <= target.trade_date
+            join eligible_concepts using (concept_id,trade_date)
             union all
             select 'fact.stock_daily_1d', max(stock_rows.trade_date)
             from daily_stocks stock_rows
@@ -1181,47 +1448,72 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             (select count(*) from target where not exists (select 1 from ref.index index_ref where index_ref.index_code = target.index_code))::int as first_stage_ref_index_missing_count,
             (select count(*) from target join ref.index index_ref on index_ref.index_code = target.index_code where index_ref.index_name is null or index_ref.index_name = '' or index_ref.index_name like '%%?%%')::int as first_stage_ref_index_bad_name_count,
             (select count(*) from first_stage_trade_dates)::int as first_stage_concept_trade_date_count,
-            (select count(*) from first_stage_concept_coverage where bar_count <> 3)::int as first_stage_incomplete_concept_count,
-            (select count(*) from fact.concept_daily_1d concept_rows join eligible_concepts on eligible_concepts.concept_id = concept_rows.concept_id join first_stage_trade_dates on first_stage_trade_dates.trade_date = concept_rows.trade_date where concept_rows.pct_chg is null or concept_rows.amount is null or concept_rows.amount <= 0)::int as first_stage_concept_core_invalid_count,
+            (select count(*) from first_stage_concept_coverage where not complete)::int as first_stage_incomplete_concept_count,
+            (select count(*) from fact.concept_daily_1d concept_rows join eligible_concepts using (concept_id,trade_date)
+                join comparable_concepts using (concept_id,trade_date)
+                join first_stage_trade_dates using (trade_date) where concept_rows.pct_chg is null or concept_rows.amount is null or concept_rows.amount <= 0)::int as first_stage_concept_core_invalid_count,
             (select count(*) from trade_dates)::int as second_stage_trade_date_count,
-            (select count(*) from concept_coverage where bar_count <> 8)::int as second_stage_incomplete_concept_count,
-            (select count(*) from fact.concept_daily_1d concept_rows join eligible_concepts on eligible_concepts.concept_id = concept_rows.concept_id join trade_dates on trade_dates.trade_date = concept_rows.trade_date where concept_rows.pct_chg is null)::int as second_stage_null_pct_chg_count,
-            (select count(*) from fact.concept_daily_1d concept_rows join eligible_concepts on eligible_concepts.concept_id = concept_rows.concept_id join trade_dates on trade_dates.trade_date = concept_rows.trade_date where concept_rows.amount is null or concept_rows.amount <= 0)::int as second_stage_invalid_amount_count,
-            (select count(*) from current_members left join current_stock on current_stock.market = current_members.stock_market and current_stock.code = current_members.stock_code where current_stock.code is null and not exists (select 1 from target_suspensions suspension where suspension.market = current_members.stock_market and suspension.code = current_members.stock_code))::int as second_stage_missing_member_stock_count,
+            (select count(*) from concept_coverage where not complete)::int as second_stage_incomplete_concept_count,
+            (select count(*) from fact.concept_daily_1d concept_rows join eligible_concepts using (concept_id,trade_date)
+                join comparable_concepts using (concept_id,trade_date)
+                where concept_rows.pct_chg is null)::int as second_stage_null_pct_chg_count,
+            (select count(*) from fact.concept_daily_1d concept_rows join eligible_concepts using (concept_id,trade_date)
+                join comparable_concepts using (concept_id,trade_date)
+                where concept_rows.amount is null or concept_rows.amount <= 0)::int as second_stage_invalid_amount_count,
+            (select count(*) from current_members cross join target
+                join coverage_rows state on (state.market,state.code,state.trade_date)
+                    = (current_members.stock_market,current_members.stock_code,target.trade_date)
+                where state.gap_kind is not null)::int as second_stage_missing_member_stock_count,
             (select count(*) from current_members join current_stock on current_stock.market = current_members.stock_market and current_stock.code = current_members.stock_code where current_stock.pre_close is null)::int as second_stage_missing_member_pre_close_count,
-            (select count(*) from current_members where not (
-                (stock_market = 'SHSE' and (left(stock_code, 1) in ('5', '6') or left(stock_code, 3) = '900'))
-                or (stock_market = 'SZSE' and left(stock_code, 1) not in ('4', '5', '6', '8', '9'))
-            ))::int as second_stage_invalid_market_code_count,
+            (select count(*) from concept_membership_issues issue cross join target
+                where issue.trade_date = target.trade_date)::int
+                    as second_stage_invalid_market_code_count,
             (select count(*) from current_concept join expected_concept using(concept_id) where expected_concept.amount is null or abs(current_concept.amount - expected_concept.amount) > greatest(1.0, abs(expected_concept.amount) * 0.000001))::int as second_stage_amount_mismatch_count,
             (select count(*) from current_concept join expected_concept using(concept_id) where expected_concept.pct_chg is null or abs(current_concept.pct_chg - expected_concept.pct_chg) > 0.001)::int as second_stage_pct_chg_mismatch_count,
             (select case when count(distinct trade_date) = 1 then 0 else 1 end from latest_dates)::int as global_latest_date_mismatch_count,
-            (select count(*) from (select concept_id, trade_date, count(*) from fact.concept_daily_1d group by concept_id, trade_date having count(*) > 1) duplicated)::int as global_duplicate_concept_key_count,
-            (select count(*) from (select market, code, trade_date, count(*) from daily_stocks group by market, code, trade_date having count(*) > 1) duplicated)::int as global_duplicate_stock_key_count,
+            (select count(*) from (select concept_id, trade_date, count(*) from fact.concept_daily_1d
+                join eligible_concepts using (concept_id,trade_date) group by concept_id, trade_date having count(*) > 1) duplicated)::int as global_duplicate_concept_key_count,
+            (select count(*) from coverage_rows where bar_count > 1)::int as global_duplicate_stock_key_count,
             (select count(*) from (select board_code, trade_date, count(*) from fact.board_daily_1d group by board_code, trade_date having count(*) > 1) duplicated)::int as global_duplicate_board_key_count,
             (select count(*) from (select index_code, trade_date, count(*) from fact.index_bar_1d group by index_code, trade_date having count(*) > 1) duplicated)::int as global_duplicate_index_key_count,
             (select count(*) from fact.board_daily_1d board_rows cross join target where board_rows.trade_date = target.trade_date and (board_rows.open is null or board_rows.high is null or board_rows.low is null or board_rows.close is null or board_rows.pre_close is null or board_rows.change is null or board_rows.pct_chg is null or board_rows.amount is null or board_rows.volume is null))::int as global_board_daily_core_null_count,
-            (select count(*) from daily_stocks stock_rows cross join target where stock_rows.trade_date = target.trade_date and not coalesce(stock_rows.is_suspended, false) and (stock_rows.close is null or stock_rows.pre_close is null or stock_rows.pct_chg is null or stock_rows.amount is null))::int as global_stock_daily_core_null_count,
+            (select count(*) from daily_stocks stock_rows cross join target join coverage_rows state
+                on (state.market,state.code,state.trade_date) = (stock_rows.market,stock_rows.code,stock_rows.trade_date)
+                where stock_rows.trade_date = target.trade_date and not state.covered_suspension
+                  and (stock_rows.close is null or stock_rows.pre_close is null or stock_rows.pct_chg is null or stock_rows.amount is null
+                       or state.gap_kind in ('unresolved_suspension','suspension_conflict')))::int as global_stock_daily_core_null_count,
             (select count(*) from daily_stocks stock_rows cross join target
              where stock_rows.trade_date = target.trade_date
                and not coalesce(stock_rows.is_suspended, false) and stock_rows.amount > 0
                and (stock_rows.volume > 0 and stock_rows.volume < 9223372036854775808
                     and stock_rows.volume = trunc(stock_rows.volume)) is not true
             )::int as global_stock_daily_invalid_volume_count,
-            (select count(*) from daily_stocks stock_rows cross join target where stock_rows.trade_date = target.trade_date and not exists (select 1 from stock_catalog stock_ref where stock_ref.market = stock_rows.market and stock_ref.code = stock_rows.code))::int as global_stock_daily_without_ref_count,
-            (select count(*) from stock_catalog stock_ref cross join target where stock_ref.listed_date <= target.trade_date and (stock_ref.delisted_date is null or stock_ref.delisted_date > target.trade_date) and not (stock_ref.market = 'SHSE' and left(stock_ref.code, 3) = '900') and not (stock_ref.market = 'SZSE' and left(stock_ref.code, 3) = '200') and not exists (select 1 from daily_stocks stock_rows where stock_rows.market = stock_ref.market and stock_rows.code = stock_ref.code and stock_rows.trade_date = target.trade_date) and not exists (select 1 from target_suspensions suspension where suspension.market = stock_ref.market and suspension.code = stock_ref.code))::int as global_active_stock_without_daily_count,
+            (select count(distinct (issue.market,issue.code)) from coverage_identity_issues issue cross join target
+                where issue.trade_date = target.trade_date)::int as global_stock_daily_without_ref_count,
+            (select count(*) from coverage_rows state cross join target
+                where state.trade_date = target.trade_date and state.bar_count = 0 and state.gap_kind is not null)::int
+                    as global_active_stock_without_daily_count,
             (select case when exists (select 1 from information_schema.columns where table_schema = 'ref' and table_name = 'stock' and column_name = 'board_type') then 0 else 1 end)::int as global_missing_board_type_column_count,
             (select count(*) from stock_catalog stock_ref where coalesce(to_jsonb(stock_ref)->>'board_type', '') = '')::int as global_blank_board_type_count,
             (select count(*) from stock_catalog stock_ref where coalesce(to_jsonb(stock_ref)->>'board_type', '') <> coalesce(stock_ref.listing_board, ''))::int as global_board_type_listing_board_mismatch_count,
             (select count(*) from fact.index_bar_1d index_rows cross join target where index_rows.trade_date = target.trade_date and not exists (select 1 from ref.index index_ref where index_ref.index_code = index_rows.index_code))::int as global_index_daily_without_ref_count,
-            (select count(*) from ref.index index_ref where index_ref.index_name is null or index_ref.index_name = '' or index_ref.index_name like '%%?%%')::int as global_ref_index_bad_name_count
+            (select count(*) from ref.index index_ref where index_ref.index_name is null or index_ref.index_name = '' or index_ref.index_name like '%%?%%')::int as global_ref_index_bad_name_count,
+            (select (count(*) > 0 and bool_and(outside or inactive) and not exists (
+                select from concept_membership_issues issue join target t using (trade_date)
+            ))::int from assessed_members cross join target
+                where assessed_members.trade_date = target.trade_date) as concept_not_applicable,
+            (select (count(*) = 0)::int from assessed_members cross join target
+                where assessed_members.trade_date = target.trade_date) as concept_unproven
         """,
-        (index_code, index_code),
+        (index_code,),
     )
     if frame.empty:
         return {}
     row = frame.iloc[0]
-    return {metric_name: int(row.get(metric_name, 0) or 0) for metric_name in MARKET_DATA_CONTRACT_EXPECTATIONS}
+    return {
+        name: int(row.get(name, 0) or 0)
+        for name in (*MARKET_DATA_CONTRACT_EXPECTATIONS, "concept_not_applicable", "concept_unproven")
+    }
 
 
 def _count_check_result(check_id: str, title: str, frame: object, error_text: str) -> CheckSpec:
@@ -1248,11 +1540,12 @@ def _table_columns(object_name: str) -> set[str]:
     return {str(row["column_name"]) for _, row in frame.iterrows()}
 
 
-def _stock_scope_clause(object_name: str) -> str:
+def _stock_scope_clause(object_name: str, alias: str = "") -> str:
+    table = alias or object_name
     if object_name in {"fact.stock_daily_1d", "fact.stock_bar_1m", "fact.stock_bar_30m", "ref.stock", "ref.stock_name_history"}:
-        return "and market in ('SHSE','SZSE')"
+        return f"and {stock_market_condition(table)}"
     if object_name == "ref.concept_stock_membership":
-        return "and stock_market not in ('BJSE','BSE','BJ')"
+        return f"and {stock_market_condition(table, market_column='stock_market', code_column='stock_code')}"
     return ""
 
 
