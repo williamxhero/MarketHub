@@ -112,6 +112,74 @@ STAGE_UNITS = {
         "dv_ttm": "percent",
     },
 }
+_FINANCIAL_VALUE_FIELDS = {
+    **{field.replace("_", ""): field for fields in STAGE_UNITS.values() for field in fields},
+    **{
+        name: role
+        for role, names in (
+            ("turnover_rate", ("turn", "valuationturnoverrate", "换手率")),
+            ("total_mv", ("totalmarketcap", "totalmarketcapitalization", "valuationmarketcap", "总市值", "总市场价值")),
+            ("float_mv", ("notlimitedmarketcapa", "valuationcurrentmarketcap", "circmv", "floatmarketcap",
+                          "circulatingmarketcap", "流通市值", "流通a股市值", "a股流通市值")),
+            (None, ("主力流入净额", "主力资金流入净额", "主力净额", "主力资金净额", "activesellamount")),
+            ("dv_ratio", ("valuationdividendrate",)),
+            ("dv_ttm", ("valuationdividendrate12months",)),
+        )
+        for name in names
+    },
+    **{
+        stem + suffix: role
+        for role, stems in (
+            ("net_inflow", ("totalnetinflow", "netinflow")),
+            (None, ("mainnetinflow", "netmaininflow", "mainnetoutflow", "netmainoutflow",
+                    "totalnetoutflow", "netoutflow")),
+        )
+        for stem in stems
+        for suffix in ("", "amount")
+    },
+    # net_inflow covers all active orders, not just those above the main-order threshold.
+    **{
+        prefix + stem + suffix: role
+        for role, stems in (
+            ("main_inflow", ("主力流入", "主力资金流入")),
+            ("main_outflow", ("主力流出", "主力资金流出")),
+            ("net_inflow", ("净流入", "资金净流入", "总净流入", "总资金净流入", "全部资金净流入")),
+            (None, ("主力净流入", "主力资金净流入", "主力净流出", "主力资金净流出", "主力净买入",
+                    "主动卖出", "净流出", "资金净流出", "总净流出", "总资金净流出", "全部资金净流出")),
+            ("active_buy_amount", ("主动买入",)),
+        )
+        for prefix in ("", "今日", "当日")
+        for stem in stems
+        for suffix in (("", "额", "金额", "净额") if "净" in stem else ("", "额", "金额"))
+    },
+    # A recognized heading constrains the binding. It does not prove the provider's period or methodology.
+    **{
+        name: role
+        for role, periods in (
+            ("dv_ratio", ("上年", "上年度", "上一年", "上一年度", "去年", "previousyear", "prioryear", "lastyear")),
+            ("dv_ttm", ("ttm", "12months", "12month", "trailing12month", "trailing12months",
+                        "trailingtwelvemonth", "trailingtwelvemonths", "last12month", "last12months", "past12month",
+                        "past12months", "近12月", "近十二月", "近12个月", "近十二个月", "过去12个月", "过去十二个月", "滚动12个月", "滚动十二个月")),
+            (None, ("当年预案", "本年预案", "当年度预案", "本年度预案", "当年分红预案", "本年分红预案",
+                    "currentyearplan", "thisyearplan", "currentyearproposed", "thisyearproposed")),
+        )
+        for label in ("股息率", "股息收益率", "股利收益率", "dividendyield", "dividendrate")
+        for period in periods
+        for name in (period + label, label + period, f"{label}({period})", f"{label}[{period}]", f"{label}【{period}】")
+    },
+    **{
+        year + label + suffix: None
+        for year in ("当年", "本年", "当年度", "本年度")
+        for label in ("股息率", "股息收益率", "股利收益率")
+        for plan in ("预案", "分红预案")
+        for suffix in (plan, f"({plan})", f"[{plan}]", f"【{plan}】")
+    },
+}
+_FINANCIAL_UNITS = r"(?:(?:人民币)?(?:元|万元|亿元)|yuan|cny|rmb|tenthousandyuan|%|百分比|pct|percent|percentage)"
+_FINANCIAL_UNIT_LABEL = rf"(?:(?:单位|units?):?)?{_FINANCIAL_UNITS}"
+_FINANCIAL_UNIT_SUFFIX = re.compile(
+    rf"(?:\({_FINANCIAL_UNIT_LABEL}\)|\[{_FINANCIAL_UNIT_LABEL}\]|【{_FINANCIAL_UNIT_LABEL}】|/?{_FINANCIAL_UNITS})$"
+)
 _SHARE_CLASS_ROLES = (("a", "float_share", "free_share"), ("b", None, None), ("h", None, None))
 _SHARE_COUNT_SUFFIXES = ("", "数", "数量")
 _SHARE_VALUE_FIELDS = {
@@ -422,10 +490,14 @@ def _identity_key(column: str) -> str:
     return "".join(column.casefold().split()).replace("_", "").replace("-", "")
 
 
-def _require_share_value_field(column: str, field: str) -> None:
-    key = _SHARE_UNIT_SUFFIX.sub("", _identity_key(unicodedata.normalize("NFKC", column)))
-    if _MIXED_FLOAT_COUNT.fullmatch(key) or _SHARE_VALUE_FIELDS.get(key, field) != field:
+def _require_financial_value_field(column: str, field: str) -> None:
+    key = _identity_key(unicodedata.normalize("NFKC", column))
+    share_key = _SHARE_UNIT_SUFFIX.sub("", key)
+    if _MIXED_FLOAT_COUNT.fullmatch(share_key) or _SHARE_VALUE_FIELDS.get(share_key, field) != field:
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
+    financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
+    if _FINANCIAL_VALUE_FIELDS.get(financial_key, field) != field:
+        raise ValueError(f"stock backfill original financial field cannot supply {field}: {column}")
 
 
 def _is_dividend_event_date(column: str) -> bool:
@@ -856,7 +928,7 @@ def _verify_index_row(
             raise ValueError(f"supermind supplemental value must use its exact original field: {field}")
         code, market = row["code"], row["market"]
         anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
-        _require_share_value_field(anchor[2], field)
+        _require_financial_value_field(anchor[2], field)
         cells = frozenset([anchor, *(
             _source_cell(ref, originals, code, market, excluded_records=excluded_records)[0] for ref in support
         )])
