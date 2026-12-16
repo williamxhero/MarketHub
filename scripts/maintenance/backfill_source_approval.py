@@ -386,18 +386,26 @@ def _unpack_original(payload: bytes) -> bytes:
     return data
 
 
-def _csv_data_sha256(records: list[dict[str, str]]) -> str:
-    # A sorted sequence of fixed-length digests preserves repeated rows.
-    row_digests = sorted(
-        sha256(json.dumps(sorted(row.values()), separators=(",", ":")).encode("ascii")).digest()
-        for row in records
-    )
-    return sha256(b"".join(row_digests)).hexdigest()
+def _record_data_sha256(record: dict) -> str | None:
+    values = []
+    for value in record.values():
+        number = _source_number(value)
+        if number is None:
+            if value is not None and not isinstance(value, str):
+                return None
+            values.append(("text", value or ""))
+        elif not number:
+            values.append(("number", 0, "0", 0))
+        else:
+            # Strip redundant decimal zeros without using the Decimal context.
+            sign, digits, exponent = number.as_tuple()
+            digits_text = "".join(map(str, digits))
+            significant = digits_text.rstrip("0")
+            values.append(("number", sign, significant, exponent + len(digits_text) - len(significant)))
+    return sha256(json.dumps(sorted(values), separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def _read_original(
-    directory_fd: int, pin: str, size: int, spec: object, *, excluded_csv_data: frozenset[str] = frozenset(),
-) -> tuple[dict, object, tuple[str, ...] | None]:
+def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tuple[dict, object, tuple[str, ...] | None]:
     row_date_fields = {"format", "code_field", "date_field"}
     file_date_fields = {"format", "code_field", "date_pointer"}
     if not isinstance(spec, dict) or not _text(spec.get("code_field")):
@@ -417,12 +425,7 @@ def _read_original(
     else:
         raise ValueError(f"invalid stock backfill originals object schema: {pin}")
     payload = _unpack_original(_read_evidence(directory_fd, f"{pin}.raw", pin, MAX_FILE_INPUT_BYTES, size=size))
-    if format_name == "json":
-        document = _json(payload)
-    else:
-        document = _read_csv_records(payload)
-        if excluded_csv_data and _csv_data_sha256(document) in excluded_csv_data:
-            raise ValueError(f"supermind supplemental object duplicates a fixed original: {pin}")
+    document = _json(payload) if format_name == "json" else _read_csv_records(payload)
     if date_pointer is not None:
         code_column = _identity_key(spec["code_field"])
         if not date_pointer or not _date_matches(
@@ -432,7 +435,10 @@ def _read_original(
     return spec, document, date_pointer
 
 
-def _source_cell(reference: object, originals: dict, code: str, market: str) -> tuple[tuple, Decimal]:
+def _source_cell(
+    reference: object, originals: dict, code: str, market: str, *,
+    excluded_records: frozenset[str | None] = frozenset(),
+) -> tuple[tuple, Decimal]:
     if (not _has_fields(reference, {"raw_sha256", "record", "field"})
             or not _digest(reference["raw_sha256"]) or not _text(reference["field"])):
         raise ValueError("invalid stock backfill original field reference")
@@ -450,6 +456,8 @@ def _source_cell(reference: object, originals: dict, code: str, market: str) -> 
         record = document[position]
     if not isinstance(record, dict) or not _code_matches(record.get(spec["code_field"]), code, market):
         raise ValueError("stock backfill original record has a different security code")
+    if excluded_records and _record_data_sha256(record) in excluded_records:
+        raise ValueError(f"supermind supplemental record duplicates a fixed original: {pin}")
     market_column = spec.get("market_field")
     if market_column is not None and not _market_matches(record.get(market_column), market, market_column):
         raise ValueError("stock backfill original record market differs from the stock")
@@ -541,7 +549,7 @@ def _verify_phields(
     return set(approved)
 
 
-def _replay_supermind(directory_fd: int) -> tuple[list[dict[str, str]], frozenset[str]]:
+def _replay_supermind(directory_fd: int) -> tuple[list[dict[str, str]], frozenset[str | None]]:
     try:
         from quotemux_packages.supermind_archive import review
     except ImportError as exc:
@@ -563,11 +571,14 @@ def _replay_supermind(directory_fd: int) -> tuple[list[dict[str, str]], frozense
     payload = result.get("csv")
     if type(payload) is not bytes or sha256(payload).hexdigest() != SUPERMIND_CALCULATION_SHA256:
         raise ValueError("supermind replay output bytes differ from the fixed calculation")
-    # Compare CSV records without headings so renamed and reordered copies are also recognized.
-    excluded_csv_data = frozenset(
-        _csv_data_sha256(_read_csv_records(_unpack_original(data))) for data in raw.values()
+    # Bind the target day's exact records even when copied into a different file or format.
+    excluded_records = frozenset(
+        _record_data_sha256(row)
+        for kind, date_field in (("quote", "quote_date"), ("valuation", "valuation_date"))
+        for row in _read_csv_records(_unpack_original(raw[kind]))
+        if row[date_field] == TARGET_TRADE_DATE
     )
-    return _read_csv_records(payload), excluded_csv_data
+    return _read_csv_records(payload), excluded_records
 
 
 def _verify_supermind(
@@ -607,11 +618,9 @@ def _verify_supermind(
             != TARGET_STOCK_UNIVERSE_SHA256):
         raise ValueError("supermind stock coverage mismatch")
 
-    replay, excluded_csv_data = _replay_supermind(directory_fd)
+    replay, excluded_records = _replay_supermind(directory_fd)
     originals = {
-        raw_pin: _read_original(
-            directory_fd, raw_pin, approved[raw_pin], spec, excluded_csv_data=excluded_csv_data,
-        )
+        raw_pin: _read_original(directory_fd, raw_pin, approved[raw_pin], spec)
         for raw_pin, spec in schemas.items()
     }
     direct_fields = fields - SUPERMIND_REPLAY_FIELDS
@@ -633,6 +642,7 @@ def _verify_supermind(
                     raise ValueError(f"normalized financial number differs from the exact supermind replay: {field}")
             _verify_index_row(
                 bindings[code], row, direct_fields, originals, exact_value_fields=True, value_pins=value_pins,
+                excluded_records=excluded_records,
             )
         except ValueError as exc:
             raise ValueError(f"stock backfill originals index {stage}.{code}: {exc}") from exc
@@ -682,7 +692,7 @@ def _verify_index(
 
 def _verify_index_row(
     binding: object, row: dict, fields: set[str], originals: dict, *, exact_value_fields: bool = False,
-    value_pins: set[str] | None = None,
+    value_pins: set[str] | None = None, excluded_records: frozenset[str | None] = frozenset(),
 ) -> set[str]:
     if (not _has_fields(binding, {"normalized_row_sha256", "fields"})
             or binding["normalized_row_sha256"] != _canonical_sha256(row)):
@@ -700,8 +710,11 @@ def _verify_index_row(
             raise ValueError(f"invalid original financial field decimal shift or support: {field}")
         if exact_value_fields and (not isinstance(value, dict) or value.get("field") != field):
             raise ValueError(f"supermind supplemental value must use its exact original field: {field}")
-        anchor, original = _source_cell(value, originals, row["code"], row["market"])
-        cells = frozenset([anchor, *(_source_cell(ref, originals, row["code"], row["market"])[0] for ref in support)])
+        code, market = row["code"], row["market"]
+        anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
+        cells = frozenset([anchor, *(
+            _source_cell(ref, originals, code, market, excluded_records=excluded_records)[0] for ref in support
+        )])
         if len(cells) != len(support) + 1:
             raise ValueError(f"duplicate original financial field reference: {field}")
         if cells in assigned_cell_groups:
