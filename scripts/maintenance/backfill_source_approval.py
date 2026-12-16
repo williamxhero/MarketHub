@@ -112,6 +112,40 @@ STAGE_UNITS = {
         "dv_ttm": "percent",
     },
 }
+_SHARE_VALUE_FIELDS = {
+    "totalshare": "total_share",
+    "totalshares": "total_share",
+    "valuationcapitalization": "total_share",
+    "总股数": "total_share",
+    "股份总数": "total_share",
+    "floatshare": "float_share",
+    "floatshares": "float_share",
+    "freesharesa": "float_share",
+    "listedashares": "float_share",
+    "valuationcirculatingcap": "float_share",
+    "freeshare": "free_share",
+    "freefloatshares": "free_share",
+    "limitedashares": None,
+    "limitedshares": None,
+    "restrictedshares": None,
+    **{
+        stem + suffix: role
+        for role, names in (
+            ("total_share", ("总股本", "总股份")),
+            ("float_share", ("流通a股", "流通a股本", "流通股", "流通股本", "流通股份",
+                             "无限售条件流通a股", "无限售条件流通股", "无限售条件流通股份")),
+            ("free_share", ("自由流通a股", "自由流通a股本", "自由流通股", "自由流通股本", "自由流通股份")),
+            (None, ("限售a股", "限售a股本", "限售股", "限售股本", "限售股份", "有限售条件股份",
+                    "有限售条件流通a股", "有限售条件流通股", "有限售条件流通股份")),
+        )
+        for stem in names
+        for suffix in ("", "数", "数量")
+    },
+}
+_SHARE_UNIT_LABEL = r"(?:单位:?)?(?:股|万股)"
+_SHARE_UNIT_SUFFIX = re.compile(
+    rf"(?:\({_SHARE_UNIT_LABEL}\)|\[{_SHARE_UNIT_LABEL}\]|【{_SHARE_UNIT_LABEL}】|/(?:股|万股)|万股)$"
+)
 
 
 def includes_approved_day(start_date: str, end_date: str) -> bool:
@@ -324,6 +358,12 @@ def _code_matches(value: object, code: str, market: str) -> bool:
 
 def _identity_key(column: str) -> str:
     return "".join(column.casefold().split()).replace("_", "").replace("-", "")
+
+
+def _require_share_value_field(column: str, field: str) -> None:
+    key = _SHARE_UNIT_SUFFIX.sub("", _identity_key(unicodedata.normalize("NFKC", column)))
+    if key in _SHARE_VALUE_FIELDS and _SHARE_VALUE_FIELDS[key] != field:
+        raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
 
 
 def _is_dividend_event_date(column: str) -> bool:
@@ -754,6 +794,7 @@ def _verify_index_row(
             raise ValueError(f"supermind supplemental value must use its exact original field: {field}")
         code, market = row["code"], row["market"]
         anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
+        _require_share_value_field(anchor[2], field)
         cells = frozenset([anchor, *(
             _source_cell(ref, originals, code, market, excluded_records=excluded_records)[0] for ref in support
         )])
