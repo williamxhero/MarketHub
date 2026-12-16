@@ -22,7 +22,7 @@ from uuid import uuid4
 # The wrapper uses isolated Python. Load only the helper installed next to this entry point.
 sys.path.append(str(Path(__file__).resolve().parent))
 from backfill_contracts import (
-    EXCLUDE_BEIJING_SQL,
+    HISTORICAL_STOCK_FILTER,
     EXPECTED_CHECKPOINT_ENV,
     FILE_DISPATCH_FD_ENV,
     FILE_INPUT_ENV,
@@ -36,6 +36,7 @@ from backfill_contracts import (
     active_stock_universe,
     backfill_file_rows,
     eligible_active_trade_dates,
+    has_reviewed_stock_scope,
     read_backfill_file,
     read_paired_worker_checkpoint,
     require_complete_rows,
@@ -302,18 +303,17 @@ def _read_receipt(
             raise ValueError(f"invalid source approval identity in batch receipt: {path}")
         if inspecting:
             stored_identity = {key: item for key, item in stored_identity.items() if key != "source_approval_sha256"}
-    legacy_scope = stored_identity != identity
-    if legacy_scope:
-        prior = {key: item for key, item in identity.items() if key != "market_scope"}
-        if stored_identity != prior:
-            raise ValueError(f"different batch identity in receipt: {path}")
+    if stored_identity.get("market_scope") != MARKET_SCOPE or stored_identity != identity:
+        raise ValueError(f"different batch identity or ordinary A-share scope in receipt: {path}")
     if version == ATOMIC_RECEIPT_VERSION:
         from atomic_stock_finance import FINANCIAL_REVIEW_FIELDS
 
         review = value["financial_review"]
-        if (phase != STAGES[-1].success or legacy_scope or approval_pin is None
-                or not isinstance(review, dict) or set(review) != set(FINANCIAL_REVIEW_FIELDS)
-                or any(not isinstance(pin, str) or re.fullmatch(r"[0-9a-f]{64}", pin) is None for pin in review.values())
+        if (phase != STAGES[-1].success or approval_pin is None
+                or not isinstance(review, dict) or set(review) != {*FINANCIAL_REVIEW_FIELDS, "market_scope"}
+                or review["market_scope"] != MARKET_SCOPE
+                or any(not isinstance(review[key], str) or re.fullmatch(r"[0-9a-f]{64}", review[key]) is None
+                       for key in FINANCIAL_REVIEW_FIELDS)
                 or review["batch_identity_sha256"] != _batch_identity_sha256(value["identity"])
                 or review["source_approval_sha256"] != approval_pin
                 or review["input_sha256"] != identity.get("input_sha256")
@@ -340,20 +340,6 @@ def _read_receipt(
     scope = validate_stock_universes(scope, dates)
     if version == RECEIPT_VERSION:
         fact_digests = validate_money_flow_fact_digests(fact_digests, dates)
-    if legacy_scope:
-        # Completed batches otherwise return success without launching a worker.
-        # Reuse an older receipt only when every funded day proves the same scope.
-        with _read_only_snapshot() as cursor:
-            eligible = eligible_active_trade_dates(
-                identity["start_date"], identity["end_date"], cursor=cursor,
-            )
-            if set(eligible) != set(scope):
-                raise ValueError(f"legacy batch dates differ from SHSE/SZSE; reconcile it: {path}")
-            for day, digest in scope.items():
-                if stock_universe_digest(active_stock_universe(day, cursor=cursor)) != digest:
-                    raise ValueError(
-                        f"legacy batch stock scope differs from SHSE/SZSE; reconcile it: {path}"
-                    )
     return BatchProgress(phase, scope, fact_digests, approval_pin, version)
 
 
@@ -610,7 +596,7 @@ def _inspect_facts(
             ).format(
                 sql.SQL(", ").join(map(sql.Identifier, fields)),
                 sql.Identifier("fact", table),
-                sql.SQL(EXCLUDE_BEIJING_SQL),
+                sql.SQL(HISTORICAL_STOCK_FILTER),
             ),
             (trade_date,),
         )
@@ -737,19 +723,7 @@ def _check_input_stage(
     cursor.execute("select to_regclass(%s) as relation", (f"fact.{table}",))
     if cursor.fetchone()["relation"] is None:
         return
-    require_dated_financial_fact_scope(day, table, cursor=cursor)
-    if stage == STAGES[0]:
-        # Paired funding must end with exactly the active keys, even on unreviewed
-        # days. An upsert can supply missing rows but cannot remove extra keys.
-        cursor.execute(
-            "select market, code from fact.stock_money_flow_daily "
-            f"where trade_date = %s::date and {EXCLUDE_BEIJING_SQL}",
-            (day,),
-        )
-        stored = cursor.fetchall()
-        keys = {(row["market"], row["code"]) for row in stored}
-        if len(keys) != len(stored) or not keys <= {(m, c) for c, m in markets.items()}:
-            raise RuntimeError(f"资金流事实范围与配对股票池不一致: trade_date={day}")
+    require_dated_financial_fact_scope(day, table, cursor=cursor, markets=markets)
 
 
 def _check_input(
@@ -764,15 +738,11 @@ def _check_input(
         ))
         valid = eligible == set(days)
         for day in sorted(days):
-            cursor.execute(
-                "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
-                (day,),
-            )
-            reviewed = cursor.fetchone() is not None
-            result: dict[str, object] = {"reviewed": reviewed, "expected": None}
+            result: dict[str, object] = {"reviewed": None, "expected": None}
             results[day] = result
             try:
                 markets = active_stock_universe(day, cursor=cursor)
+                reviewed = has_reviewed_stock_scope(day, cursor=cursor)
             except (ValueError, RuntimeError) as exc:
                 valid = False
                 for stage in STAGES:
@@ -781,7 +751,7 @@ def _check_input(
                         "error": str(exc),
                     }
                 continue
-            result["expected"] = len(markets)
+            result.update(reviewed=reviewed, expected=len(markets))
             for stage in STAGES:
                 status: dict[str, object] = {
                     "valid": True, "rows": len(days[day][stage.name]["rows"]),

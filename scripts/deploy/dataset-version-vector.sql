@@ -182,6 +182,36 @@ create table if not exists audit.stock_daily_financial_review (
     recorded_at_utc timestamptz not null default clock_timestamp()
 );
 
+-- Do not backfill a scope on historical approvals. The original date key
+-- remains immutable; new writes must explicitly bind the A-share scope.
+do $$
+begin
+    if not exists (
+        select from pg_constraint
+        where conrelid='audit.stock_daily_financial_review'::regclass
+          and conname='stock_daily_financial_scope_v2'
+    ) then
+        alter table audit.stock_daily_financial_review add column if not exists market_scope text;
+        alter table audit.stock_daily_financial_review add constraint stock_daily_financial_scope_v2
+            check (market_scope is not distinct from 'shsz_ordinary_a_v2') not valid;
+        -- Only a database already on coverage v3 needs a separate transition.
+        if exists (
+            select from pg_constraint
+            where conrelid=to_regclass('readmodel.dataset_build_state')
+              and conname='stock_daily_build_scope_v3'
+        ) then
+            update audit.dataset_version_state
+            set generation=generation+1,updated_at_utc=clock_timestamp()
+            where dataset_id='stock_research_daily';
+            if to_regclass('audit.market_data_version_state') is not null then
+                update audit.market_data_version_state
+                set generation=generation+1,updated_at_utc=clock_timestamp() where singleton;
+            end if;
+        end if;
+    end if;
+end;
+$$;
+
 create table if not exists audit.stock_daily_financial_read_identity (
     trade_date date primary key references audit.stock_daily_financial_review (trade_date),
     read_identity_sha256 text not null check (read_identity_sha256 ~ '^[0-9a-f]{64}$'),
@@ -211,6 +241,22 @@ begin
 end;
 $$;
 
+-- Only identified historical non-targets can be projected away. Unknown
+-- identities remain in the key comparison and invalidate the receipt.
+create or replace function audit.stock_daily_archived_outside(market text, code text)
+returns boolean language sql immutable parallel safe
+set search_path = pg_catalog, pg_temp
+as $$
+    select (
+        (market in ('SHSE','SH','SSE','XSHG') and code ~ '^(689|900)[0-9]{3}$')
+        or (market in ('SZSE','SZ','XSHE') and code ~ '^(200|201)[0-9]{3}$')
+        or (market in ('BJSE','BSE','BJ','XBEI','XBSE','BEIJING','北交所','北京证券交易所')
+            and code ~ '^(43|83|87|88|92)[0-9]{4}$')
+        or (market in ('HKEX','HK','HKSE','SEHK','XHKG','香港','港股','港交所','香港交易所')
+            and code ~ '^[0-9]{4,5}$')
+    ) is true;
+$$;
+
 -- Retain v1 above for forensic replay only. Domain separation prevents an
 -- old receipt, even for an already A-only day, from approving a new recovery.
 create or replace function audit.stock_daily_recovery_value_sha256_a_v2(reviewed_day date)
@@ -222,14 +268,7 @@ begin
         with scoped as (
             select *
             from fact.stock_daily_1d
-            where trade_date = reviewed_day and (
-                (market in ('SHSE','SH','SSE','XSHG') and code ~ '^(689|900)[0-9]{3}$')
-                or (market in ('SZSE','SZ','XSHE') and code ~ '^(200|201)[0-9]{3}$')
-                or (market in ('BJSE','BSE','BJ','XBEI','XBSE','BEIJING','北交所','北京证券交易所')
-                    and code ~ '^(43|83|87|88|92)[0-9]{4}$')
-                or (market in ('HKEX','HK','HKSE','SEHK','XHKG','香港','港股','港交所','香港交易所')
-                    and code ~ '^[0-9]{4,5}$')
-            ) is not true
+            where trade_date = reviewed_day and audit.stock_daily_archived_outside(market,code) is not true
         )
         select encode(sha256(convert_to('stock_daily_shsz_a_v2:' || jsonb_agg(jsonb_build_array(
                 market, code, to_char(trade_date, 'YYYY-MM-DD'),
@@ -317,6 +356,11 @@ set search_path = pg_catalog, pg_temp
 as $$
 declare
     approved_basis jsonb;
+    approved_universe text;
+    priced_universe text;
+    priced_keys text[];
+    money_keys text[];
+    indicator_keys text[];
     money_values jsonb;
     indicator_values jsonb;
 begin
@@ -326,16 +370,17 @@ begin
 
     begin
         select jsonb_build_array(
-            'stock_daily_financial_read_with_formal_quote_review_v2',
+            'stock_daily_financial_read_shsz_ordinary_a_v3',
             to_jsonb(receipt) - 'recorded_at_utc',
             to_jsonb(scope) - 'recorded_at_utc',
             to_jsonb(quote)
-        )
-        into approved_basis
+        ), receipt.stock_universe_sha256
+        into approved_basis, approved_universe
         from audit.stock_daily_financial_review receipt
         join audit.stock_daily_recovery_scope scope using (trade_date)
         cross join audit.stock_daily_formal_publication_review(reviewed_day) quote
         where receipt.trade_date = reviewed_day
+          and receipt.market_scope = 'shsz_ordinary_a_v2'
           and receipt.fact_rehearsal_sha256 = quote.fact_rehearsal_sha256
           and receipt.quote_values_sha256 = quote.daily_values_sha256;
     exception when insufficient_privilege or undefined_table or undefined_column or undefined_function then
@@ -348,14 +393,34 @@ begin
         return null;
     end if;
 
+    -- The formal quote proof has already checked ordinary identities and
+    -- uniqueness. Bind both financial tables to exactly its traded keys.
+    select array_agg(market || ':' || code order by market collate "C", code collate "C"),
+           encode(sha256(convert_to('[' || string_agg(
+             format('["%s","%s"]',code,market), ',' order by code collate "C",market collate "C"
+         ) || ']', 'UTF8')), 'hex')
+    into priced_keys, priced_universe
+    from fact.stock_daily_1d
+    where trade_date = reviewed_day and amount > 0
+      and not audit.stock_daily_archived_outside(market,code);
+
     select jsonb_agg(jsonb_build_array(
         market, code, source,
         encode(float8send(main_inflow), 'hex'), encode(float8send(main_outflow), 'hex'),
         encode(float8send(net_inflow), 'hex'), encode(float8send(active_buy_amount), 'hex')
-    ) order by market collate "C", code collate "C")
-    into money_values
+    ) order by market collate "C", code collate "C"),
+    array_agg(market || ':' || code order by market collate "C", code collate "C")
+    into money_values, money_keys
     from fact.stock_money_flow_daily
-    where trade_date = reviewed_day and coalesce(market, '') not in ('BJSE', 'BSE', 'BJ');
+    where trade_date = reviewed_day and not audit.stock_daily_archived_outside(market,code)
+    having count(distinct source)=1 and bool_and((
+        source ~ '^file[.][A-Za-z0-9][A-Za-z0-9_.-]{0,63}@[0-9a-f]{64}$'
+        and source !~* '^file[.](tushare@|file[.])'
+        and abs(main_inflow) < 'Infinity'::float8
+        and abs(main_outflow) < 'Infinity'::float8
+        and abs(net_inflow) < 'Infinity'::float8
+        and abs(active_buy_amount) < 'Infinity'::float8
+    ) is true);
 
     select jsonb_agg(jsonb_build_array(
         market, code, source,
@@ -363,12 +428,27 @@ begin
         encode(float8send(float_share), 'hex'), encode(float8send(free_share), 'hex'),
         encode(float8send(dv_ratio), 'hex'), encode(float8send(dv_ttm), 'hex'),
         encode(float8send(total_mv), 'hex'), encode(float8send(float_mv), 'hex')
-    ) order by market collate "C", code collate "C")
-    into indicator_values
+    ) order by market collate "C", code collate "C"),
+    array_agg(market || ':' || code order by market collate "C", code collate "C")
+    into indicator_values, indicator_keys
     from fact.stock_market_indicators_daily
-    where trade_date = reviewed_day and coalesce(market, '') not in ('BJSE', 'BSE', 'BJ');
+    where trade_date = reviewed_day and not audit.stock_daily_archived_outside(market,code)
+    having count(distinct source)=1 and bool_and((
+        source ~ '^file[.][A-Za-z0-9][A-Za-z0-9_.-]{0,63}@[0-9a-f]{64}$'
+        and source !~* '^file[.](tushare@|file[.])'
+        and abs(turnover_rate) < 'Infinity'::float8
+        and abs(total_share) < 'Infinity'::float8
+        and abs(float_share) < 'Infinity'::float8
+        and abs(free_share) < 'Infinity'::float8
+        and abs(dv_ratio) < 'Infinity'::float8
+        and abs(dv_ttm) < 'Infinity'::float8
+        and abs(total_mv) < 'Infinity'::float8
+        and abs(float_mv) < 'Infinity'::float8
+    ) is true);
 
-    if money_values is null or indicator_values is null then
+    if priced_universe is distinct from approved_universe or priced_keys is null
+        or money_keys is distinct from priced_keys
+        or indicator_keys is distinct from priced_keys then
         return null;
     end if;
     return encode(sha256(convert_to(jsonb_build_array(
