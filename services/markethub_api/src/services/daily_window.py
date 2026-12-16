@@ -18,10 +18,15 @@ import pyarrow as pa
 from fastapi import HTTPException
 
 from quotemux.infra.db.client import query_dataframe, stream_query_batches
-from routers.stock_quote_models import StockDailyWindowQueryPayload
-from services.daily_coverage_read_model import load_stock_daily_coverage_summary
-from services.common import is_beijing_stock
-from services.dataset_versions import STOCK_DAILY_DATASET_ID, STOCK_DAILY_SCOPE, require_dataset_version
+from quotemux.stock_scope import stock_market_condition
+from routers.stock_quote_models import StockDailyWindowQueryPayload, is_daily_window_code
+from services.daily_coverage_read_model import (
+    _REVIEWED_ACTION_MISMATCH_SQL,
+    _REVIEWED_SCOPE_CTES_SQL,
+    _outside_share_sql,
+    load_stock_daily_coverage_summary,
+)
+from services.dataset_versions import STOCK_DAILY_DATASET_ID, require_dataset_version
 from services.request_timing import record_stage_ms
 from services.runtime_memory import process_rss_mb
 from services.versioned_response_cache import CacheValue, VersionedResponseCache
@@ -30,105 +35,217 @@ from services.versioned_response_cache import CacheValue, VersionedResponseCache
 _LOGGER = logging.getLogger("uvicorn.error")
 
 
-_BASE_CTE = """
-with catalog as materialized (
-    select distinct on (code)
-        market,
-        code,
-        listed_date,
-        delisted_date
-    from ref.stock
-    where market in ('SHSE','SZSE') and code <> '000000'
-    order by code, (delisted_date is null) desc, listed_date desc, market
-), requested_codes as materialized (
-    select requested.code
-    from unnest(%s::text[]) as requested(code)
-), universe as materialized (
-    select catalog.market, catalog.code,
-        catalog.listed_date,
-        catalog.delisted_date
-    from catalog
-    where (
-        %s = 'codes'
-        and exists (select 1 from requested_codes where requested_codes.code = catalog.code)
-    ) or (
-        %s = 'all_a'
-        and catalog.listed_date <= %s::date
-        and (catalog.delisted_date is null or catalog.delisted_date > %s::date)
-        and catalog.listed_date < coalesce(catalog.delisted_date, date 'infinity')
-        and (
-            (catalog.market = 'SHSE' and left(catalog.code, 1) = '6')
-            or (catalog.market = 'SZSE' and left(catalog.code, 1) in ('0', '3'))
+def _active_catalog_sql(day: str) -> str:
+    return f"""
+        catalog.listed_date<={day}
+        and (catalog.delisted_date is null or {day}<catalog.delisted_date)
+    """
+
+
+def _eligible_on_day_sql(row: str) -> str:
+    return f"""
+        not exists (
+            select 1 from fact.stock_suspension_history suspensions
+            where suspensions.market={row}.market and suspensions.code={row}.code
+              and suspensions.status='suspended'
+              and {row}.trade_date between suspensions.suspend_start_date and suspensions.suspend_end_date
         )
-    )
+    """
+
+
+_BASE_CTE = f"""
+with requested_codes as materialized (
+    select requested.code from unnest(%s::text[]) as requested(code)
+), request_scope as (
+    select %s::text as exact_kind,%s::text as all_kind,%s::date as last,%s::date as first
 ), open_dates as materialized (
     select trade_date
     from ref.trade_calendar
     where exchange = 'SHSE'
       and is_open = true
       and trade_date between %s::date and %s::date
+), catalog as materialized (
+    select distinct on (code)
+        stock.market,stock.code,stock.listed_date,stock.delisted_date
+    from ref.stock stock
+    where stock.identity_status='authoritative' and stock.code<>'000000' and {stock_market_condition('stock')}
+    order by code,(delisted_date is null) desc,listed_date desc nulls last,market
+), candidate_scopes as materialized (
+    select scope.* from audit.stock_daily_recovery_scope scope cross join request_scope
+    where scope.trade_date between request_scope.first and request_scope.last
+), {_REVIEWED_SCOPE_CTES_SQL}, action_mismatch as materialized (
+    {_REVIEWED_ACTION_MISMATCH_SQL}
+), valid_action_keys as (
+    select trade_date,market,code from reviewed_identities
+    where kind='action' and ordinary
+    group by trade_date,market,code
+    having count(*)=1 and bool_and(valid_identity)
+), reviewed_actions as materialized (
+    select trade_date,market,code,decision.identity->>'action' as action
+    from reviewed_rows decision join valid_action_keys using (trade_date,market,code)
+    join open_dates using (trade_date)
+    where decision.kind='action' and not exists (
+        select 1 from action_mismatch invalid
+        where (invalid.trade_date,invalid.market,invalid.code)=(decision.trade_date,decision.market,decision.code)
+    )
+), candidate_universe as materialized (
+    select catalog.market,catalog.code from catalog cross join request_scope
+    where (request_scope.exact_kind='codes' and exists (select 1 from requested_codes where code=catalog.code))
+       or (request_scope.all_kind='all_a'
+           and catalog.listed_date<=request_scope.last
+           and (catalog.delisted_date is null or catalog.delisted_date>request_scope.first)
+           and catalog.listed_date<coalesce(catalog.delisted_date,date 'infinity'))
+    union
+    select decision.market,decision.code from reviewed_actions decision cross join request_scope
+    where decision.action='listed' and (request_scope.all_kind='all_a' or exists (
+        select 1 from requested_codes where code=decision.code
+    ))
 )
 """
 
 
-_UNIVERSE_CTE = _BASE_CTE.rstrip() + """
-, expected as materialized (
-    select universe.market, universe.code, open_dates.trade_date
-    from universe
+_DATED_UNIVERSE_CTE = _BASE_CTE + f"""
+, dated_universe as materialized (
+    select candidate.market,candidate.code,open_dates.trade_date
+    from candidate_universe candidate
+    join catalog on catalog.market=candidate.market and catalog.code=candidate.code
     cross join open_dates
-    where (universe.listed_date is null or universe.listed_date <= open_dates.trade_date)
-      and (universe.delisted_date is null or open_dates.trade_date < universe.delisted_date)
+    where {_active_catalog_sql('open_dates.trade_date')}
       and not exists (
-          select 1
-          from fact.stock_suspension_history suspensions
-          where suspensions.market = universe.market
-            and suspensions.code = universe.code
-            and suspensions.status = 'suspended'
-            and suspensions.suspend_start_date <= open_dates.trade_date
-            and suspensions.suspend_end_date >= open_dates.trade_date
+          select 1 from reviewed_actions decision
+          where decision.market=candidate.market and decision.code=candidate.code
+            and decision.trade_date=open_dates.trade_date and decision.action='delisted'
       )
+    union
+    select decision.market,decision.code,decision.trade_date
+    from reviewed_actions decision join candidate_universe using (market,code)
+    where decision.action='listed'
+), universe as materialized (
+    select market,code from dated_universe
+    union
+    select market,code from candidate_universe cross join request_scope
+    where request_scope.exact_kind='codes'
 )
 """
 
 
-_COVERAGE_QUERY = _UNIVERSE_CTE + """
+_UNIVERSE_CTE = _DATED_UNIVERSE_CTE + f"""
+, expected as materialized (
+    select universe.market,universe.code,universe.trade_date
+    from dated_universe universe
+    where {_eligible_on_day_sql('universe')}
+)
+"""
+
+
+_VALID_DAILY_QUOTE_SQL = """
+    coalesce(daily_rows.is_suspended,false)=false
+    and daily_rows.open>0 and daily_rows.high>0 and daily_rows.low>0 and daily_rows.close>0 and daily_rows.volume>0
+    and greatest(daily_rows.open,daily_rows.high,daily_rows.low,daily_rows.close,daily_rows.volume)<'Infinity'
+    and daily_rows.volume=trunc(daily_rows.volume)
+    and daily_rows.low<=least(daily_rows.open,daily_rows.close)
+    and greatest(daily_rows.open,daily_rows.close)<=daily_rows.high
+"""
+
+
+_PAGE_ELIGIBILITY_SQL = f"""
+    from fact.stock_daily_1d daily_rows
+    join candidate_universe using (market,code)
+    join open_dates using (trade_date)
+    left join catalog on catalog.market=daily_rows.market and catalog.code=daily_rows.code
+    left join reviewed_actions decision
+        on decision.market=daily_rows.market and decision.code=daily_rows.code
+       and decision.trade_date=daily_rows.trade_date
+    where (decision.action='listed' or (decision.action is distinct from 'delisted'
+        and catalog.code is not null and {_active_catalog_sql('daily_rows.trade_date')}))
+      and daily_rows.trade_date between (select first from request_scope) and (select last from request_scope)
+      and {_eligible_on_day_sql('daily_rows')} and {_VALID_DAILY_QUOTE_SQL}
+"""
+
+
+_EXPECTED_STATE_CTE = _UNIVERSE_CTE + f"""
 , expected_state as materialized (
     select
         expected.code,
         expected.trade_date,
-        count(daily_rows.code)::int as row_count
+        count(daily_rows.code)::int as row_count,
+        count(daily_rows.code) filter(where {_VALID_DAILY_QUOTE_SQL})::int as valid_rows
     from expected
     left join fact.stock_daily_1d daily_rows
       on daily_rows.market = expected.market
      and daily_rows.code = expected.code
      and daily_rows.trade_date = expected.trade_date
-     and coalesce(daily_rows.is_suspended, false) = false
-     and daily_rows.open is not null
-     and daily_rows.high is not null
-     and daily_rows.low is not null
-     and daily_rows.close is not null
-     and daily_rows.volume is not null
     group by expected.code, expected.trade_date
-), coverage as materialized (
+)
+"""
+
+
+_UNKNOWN_CODES_CTE = f"""
+, unknown_codes as materialized (
+    select requested_codes.code
+    from requested_codes left join candidate_universe catalog on catalog.code=requested_codes.code
+    where catalog.code is null
+    union
+    select stock.code from ref.stock stock cross join request_scope
+    where stock.code is distinct from '000000'
+      and not ({_outside_share_sql('stock.market', 'stock.code')})
+      and (request_scope.all_kind='all_a' or exists (select 1 from requested_codes where code=stock.code))
+      and exists (
+          select 1 from open_dates
+          where (stock.listed_date is null or stock.listed_date<=open_dates.trade_date)
+            and (stock.delisted_date is null or open_dates.trade_date<stock.delisted_date)
+            and (({stock_market_condition('stock')}) is not true or (
+                (stock.identity_status is distinct from 'authoritative' or stock.listed_date is null)
+                and not exists (
+                    select 1 from reviewed_actions decision
+                    where (decision.trade_date,decision.market,decision.code)=(open_dates.trade_date,stock.market,stock.code)
+                      and decision.action='listed'
+                )
+            ))
+      )
+    union
+    select daily.code from fact.stock_daily_1d daily join open_dates using (trade_date) cross join request_scope
+    where (daily.code='000000' or ({stock_market_condition('daily')}) is not true or (
+        not exists (
+            select 1 from catalog
+            where catalog.market=daily.market and catalog.code=daily.code
+              and {_active_catalog_sql('daily.trade_date')}
+        ) and not exists (
+            select 1 from reviewed_actions decision
+            where (decision.trade_date,decision.market,decision.code)=(daily.trade_date,daily.market,daily.code)
+              and decision.action='listed'
+        )
+      ))
+      and not ({_outside_share_sql('daily.market', 'daily.code')})
+      and (request_scope.all_kind='all_a' or exists (select 1 from requested_codes where code=daily.code))
+    union
+    select coalesce(code,'(missing)') from reviewed_identities
+    where not valid_identity or (not ordinary and not outside)
+    union
+    select code from reviewed_identities
+    where ordinary group by trade_date,market,code,kind having count(*)>1
+    union
+    select code from action_mismatch
+)
+"""
+
+
+_COVERAGE_QUERY = _EXPECTED_STATE_CTE + _UNKNOWN_CODES_CTE + """
+, coverage as materialized (
     select
         universe.code,
         count(expected_state.trade_date)::int as expected_rows,
-        count(expected_state.trade_date) filter (where expected_state.row_count = 1)::int as actual_rows,
-        count(expected_state.trade_date) filter (where expected_state.row_count = 0)::int as missing_rows,
+        count(expected_state.trade_date) filter (where expected_state.row_count=1 and expected_state.valid_rows=1)::int as actual_rows,
+        count(expected_state.trade_date) filter (where expected_state.row_count<=1 and expected_state.valid_rows<>1)::int as missing_rows,
         coalesce(
             json_agg(expected_state.trade_date::text order by expected_state.trade_date)
-                filter (where expected_state.row_count = 0),
+                filter (where expected_state.row_count<=1 and expected_state.valid_rows<>1),
             '[]'::json
         ) as missing_trade_dates,
-        bool_and(coalesce(expected_state.row_count, 1) = 1) as complete
+        bool_and(coalesce(expected_state.row_count,1)=1 and coalesce(expected_state.valid_rows,1)=1) as complete
     from universe
     left join expected_state on expected_state.code = universe.code
     group by universe.code
-), unknown_codes as materialized (
-    select requested_codes.code
-    from requested_codes
-    left join catalog on catalog.code = requested_codes.code
-    where catalog.code is null
 )
 select
     (select count(*)::int from universe) as universe_size,
@@ -224,30 +341,9 @@ def _page_query(include_adj_factor: bool) -> str:
         daily_rows.pct_chg,
         daily_rows.volume,
         daily_rows.amount,
-        coalesce(daily_rows.is_st, false) as is_st
-    from fact.stock_daily_1d daily_rows
-    join universe
-      on universe.market = daily_rows.market
-     and universe.code = daily_rows.code
-    join open_dates
-      on open_dates.trade_date = daily_rows.trade_date
-    where coalesce(daily_rows.is_suspended, false) = false
-      and (universe.listed_date is null or universe.listed_date <= daily_rows.trade_date)
-      and (universe.delisted_date is null or daily_rows.trade_date < universe.delisted_date)
-      and not exists (
-          select 1
-          from fact.stock_suspension_history suspensions
-          where suspensions.market = universe.market
-            and suspensions.code = universe.code
-            and suspensions.status = 'suspended'
-            and suspensions.suspend_start_date <= daily_rows.trade_date
-            and suspensions.suspend_end_date >= daily_rows.trade_date
-      )
-      and daily_rows.open is not null
-      and daily_rows.high is not null
-      and daily_rows.low is not null
-      and daily_rows.close is not null
-      and daily_rows.volume is not null
+        coalesce(daily_rows.is_st, false) as is_st,
+        daily_rows.adj_factor
+    {_PAGE_ELIGIBILITY_SQL}
       and (
           %s::date is null
           or (daily_rows.trade_date, daily_rows.code) > (%s::date, %s::text)
@@ -255,14 +351,8 @@ def _page_query(include_adj_factor: bool) -> str:
     order by daily_rows.trade_date, daily_rows.code
     limit %s
 ), delivered as materialized (
-    select
-        page_candidates.*,
-        page_rows.adj_factor
+    select *
     from page_candidates
-    join fact.stock_daily_1d page_rows
-      on page_rows.market = page_candidates.market
-     and page_rows.code = page_candidates.code
-     and page_rows.trade_date = page_candidates.trade_date
     order by page_candidates.trade_date, page_candidates.code
     limit %s
 )
@@ -310,35 +400,22 @@ from delivered
 _PAGE_QUERY = _page_query(False)
 
 
-_COVERAGE_ROWS_QUERY = _UNIVERSE_CTE + """
-, expected_state as materialized (
-    select expected.code,expected.trade_date,count(daily_rows.code)::int as row_count
-    from expected
-    left join fact.stock_daily_1d daily_rows
-      on daily_rows.market=expected.market and daily_rows.code=expected.code
-     and daily_rows.trade_date=expected.trade_date
-     and coalesce(daily_rows.is_suspended,false)=false
-     and daily_rows.open is not null and daily_rows.high is not null
-     and daily_rows.low is not null and daily_rows.close is not null and daily_rows.volume is not null
-    group by expected.code,expected.trade_date
-)
+_COVERAGE_ROWS_QUERY = _EXPECTED_STATE_CTE + """
 select universe.code,
        count(expected_state.trade_date)::int as expected_rows,
-       count(expected_state.trade_date) filter(where expected_state.row_count=1)::int as actual_rows,
-       count(expected_state.trade_date) filter(where expected_state.row_count=0)::int as missing_rows,
+       count(expected_state.trade_date) filter(where expected_state.row_count=1 and expected_state.valid_rows=1)::int as actual_rows,
+       count(expected_state.trade_date) filter(where expected_state.row_count<=1 and expected_state.valid_rows<>1)::int as missing_rows,
        coalesce(array_agg(expected_state.trade_date order by expected_state.trade_date)
-         filter(where expected_state.row_count=0),'{}'::date[]) as missing_trade_dates,
-       bool_and(coalesce(expected_state.row_count,1)=1) as complete,
+         filter(where expected_state.row_count<=1 and expected_state.valid_rows<>1),'{}'::date[]) as missing_trade_dates,
+       bool_and(coalesce(expected_state.row_count,1)=1 and coalesce(expected_state.valid_rows,1)=1) as complete,
        coalesce(sum(greatest(expected_state.row_count-1,0)),0)::int as duplicate_rows
 from universe left join expected_state on expected_state.code=universe.code
 group by universe.code order by universe.code
 """
 
 
-_UNKNOWN_CODES_QUERY = _BASE_CTE + """
-select requested_codes.code
-from requested_codes left join catalog on catalog.code=requested_codes.code
-where catalog.code is null order by requested_codes.code
+_UNKNOWN_CODES_QUERY = _BASE_CTE + _UNKNOWN_CODES_CTE + """
+select code from unknown_codes order by code
 """
 
 
@@ -347,32 +424,12 @@ where catalog.code is null order by requested_codes.code
 # series. The scope is the whole request rather than one page because
 # pagination commits pages -- a shortfall found only on page 7 would surface
 # after six pages had already been delivered.
-_ADJ_FACTOR_COVERAGE_SQL = _BASE_CTE + """
+_ADJ_FACTOR_COVERAGE_SQL = _UNIVERSE_CTE + f"""
 , eligible as materialized (
     select daily_rows.market, daily_rows.code, daily_rows.trade_date, daily_rows.adj_factor
     from fact.stock_daily_1d daily_rows
-    join universe
-      on universe.market = daily_rows.market
-     and universe.code = daily_rows.code
-    join open_dates
-      on open_dates.trade_date = daily_rows.trade_date
-    where coalesce(daily_rows.is_suspended, false) = false
-      and (universe.listed_date is null or universe.listed_date <= daily_rows.trade_date)
-      and (universe.delisted_date is null or daily_rows.trade_date < universe.delisted_date)
-      and not exists (
-          select 1
-          from fact.stock_suspension_history suspensions
-          where suspensions.market = universe.market
-            and suspensions.code = universe.code
-            and suspensions.status = 'suspended'
-            and suspensions.suspend_start_date <= daily_rows.trade_date
-            and suspensions.suspend_end_date >= daily_rows.trade_date
-      )
-      and daily_rows.open is not null
-      and daily_rows.high is not null
-      and daily_rows.low is not null
-      and daily_rows.close is not null
-      and daily_rows.volume is not null
+    join expected using (market,code,trade_date)
+    where {_VALID_DAILY_QUOTE_SQL}
 ), missing_codes as materialized (
     select distinct eligible.code
     from eligible
@@ -392,32 +449,18 @@ group by universe.code order by universe.code
 """
 
 
-_UNIVERSE_SIZE_QUERY = _BASE_CTE + """
+_UNIVERSE_SIZE_QUERY = _DATED_UNIVERSE_CTE + """
 select count(*)::int as universe_size from universe
 """
 
 
-_PAGE_ROWS_CTE = _BASE_CTE + """
+_PAGE_ROWS_CTE = _BASE_CTE + f"""
 , page_candidates as materialized (
     select daily_rows.code,daily_rows.trade_date,daily_rows.open,daily_rows.high,daily_rows.low,
            daily_rows.close,daily_rows.pre_close,daily_rows.change,daily_rows.pct_chg,
            daily_rows.volume,daily_rows.amount,coalesce(daily_rows.is_st,false) as is_st,
            daily_rows.adj_factor
-    from fact.stock_daily_1d daily_rows
-    join universe on universe.market=daily_rows.market and universe.code=daily_rows.code
-    join open_dates on open_dates.trade_date=daily_rows.trade_date
-    where coalesce(daily_rows.is_suspended,false)=false
-      and (universe.listed_date is null or universe.listed_date<=daily_rows.trade_date)
-      and (universe.delisted_date is null or daily_rows.trade_date<universe.delisted_date)
-      and not exists (
-          select 1 from fact.stock_suspension_history suspensions
-          where suspensions.market=universe.market and suspensions.code=universe.code
-            and suspensions.status='suspended'
-            and suspensions.suspend_start_date<=daily_rows.trade_date
-            and suspensions.suspend_end_date>=daily_rows.trade_date
-      )
-      and daily_rows.open is not null and daily_rows.high is not null
-      and daily_rows.low is not null and daily_rows.close is not null and daily_rows.volume is not null
+    {_PAGE_ELIGIBILITY_SQL}
       and (%s::date is null or (daily_rows.trade_date,daily_rows.code)>(%s::date,%s::text))
     order by daily_rows.trade_date,daily_rows.code
     limit %s
@@ -489,7 +532,6 @@ def _elapsed_ms(started: float) -> float:
 
 def _request_fingerprint(payload: StockDailyWindowQueryPayload) -> str:
     value = {
-        "market_scope": STOCK_DAILY_SCOPE,
         "freq": payload.freq,
         "universe": payload.universe,
         "codes": sorted(payload.codes),
@@ -551,7 +593,7 @@ def _decode_cursor(payload: StockDailyWindowQueryPayload) -> tuple[str | None, s
         raise HTTPException(status_code=409, detail={"code": "DAILY_WINDOW_CURSOR_MISMATCH", "message": "cursor 不属于当前版本或查询窗口"})
     trade_time = str(value.get("trade_time", ""))
     code = str(value.get("code", ""))
-    if len(trade_time) != 10 or len(code) != 6 or not code.isascii() or not code.isdigit() or is_beijing_stock(code):
+    if len(trade_time) != 10 or not is_daily_window_code(code):
         raise HTTPException(status_code=400, detail={"code": "DAILY_WINDOW_CURSOR_INVALID", "message": "cursor 页边界无效"})
     return trade_time, code
 
@@ -628,7 +670,7 @@ def _load_coverage_uncached(payload: StockDailyWindowQueryPayload) -> tuple[dict
             status_code=409,
             detail={
                 "code": "DATA_INCOMPLETE",
-                "message": "请求包含未知股票代码",
+                "message": "日线窗口存在未知或交易所冲突的股票身份",
                 "details": {
                     "dataset_id": STOCK_DAILY_DATASET_ID,
                     "dataset_version": payload.dataset_version,
@@ -718,10 +760,9 @@ def _cached_coverage(payload: StockDailyWindowQueryPayload) -> tuple[dict[str, o
 
 def _pin_dataset_version(payload: StockDailyWindowQueryPayload) -> StockDailyWindowQueryPayload:
     if (payload.universe == "codes") != bool(payload.codes) or any(
-        len(code) != 6 or not code.isascii() or not code.isdigit() or is_beijing_stock(code)
-        for code in payload.codes
+        not is_daily_window_code(code) for code in payload.codes
     ):
-        raise HTTPException(status_code=400, detail="日线窗口仅接受沪深股票代码")
+        raise HTTPException(status_code=400, detail="日线窗口仅接受沪深普通 A 股代码")
     actual = require_dataset_version(
         STOCK_DAILY_DATASET_ID,
         requested_dataset_version=payload.dataset_version,

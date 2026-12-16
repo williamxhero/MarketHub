@@ -18,12 +18,15 @@ from services.dataset_versions import STOCK_DAILY_DATASET_ID, dataset_version_fr
 from services.request_timing import record_stage_ms
 
 
-_BUILD_STATE_SQL = """
+STOCK_DAILY_COVERAGE_SCOPE = "shsz_ordinary_a_v3"
+
+
+_BUILD_STATE_SQL = f"""
 insert into readmodel.dataset_build_state(
     dataset_id,dataset_version,status,source_generation,coverage_ready,complete,
     row_count,checksum_sha256,built_at_utc,error_message,updated_at_utc,stock_daily_scope
 )
-values(%s,%s,%s,%s,%s,%s,%s,%s,case when %s then clock_timestamp() else null end,%s,clock_timestamp(),'shsz_ordinary_a_v2')
+values(%s,%s,%s,%s,%s,%s,%s,%s,case when %s then clock_timestamp() else null end,%s,clock_timestamp(),'{STOCK_DAILY_COVERAGE_SCOPE}')
 on conflict(dataset_id,dataset_version) do update set
     stock_daily_scope=excluded.stock_daily_scope,
     status=excluded.status,
@@ -93,18 +96,10 @@ _REVIEWED_MARKET_ALIASES_SQL = ", ".join(
 
 
 _COVERAGE_STATE_SELECT_SQL = f"""
-with recovery_provisional as materialized (
-    select distinct stock.market, stock.code
-    from audit.stock_daily_recovery_scope scope
-    cross join lateral jsonb_to_recordset(scope.provisional_keys) as stock(market text, code text)
-), catalog as materialized (
+with catalog as materialized (
     select distinct on (code) market,code,listed_date,delisted_date
     from ref.stock
-    where code<>'000000'
-      and not (identity_status='provisional' and exists (
-          select 1 from recovery_provisional recovered
-          where recovered.market=ref.stock.market and recovered.code=ref.stock.code
-      ))
+    where identity_status='authoritative' and listed_date is not null
       and {_ordinary_a_share_sql('market', 'code')}
     order by code,(delisted_date is null) desc,listed_date desc,market
 ), open_dates as materialized (
@@ -142,12 +137,6 @@ with recovery_provisional as materialized (
         where suspension.market=catalog.market and suspension.code=catalog.code
           and suspension.status='suspended'
           and catalog.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
-      )
-      and not exists (
-        select 1 from fact.stock_daily_1d suspended_daily
-        where suspended_daily.market=catalog.market and suspended_daily.code=catalog.code
-          and suspended_daily.trade_date=catalog.trade_date
-          and coalesce(suspended_daily.is_suspended,false)=true
       )
 )
 select expected.market,expected.code,expected.trade_date,
@@ -212,6 +201,28 @@ reviewed_rows as materialized (
 """
 
 
+_REVIEWED_ACTION_MISMATCH_SQL = f"""
+    select event.trade_date,event.market,event.code,'reviewed_action_transition' as kind
+    from reviewed_rows event
+    cross join lateral (
+        select bool_or(roster.kind='active') as active,bool_or(roster.kind='halted') as halted
+        from reviewed_identities roster
+        where (roster.trade_date,roster.market,roster.code)=(event.trade_date,event.market,event.code)
+          and roster.ordinary and roster.valid_identity
+    ) baseline
+    where event.kind='action' and {_ordinary_a_share_sql('event.market', 'event.code')}
+      and (
+          case when event.identity->>'effective_date' ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                    and pg_input_is_valid(event.identity->>'effective_date','date')
+               then (event.identity->>'effective_date')::date <= event.trade_date
+               else false end
+          and (
+              (event.identity->>'action'='listed' and not baseline.active)
+              or (event.identity->>'action'='delisted' and baseline.active and not baseline.halted)
+          )
+      ) is not true
+"""
+
 _OUT_OF_HORIZON_SCOPE_SQL = f"""
 with candidate_scopes as materialized (
     select * from audit.stock_daily_recovery_scope where trade_date not between %s::date and %s::date
@@ -233,14 +244,39 @@ with bounds as (select %s::date as first, %s::date as last), candidate_scopes as
     union all
     select trade_date,market,code,kind from reviewed_identities
     where ordinary group by trade_date,market,code,kind having count(*)>1
+), invalid_action as (
+    {_REVIEWED_ACTION_MISMATCH_SQL}
 ), invalid_catalog as (
     select day.trade_date,stock.market,stock.code
     from ref.stock stock join open_dates day
       on (stock.listed_date is null or stock.listed_date<=day.trade_date)
      and (stock.delisted_date is null or day.trade_date<stock.delisted_date)
     where stock.code is distinct from '000000'
-      and not ({_ordinary_a_share_sql('stock.market', 'stock.code')})
       and not ({_outside_share_sql('stock.market', 'stock.code')})
+      and (
+          not ({_ordinary_a_share_sql('stock.market', 'stock.code')})
+          or (stock.listed_date is null or stock.identity_status is distinct from 'authoritative')
+             and not exists (
+                 select 1 from reviewed_rows event
+                 where (event.trade_date,event.market,event.code)=(day.trade_date,stock.market,stock.code)
+                   and event.kind='action' and event.identity->>'action'='listed'
+             )
+      )
+    union all
+    select daily.trade_date,daily.market,daily.code
+    from fact.stock_daily_1d daily join open_dates using (trade_date)
+    where {_ordinary_a_share_sql('daily.market','daily.code')}
+      and not exists (
+          select 1 from ref.stock known
+          where (known.market,known.code)=(daily.market,daily.code)
+            and known.identity_status='authoritative' and known.listed_date<=daily.trade_date
+            and (known.delisted_date is null or known.delisted_date>daily.trade_date)
+      )
+      and not exists (
+          select 1 from reviewed_rows event
+          where (event.trade_date,event.market,event.code)=(daily.trade_date,daily.market,daily.code)
+            and event.kind='action' and event.identity->>'action'='listed'
+      )
 ), reviewed_sets as materialized (
     select trade_date,market,code,kind from reviewed_identities
     where ordinary and valid_identity and kind in ('active','halted')
@@ -288,6 +324,8 @@ from (
     )
     union all
     select trade_date,market,code,'reviewed_'||kind||'_identity',1 from invalid_reviewed
+    union all
+    select trade_date,market,code,kind,1 from invalid_action
     union all
     select trade_date,market,code,'catalog_identity',1 from invalid_catalog
     union all
@@ -582,7 +620,7 @@ def ensure_current_stock_daily_coverage() -> dict[str, object]:
         _, generation, dataset_version = _dataset_state(connection)
         state = connection.execute(
             "select status,coverage_ready,complete,row_count,checksum_sha256,error_message,built_at_utc "
-            "from readmodel.dataset_build_state where dataset_id=%s and dataset_version=%s and stock_daily_scope='shsz_ordinary_a_v2'",
+            f"from readmodel.dataset_build_state where dataset_id=%s and dataset_version=%s and stock_daily_scope='{STOCK_DAILY_COVERAGE_SCOPE}'",
             (STOCK_DAILY_DATASET_ID, dataset_version),
         ).fetchone()
     if state is None or not bool(state["coverage_ready"]):
@@ -606,7 +644,7 @@ def mark_stock_daily_publication_online(dataset_version: str) -> None:
         result = connection.execute(
             "update readmodel.dataset_build_state set status='online',updated_at_utc=clock_timestamp() "
             "where dataset_id=%s and dataset_version=%s and coverage_ready and complete "
-            "and stock_daily_scope='shsz_ordinary_a_v2'",
+            f"and stock_daily_scope='{STOCK_DAILY_COVERAGE_SCOPE}'",
             (STOCK_DAILY_DATASET_ID, dataset_version),
         )
         if result.rowcount != 1:
@@ -630,7 +668,7 @@ def load_stock_daily_coverage_summary(
     started = time.perf_counter()
     state = query_dataframe(
         "select coverage_ready,status,complete,error_message from readmodel.dataset_build_state "
-        "where dataset_id=%s and dataset_version=%s and stock_daily_scope='shsz_ordinary_a_v2'",
+        f"where dataset_id=%s and dataset_version=%s and stock_daily_scope='{STOCK_DAILY_COVERAGE_SCOPE}'",
         (STOCK_DAILY_DATASET_ID, dataset_version),
     )
     if len(state.index) != 1 or not bool(state.iloc[0].get("coverage_ready", False)):

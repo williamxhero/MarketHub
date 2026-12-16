@@ -155,7 +155,7 @@ def _check_manifest_mapping(
 
 def _check_dated_recovery_mapping(
     dataset_version: str, path: Path, manifest: dict[str, object], digest: str,
-    mapping: dict[str, object] | None = None, *, is_current: bool | None = None,
+    mapping: dict[str, object] | None = None,
 ) -> None:
     market_version = manifest.get("market_data_version")
     formal_review = _has_dated_recovery_review(manifest, DATED_RECOVERY_FORMAL_PINS)
@@ -164,36 +164,46 @@ def _check_dated_recovery_mapping(
         "dated_recovery_review" in manifest and not (formal_review or legacy_review)
     ):
         raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "定日发布清单无效"})
+    if not formal_review:
+        raise HTTPException(status_code=503, detail={"code": "EXPORT_SCOPE_STALE", "message": "普通 A 股日线发布缺少正式定日审核"})
     if mapping is None:
         mapping = _published_mapping(market_version)
     if mapping is None:
         raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "市场版本没有发布映射"})
     _check_manifest_mapping(dataset_version, path, market_version, digest, mapping)
-    if not formal_review:
-        if is_current is None:
-            is_current = current_market_data_version() == market_version
-        if is_current:
-            raise HTTPException(status_code=503, detail={"code": "EXPORT_SCOPE_STALE", "message": "沪深日线尚未发布"})
+
+
+def _require_ordinary_daily_scope(manifest: dict[str, object]) -> None:
+    if not has_current_stock_daily_scope(manifest):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "EXPORT_SCOPE_STALE", "message": "发布清单及分区需要当前沪深普通 A 股范围及来源身份版本"},
+        )
+    if manifest.get("schema_version") != DAILY_MANIFEST_SCHEMA:
+        raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单版本无效"})
 
 
 def _check_requested_manifest_mapping(
     dataset_version: str, path: Path, manifest: dict[str, object], content: bytes, dated_recovery: bool,
 ) -> None:
+    digest = hashlib.sha256(content).hexdigest()
     if dated_recovery:
-        _check_dated_recovery_mapping(dataset_version, path, manifest, hashlib.sha256(content).hexdigest())
-    elif manifest.get("schema_version") == DAILY_MANIFEST_SCHEMA:
-        market_version = manifest.get("market_data_version")
-        if not isinstance(market_version, str) or MARKET_VERSION_RE.fullmatch(market_version) is None:
-            raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单市场版本无效"})
-        mapping = _published_mapping(market_version)
-        if mapping is not None:
-            _check_manifest_mapping(dataset_version, path, market_version, hashlib.sha256(content).hexdigest(), mapping)
+        _check_dated_recovery_mapping(dataset_version, path, manifest, digest)
+        return
+    market_version = manifest.get("market_data_version")
+    if not isinstance(market_version, str) or MARKET_VERSION_RE.fullmatch(market_version) is None:
+        raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单市场版本无效"})
+    mapping = _published_mapping(market_version)
+    if mapping is None:
+        raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "市场版本没有发布映射"})
+    _check_manifest_mapping(dataset_version, path, market_version, digest, mapping)
 
 
 def _request_manifest(
     dataset_version: str, expected_market_data_version: str | None = None,
 ) -> tuple[dict[str, object], bytes]:
     path, manifest, content = _load_manifest(dataset_version, expected_market_data_version)
+    _require_ordinary_daily_scope(manifest)
     _check_requested_manifest_mapping(dataset_version, path, manifest, content, _includes_dated_recovery(manifest))
     return manifest, content
 
@@ -210,62 +220,24 @@ def _current_dataset_version() -> str:
     return dataset_version_from_state(DATASET_ID, baseline_id, generation)
 
 
-def _current_published_mapping(market_data_version: str) -> dict[str, str] | None:
-    if current_market_data_version() != market_data_version:
-        return None
-    dataset_version = _current_dataset_version()
-    if dataset_version == "":
-        return None
-    try:
-        _, manifest, content = _load_manifest(dataset_version, market_data_version)
-        if _includes_dated_recovery(manifest) or not has_current_stock_daily_scope(manifest):
-            return None
-        manifest_sha256 = hashlib.sha256(content).hexdigest()
-    except HTTPException:
-        return None
-    if current_market_data_version() != market_data_version or _current_dataset_version() != dataset_version:
-        return None
-    return {
-        "dataset_id": DATASET_ID,
-        "market_data_version": market_data_version,
-        "dataset_version": dataset_version,
-        "manifest_sha256": manifest_sha256,
-        "manifest_url": (
-            f"/api/exports/{DATASET_ID}/{dataset_version}/manifest"
-            f"?market_data_version={market_data_version}"
-        ),
-    }
-
-
 def resolve_market_version(market_data_version: str) -> dict[str, str]:
     if MARKET_VERSION_RE.fullmatch(market_data_version) is None:
         raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "市场版本没有发布映射"})
     row = _published_mapping(market_data_version)
     if row is None:
-        current_mapping = _current_published_mapping(market_data_version)
-        if current_mapping is not None:
-            return current_mapping
         raise HTTPException(status_code=404, detail={"code": "EXPORT_NOT_FOUND", "message": "市场版本没有发布映射"})
     dataset_version = str(row["dataset_version"])
     manifest_path, manifest, content = _load_manifest(dataset_version, market_data_version)
+    _require_ordinary_daily_scope(manifest)
     dated_recovery = _includes_dated_recovery(manifest)
-    # Historical manifests remain accessible by immutable dataset id. Never promote
-    # a pre-scope mapping to the current daily export on an unchanged market token.
     is_current = current_market_data_version() == market_data_version
-    if is_current and (
-        not has_current_stock_daily_scope(manifest) or dataset_version != _current_dataset_version()
-    ):
+    if is_current and dataset_version != _current_dataset_version():
         raise HTTPException(status_code=503, detail={"code": "EXPORT_SCOPE_STALE", "message": "沪深日线尚未发布"})
     actual_manifest_sha256 = hashlib.sha256(content).hexdigest()
     if dated_recovery:
-        _check_dated_recovery_mapping(dataset_version, manifest_path, manifest, actual_manifest_sha256, row, is_current=is_current)
-    elif manifest.get("schema_version") == DAILY_MANIFEST_SCHEMA:
+        _check_dated_recovery_mapping(dataset_version, manifest_path, manifest, actual_manifest_sha256, row)
+    else:
         _check_manifest_mapping(dataset_version, manifest_path, market_data_version, actual_manifest_sha256, row)
-    elif actual_manifest_sha256 != str(row["manifest_sha256"]):
-        raise HTTPException(
-            status_code=503,
-            detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单校验和不匹配"},
-        )
     return {
         "dataset_id": DATASET_ID,
         "market_data_version": market_data_version,
@@ -322,10 +294,6 @@ def _file_chunks(handle: BinaryIO, start: int, length: int) -> Iterator[bytes]:
             yield data
 
 
-def _chunks(path: Path, start: int, length: int) -> Iterator[bytes]:
-    yield from _file_chunks(path.open("rb"), start, length)
-
-
 def _open_verified_file(path: Path, size: object, digest: str) -> tuple[BinaryIO, int]:
     handle = None
     try:
@@ -351,30 +319,26 @@ def _open_verified_file(path: Path, size: object, digest: str) -> tuple[BinaryIO
 
 def file_response(dataset_version: str, relative_path: str, request: Request) -> Response:
     manifest_path, manifest, content = _load_manifest(dataset_version)
+    _require_ordinary_daily_scope(manifest)
     dated_recovery = _includes_dated_recovery(manifest)
-    if dated_recovery:
-        market_data_version = request.query_params.get("market_data_version")
-        if market_data_version is not None and market_data_version != manifest.get("market_data_version"):
-            manifest_path, manifest, content = _load_manifest(dataset_version, market_data_version)
-            if not _includes_dated_recovery(manifest):
-                raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单日期范围不匹配"})
+    market_data_version = request.query_params.get("market_data_version")
+    if market_data_version is not None and market_data_version != manifest.get("market_data_version"):
+        manifest_path, manifest, content = _load_manifest(dataset_version, market_data_version)
+        _require_ordinary_daily_scope(manifest)
+        if _includes_dated_recovery(manifest) != dated_recovery:
+            raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "发布清单日期范围不匹配"})
     _check_requested_manifest_mapping(dataset_version, manifest_path, manifest, content, dated_recovery)
     path = _allowed_file(dataset_version, relative_path, manifest)
     file_row = next((item for item in manifest.get("files", []) if isinstance(item, dict) and str(item.get("path", "")) == relative_path), {})
     content_sha256 = str(file_row.get("sha256", ""))
     if SHA256_RE.fullmatch(content_sha256) is None:
         raise HTTPException(status_code=503, detail={"code": "EXPORT_MANIFEST_INVALID", "message": "文件校验和缺失"})
-    if dated_recovery:
-        handle, size = _open_verified_file(path, file_row.get("bytes"), content_sha256)
-    else:
-        handle, size = None, None
+    handle, size = _open_verified_file(path, file_row.get("bytes"), content_sha256)
     etag = f'"{content_sha256}"'
     immutable_headers = {"ETag": etag, "Cache-Control": "public,max-age=31536000,immutable", "Vary": "Accept, Accept-Encoding"}
     try:
         if request.headers.get("if-none-match", "") == etag and not request.headers.get("range", ""):
             return Response(status_code=304, headers=immutable_headers)
-        if size is None:
-            size = path.stat().st_size
         start, end, status = 0, size - 1, 200
         range_header = request.headers.get("range", "")
         if range_header:
@@ -399,10 +363,9 @@ def file_response(dataset_version: str, relative_path: str, request: Request) ->
         headers = {"Accept-Ranges": "bytes", "Content-Length": str(length), **immutable_headers}
         if status == 206:
             headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-        chunks = _chunks(path, start, length) if handle is None else _file_chunks(handle, start, length)
         response = StreamingResponse(
-            chunks, status_code=status, media_type="application/vnd.apache.parquet", headers=headers,
-            background=BackgroundTask(handle.close) if handle is not None else None,
+            _file_chunks(handle, start, length), status_code=status,
+            media_type="application/vnd.apache.parquet", headers=headers, background=BackgroundTask(handle.close),
         )
         handle = None  # The response now owns the verified descriptor.
         return response
