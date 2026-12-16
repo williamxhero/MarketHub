@@ -44,6 +44,11 @@ SUPERMIND_SIZES = {SUPERMIND_INPUTS["quote"]: 572197, SUPERMIND_INPUTS["valuatio
 SUPERMIND_REPLAY_FIELDS = {"total_share", "float_share", "total_mv", "float_mv", "turnover_rate"}
 APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
+# FtShare's 15:00 and 09:30 Beijing session markers for the approved target day.
+_FTSHARE_TIMES = {"tsmillis": 1795071600000, "tsmillisopen": 1795051800000}
+_FTSHARE_CODE = "tradecode"
+_FTSHARE_RECORDS = ("data", "records")
+_FTSHARE_BAR_COLUMNS = {_FTSHARE_CODE, "open", "high", "low", "close", "volume", "turnover", "turnoverrate"}
 # MarketHub #41 records the ordinary SH/SZ traded roster for this exact recovery.
 TARGET_STOCK_UNIVERSE_SHA256 = "f46a35f56e840f2855a544fe9bd02db28215c5d7de6f4d190dbacf351f865cf3"
 APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v2"
@@ -669,6 +674,30 @@ def _record_data_sha256(record: dict) -> str | None:
     return sha256(json.dumps(sorted(values), separators=(",", ":")).encode("ascii")).hexdigest()
 
 
+def _ftshare_declaration(spec: dict) -> bool:
+    return spec["format"] == "json" and spec["code_field"] == "trade_code" and spec.get("date_field") == "ts_millis"
+
+
+def _successful_page(document: object) -> bool:
+    return isinstance(document, dict) and type(document.get("code")) is int and document["code"] == 200
+
+
+def _ftshare_row(record: dict, document: object) -> bool:
+    data = document.get("data") if isinstance(document, dict) else None
+    paginated = isinstance(data, dict) and {"pageNum", "pageSize", "total", "pages"} <= data.keys()
+    successful_page = isinstance(data, dict) and _successful_page(document)
+    columns = {_identity_key(column) for column in record}
+    if successful_page and (_FTSHARE_TIMES.keys() <= columns or _FTSHARE_BAR_COLUMNS <= columns):
+        return True
+    # Independently recognise a displaced bar, without treating an ordinary
+    # transaction ID or unrelated clock columns as a security identifier.
+    symbol = record.get("trade_code")
+    native_symbol = isinstance(symbol, str) and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", symbol)
+    if native_symbol and (paginated or not _FTSHARE_TIMES.keys().isdisjoint(columns)):
+        return True
+    return _FTSHARE_CODE in columns and not _FTSHARE_TIMES.keys().isdisjoint(columns) and successful_page
+
+
 def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tuple[dict, object, tuple[str, ...] | None]:
     row_date_fields = {"format", "code_field", "date_field"}
     file_date_fields = {"format", "code_field", "date_pointer"}
@@ -694,6 +723,16 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
         raise ValueError(f"invalid stock backfill originals object schema: {pin}")
     payload = _unpack_original(_read_evidence(directory_fd, f"{pin}.raw", pin, MAX_FILE_INPUT_BYTES, size=size))
     document = _json(payload) if format_name == "json" else _read_csv_records(payload)
+    data = document.get("data") if isinstance(document, dict) else None
+    records = data.get("records") if isinstance(data, dict) else None
+    if _ftshare_declaration(spec):
+        if not isinstance(records, list) or not _successful_page(document):
+            raise ValueError("FtShare original requires a successful JSON data.records array")
+    elif isinstance(records, list) and any(
+        isinstance(record, dict) and _ftshare_row(record, document)
+        for record in records
+    ):
+        raise ValueError("FtShare original requires the trade_code and ts_millis JSON declaration")
     if date_pointer is not None:
         code_column = _identity_key(spec["code_field"])
         if not date_pointer or not _date_matches(
@@ -722,31 +761,55 @@ def _source_cell(
             raise ValueError("original CSV record number is absent")
         position = location
         record = document[position]
-    if not isinstance(record, dict) or not _code_matches(record.get(spec["code_field"]), code, market):
+    if not isinstance(record, dict):
+        raise ValueError("stock backfill original record has a different security code")
+    columns = {column: _identity_key(column) for column in record}
+    ftshare = _ftshare_declaration(spec)
+    if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
+        raise ValueError("FtShare snapshot row requires its native declaration and locator")
+    if ftshare:
+        if len(position) != 3 or position[:2] != _FTSHARE_RECORDS or not JSON_ARRAY_INDEX.fullmatch(position[2]):
+            raise ValueError("FtShare original requires a /data/records/row locator")
+        suffix = {"SHSE": "SH", "SZSE": "SZ"}.get(market)
+        if suffix is None or record.get("trade_code") != f"{code}.{suffix}":
+            raise ValueError("FtShare original trade_code differs from the stock and market")
+        if (type(record.get("ts_millis")) is not int or record["ts_millis"] != _FTSHARE_TIMES["tsmillis"]
+                or type(record.get("ts_millis_open")) is not int
+                or record["ts_millis_open"] != _FTSHARE_TIMES["tsmillisopen"]):
+            raise ValueError("FtShare original does not carry the target session's integer open and close milliseconds")
+        volume = record.get("volume")
+        close = _source_number(record.get("close"))
+        turnover_rate = _source_number(record.get("turnover_rate"))
+        if type(volume) is not int or volume <= 0 or close is None or close <= 0 or turnover_rate is None or turnover_rate < 0:
+            raise ValueError("FtShare original requires positive whole-share volume, positive close and nonnegative turnover_rate")
+    elif not _code_matches(record.get(spec["code_field"]), code, market):
         raise ValueError("stock backfill original record has a different security code")
     if excluded_records and _record_data_sha256(record) in excluded_records:
         raise ValueError(f"supermind supplemental record duplicates a fixed original: {pin}")
     market_column = spec.get("market_field")
     if market_column is not None and not _market_matches(record.get(market_column), market, market_column):
         raise ValueError("stock backfill original record market differs from the stock")
-    if date_pointer is None and not _date_matches(record.get(spec["date_field"])):
+    if date_pointer is None and not ftshare and not _date_matches(record.get(spec["date_field"])):
         raise ValueError("stock backfill original record date differs from the target")
     file_date_column = _identity_key(date_pointer[-1]) if date_pointer is not None else None
     # RQData's bare date identifies a capital observation. Other originals can use
     # the same heading for an independent date.
-    rqdata_row = any(_identity_key(column) == _RQDATA_SECURITY_COLUMN for column in record)
+    rqdata_row = _RQDATA_SECURITY_COLUMN in columns.values()
     identity_columns = {spec["code_field"], spec.get("date_field"), market_column}
     for column, value in record.items():
-        key = _identity_key(column)
+        key = columns[column]
         if key == file_date_column and not _date_matches(value):
             raise ValueError("stock backfill original record date differs from the target")
-        if key in CODE_COLUMNS:
+        if ftshare and key in _FTSHARE_TIMES:
+            if type(value) is not int or value != _FTSHARE_TIMES[key]:
+                raise ValueError("FtShare original contains a conflicting session timestamp")
+        elif key in CODE_COLUMNS or (ftshare and key == _FTSHARE_CODE):
             if _populated(value) and not _code_matches(value, code, market):
                 raise ValueError("stock backfill original record has a different security code")
         elif key in MARKET_COLUMNS:
             if _populated(value) and not _market_matches(value, market, column):
                 raise ValueError("stock backfill original record market differs from the stock")
-        elif key in DATE_COLUMNS or (rqdata_row and key == "date"):
+        elif key in DATE_COLUMNS or ((rqdata_row or ftshare) and key == "date"):
             if _populated(value) and not _date_matches(value):
                 raise ValueError("stock backfill original record date differs from the target")
         elif key != file_date_column:
@@ -1025,6 +1088,11 @@ def _verify_index_row(
         cells = frozenset([anchor, *(
             _source_cell(ref, originals, code, market, excluded_records=excluded_records)[0] for ref in support
         )])
+        if _ftshare_declaration(originals[anchor[0]][0]) and (
+            field != "turnover_rate" or anchor[2] != "turnover_rate" or shift != 2
+            or cells != {(anchor[0], anchor[1], column) for column in ("turnover_rate", "volume", "close")}
+        ):
+            raise ValueError("FtShare original only supplies turnover_rate at shift 2 with same-row volume and close")
         if len(cells) != len(support) + 1:
             raise ValueError(f"duplicate original financial field reference: {field}")
         if cells in assigned_cell_groups:
