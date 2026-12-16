@@ -1,6 +1,8 @@
 ﻿from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
+from importlib import import_module
 import hashlib
 import json
 from typing import Literal
@@ -12,7 +14,10 @@ from core.config import DEFAULT_LIMIT
 from quotemux import QuoteMux, QuoteMuxPublicReader, StockQuotesRequest
 from quotemux.infra.db.client import query_dataframe
 from quotemux.models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockFinancialPitRawItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteItem, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
-from services.common import is_beijing_stock, require_adjust, require_codes, require_money_flow_view, require_quote_freq, require_report_type
+from quotemux.source_packages.installed_derived_core import load_installed_derived_core_handler
+from quotemux.stock_scope import stock_in_scope, stock_market_condition
+from services.common import require_adjust, require_codes, require_money_flow_view, require_quote_freq, require_report_type
+from services.dated_stock_coverage import COVERAGE_SCHEMA_SQL, dated_stock_coverage_ctes
 from services.market_data_version import require_market_data_version
 from services.dataset_versions import STOCK_DAILY_DATASET_ID, current_dataset_version, require_dataset_version
 from services.request_timing import record_stage_ms
@@ -49,64 +54,33 @@ class EncodedReferenceResponse:
 _REFERENCE_RESPONSE_CACHE: VersionedResponseCache[EncodedReferenceResponse] = VersionedResponseCache()
 
 
-_STRATEGY_WINDOW_COVERAGE_QUERY = """
-with open_dates as (
-    select trade_date
-    from ref.trade_calendar
-    where exchange = 'SHSE'
-      and is_open = true
-      and trade_date between %s::date and %s::date
-), eligible_stocks as (
-    select market, code, listed_date, delisted_date
-    from ref.stock
-    where (
-        (market = 'SHSE' and left(code, 1) = '6')
-        or (market = 'SZSE' and left(code, 1) in ('0', '3'))
-    )
-      and (%s = '' or code = any(%s))
-), expected_rows as (
-    select stocks.market, stocks.code, open_dates.trade_date
-    from eligible_stocks stocks
-    cross join open_dates
-    where stocks.listed_date <= open_dates.trade_date
-      and (stocks.delisted_date is null or stocks.delisted_date > open_dates.trade_date)
-), covered_rows as (
-    select
-        expected_rows.market,
-        expected_rows.code,
-        expected_rows.trade_date,
-        daily_rows.code is not null as has_daily,
-        exists (
-            select 1
-            from fact.stock_suspension_history suspensions
-            where suspensions.market = expected_rows.market
-              and suspensions.code = expected_rows.code
-              and suspensions.status = 'suspended'
-              and suspensions.suspend_start_date <= expected_rows.trade_date
-              and suspensions.suspend_end_date >= expected_rows.trade_date
-        ) as has_authoritative_suspension
-    from expected_rows
-    left join fact.stock_daily_1d daily_rows
-      on daily_rows.market = expected_rows.market
-     and daily_rows.code = expected_rows.code
-     and daily_rows.trade_date = expected_rows.trade_date
-), strategy_expected_rows as (
-    select market, code, trade_date, has_daily
-    from covered_rows
-    where has_daily or not has_authoritative_suspension
-), missing_rows as (
-    select market, code, trade_date
-    from strategy_expected_rows
-    where not has_daily
-)
-select
-    (select count(*)::int from strategy_expected_rows) as expected_count,
-    (select count(*)::int from missing_rows) as missing_count,
-    (select count(distinct code)::int from eligible_stocks) as known_count,
-    (select encode(sha256(convert_to(coalesce(
-        string_agg(to_char(trade_date, 'YYYY-MM-DD') || code, '' order by trade_date, code collate "C"), ''
-    ), 'UTF8')), 'hex') from strategy_expected_rows) as key_sha256
-"""
+def _strategy_window_coverage_query(*, actions_available: bool, halts_available: bool) -> str:
+    return f"""
+        with coverage_bounds as (
+            select %s::date as first_day,%s::date as last_day,%s::text[] as codes
+        ), {dated_stock_coverage_ctes(actions_available=actions_available, halts_available=halts_available)},
+        strategy_expected_rows as (
+            select market,code,trade_date,covered_suspension from coverage_rows
+            where bar_count>0 or not covered_suspension
+        ), known_codes as (
+            select reference.code from coverage_reference reference
+            where {stock_market_condition('reference')}
+              and reference.identity_status='authoritative' and isfinite(reference.listed_date)
+            union
+            select code from coverage_roster
+        )
+        select
+            (select count(*)::int from strategy_expected_rows) as expected_count,
+            (select encode(sha256(convert_to(coalesce(
+                string_agg(to_char(trade_date,'YYYY-MM-DD') || code, '' order by trade_date,code collate "C"), ''
+            ),'UTF8')),'hex') from strategy_expected_rows where covered_suspension) as suspended_sha256,
+            (select count(*)::int from coverage_rows where gap_kind is not null) as missing_count,
+            (select count(*)::int from known_codes) as known_count,
+            (select count(*)::int from coverage_identity_issues) as identity_issue_count,
+            (select encode(sha256(convert_to(coalesce(
+                string_agg(to_char(trade_date,'YYYY-MM-DD') || code, '' order by trade_date,code collate "C"), ''
+            ),'UTF8')),'hex') from strategy_expected_rows) as key_sha256
+    """
 
 
 def get_quotes(
@@ -546,53 +520,81 @@ def get_technical_factors(code: str, trade_date: str, start_date: str, end_date:
     ]
 
 
-def get_strategy_factor_window(start_date: str, end_date: str, codes: str, data_version: str) -> list[StockStrategyFactorItem]:
-    actual_codes = _require_strategy_factor_codes(codes) if codes else []
-    require_market_data_version(data_version)
-    actual_codes_csv = ",".join(actual_codes)
+def _require_strategy_halt_support() -> None:
+    # Coverage of the requested dates cannot detect a bad moving-average seed.
     try:
-        items = _QUOTEMUX.stocks.get_strategy_factor_window(start_date, end_date, actual_codes_csv)
+        handler = load_installed_derived_core_handler(
+            "stocks.factors.strategy_window", "get_strategy_factor_window"
+        )
+        revision = getattr(import_module(handler.__module__), "STRATEGY_WINDOW_HALT_REVISION", None)
+        if type(revision) is not int or revision != 1:
+            raise ValueError("historical suspension intervals are not supported")
+    except (ImportError, AttributeError, OSError, ValueError, KeyError) as exc:
+        raise HTTPException(
+            status_code=503, detail={"code": "MARKET_DATA_INTEGRITY_UNAVAILABLE", "message": "策略来源未通过历史停牌校验"}
+        ) from exc
+
+
+def get_strategy_factor_window(start_date: str, end_date: str, codes: str, data_version: str) -> list[StockStrategyFactorItem]:
+    actual_codes = require_codes("", codes) if codes else []
+    try:
+        first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="策略窗口要求有效交易日期") from exc
+    if first > last:
+        raise HTTPException(status_code=400, detail="策略窗口起始日期不得晚于结束日期")
+    start_date, end_date = first.isoformat(), last.isoformat()
+    require_market_data_version(data_version)
+    _require_strategy_halt_support()
+    schema = query_dataframe(COVERAGE_SCHEMA_SQL)
+    if schema.empty or not bool(schema.iloc[0]["ready"]):
+        raise HTTPException(status_code=503, detail={"code": "MARKET_DATA_INTEGRITY_UNAVAILABLE", "message": "无法校验策略因子窗口的市场事实完整性"})
+    try:
+        items = _QUOTEMUX.stocks.get_strategy_factor_window(start_date, end_date, ",".join(actual_codes))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # Older providers may still return a mixed snapshot for an all-market window.
-    items = [item for item in items if not is_beijing_stock(item.code)]
     keys = {(item.trade_date, item.code) for item in items}
     requested = set(actual_codes)
     invalid = len(keys) != len(items) or any(
-        len(code) != 6 or not code.isascii() or not code.isdigit()
-        or not code.startswith(("6", "0", "3"))
+        len(code) != 6 or not stock_in_scope(code)
         or (requested and code not in requested)
         or not start_date <= trade_date <= end_date
         for trade_date, code in keys
     )
-    coverage = query_dataframe(_STRATEGY_WINDOW_COVERAGE_QUERY, (start_date, end_date, actual_codes_csv, actual_codes))
+    statement = _strategy_window_coverage_query(
+        actions_available=bool(schema.iloc[0]["actions_available"]),
+        halts_available=bool(schema.iloc[0]["halts_available"]),
+    )
+    coverage = query_dataframe(statement, (first, last, actual_codes))
     if coverage.empty:
         raise HTTPException(status_code=503, detail={"code": "MARKET_DATA_INTEGRITY_UNAVAILABLE", "message": "无法校验策略因子窗口的市场事实完整性"})
     expected_count = int(coverage.iloc[0].get("expected_count", 0) or 0)
     missing_count = int(coverage.iloc[0].get("missing_count", 0) or 0)
+    identity_issue_count = int(coverage.iloc[0].get("identity_issue_count", 0) or 0)
     # Compare fixed-width day/code keys, not just row counts. The database
     # returns one digest even for a long all-market window.
     digest = hashlib.sha256()
+    suspended_digest = hashlib.sha256()
+    suspended = {(item.trade_date, item.code) for item in items if item.is_suspended}
     for trade_date, code in sorted(keys):
+        if (trade_date, code) in suspended:
+            suspended_digest.update((trade_date + code).encode())
         digest.update((trade_date + code).encode())
     if (
-        invalid or expected_count != len(items) or missing_count != 0
+        invalid or expected_count != len(items) or missing_count != 0 or identity_issue_count != 0
         or (requested and coverage.iloc[0].get("known_count") != len(requested))
         or coverage.iloc[0].get("key_sha256") != digest.hexdigest()
+        or coverage.iloc[0].get("suspended_sha256") != suspended_digest.hexdigest()
     ):
         raise HTTPException(
             status_code=409,
-            detail={"code": "MARKET_DATA_INCOMPLETE", "message": "策略因子窗口的日线市场事实不完整", "details": f"expected={expected_count}, returned={len(items)}, missing={missing_count}"},
+            detail={
+                "code": "MARKET_DATA_INCOMPLETE", "message": "策略因子窗口的日线市场事实不完整",
+                "details": f"expected={expected_count}, returned={len(items)}, missing={missing_count}, identity={identity_issue_count}",
+            },
         )
     require_market_data_version(data_version)
     return items
-
-
-def _require_strategy_factor_codes(codes: str) -> list[str]:
-    normalized = require_codes("", codes)
-    if any(len(code) != 6 or not code.isascii() or not code.isdigit() for code in normalized):
-        raise HTTPException(status_code=400, detail="策略窗口仅接受沪深六位股票代码")
-    return normalized
 
 
 def get_financial_pit_period(report_period: str) -> list[StockFinancialPitRawItem]:

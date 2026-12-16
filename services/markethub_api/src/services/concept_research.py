@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import math
 from datetime import date
 from typing import Any, Literal
 
 import pandas as pd
 from fastapi import HTTPException
+from quotemux.dated_stock_scope import dated_stock_day_condition, reviewed_stock_actions_sql
 from quotemux.infra.db.client import query_dataframe
+from quotemux.local_stock_finance import (
+    FORMAL_FINANCE_DAY,
+    _AVAILABILITY_SQL,
+    _FORMAL_FINANCE_READABLE_SQL,
+    _PROOF_COLUMNS,
+    _available_columns,
+    _reviewed_actions_available,
+)
 from quotemux.stock_scope import concept_membership_market_condition
 
 from routers.concept_research_models import (
@@ -26,12 +36,8 @@ from routers.concept_research_models import (
     ConceptMoneyFlowResearchItem,
     ConceptResearchMeta,
 )
-from services.daily_coverage_read_model import (
-    _REVIEWED_ACTION_MISMATCH_SQL,
-    _REVIEWED_SCOPE_CTES_SQL,
-    _ordinary_a_share_sql,
-    _outside_share_sql,
-)
+from services.daily_coverage_read_model import _outside_share_sql
+from services.dated_stock_coverage import _independent_halts_cte
 from services.market_data_version import current_market_data_lineage, require_market_data_version
 
 
@@ -52,7 +58,6 @@ EFFECTIVE_DATE_SEMANTICS = (
     "knowledge_time is neither read nor inferred"
 )
 OUTSIDE_SCOPE_BARS = "CONCEPT_DAILY_BAR_MARKET_SCOPE_UNAVAILABLE"
-FORMAL_FINANCE_DAY = date(2026, 11, 19)
 FORMAL_FINANCE_REVIEW_UNAVAILABLE = f"CONCEPT_DATED_FINANCE_REVIEW_UNAVAILABLE:{FORMAL_FINANCE_DAY}"
 FINANCE_MEMBER_IDENTITY_UNRESOLVED = "CONCEPT_FINANCE_MEMBER_IDENTITY_UNRESOLVED"
 FINANCE_SUSPENSION_UNRESOLVED = "CONCEPT_FINANCE_SUSPENSION_UNRESOLVED"
@@ -75,117 +80,170 @@ def _candidate_membership_sql(alias: str) -> str:
     return f"not ({_outside_share_sql(f'{alias}.stock_market', f'{alias}.stock_code')})"
 
 
-def _dated_member_sql(stock: str, review: str, trade_day: str) -> str:
-    return f"""(
-        coalesce({review}.action, '') not in ('delisted', 'invalid')
-        and ({stock}.delisted_date is null or {trade_day} < {stock}.delisted_date)
-        and (
-            ({stock}.identity_status = 'authoritative' and {stock}.listed_date <= {trade_day})
-            or {review}.action = 'listed'
-        )
-    ) is true"""
+_CONCEPT_EVIDENCE_SQL = f"""
+    with core as ({_AVAILABILITY_SQL}),
+    typed_columns(table_name, column_name, column_type) as (
+        values ('stock', 'listed_date', 'date'), ('stock', 'delisted_date', 'date'),
+               ('trade_calendar', 'trade_date', 'date'), ('trade_calendar', 'is_open', 'boolean'),
+               ('stock_suspension_history', 'suspend_start_date', 'date'),
+               ('stock_suspension_history', 'suspend_end_date', 'date'),
+               ('stock_daily_recovery_scope', 'trade_date', 'date'),
+               ('stock_daily_recovery_scope', 'baseline_active', 'jsonb'),
+               ('stock_daily_recovery_scope', 'baseline_halted', 'jsonb'),
+               ('stock_daily_recovery_scope', 'expected_priced', 'jsonb'),
+               ('stock_daily_recovery_scope', 'reviewed_changes', 'jsonb'),
+               ('stock_daily_recovery_scope', 'provisional_keys', 'jsonb'),
+               ('stock_daily_financial_review', 'trade_date', 'date'),
+               ('stock_daily_financial_review', 'market_scope', 'text'),
+               ('stock_daily_financial_read_identity', 'trade_date', 'date'),
+               ('stock_daily_financial_read_identity', 'read_identity_sha256', 'text')
+    )
+    select core.table_name, core.columns, core.proof_functions_available, exists (
+        select from pg_catalog.pg_class relation
+        join pg_catalog.pg_namespace schema on schema.oid=relation.relnamespace
+        where schema.nspname='audit' and relation.relname='stock_daily_recovery_scope'
+    ) as actions_present, core.readable and not exists (
+        select from typed_columns required
+        join pg_catalog.pg_class relation on relation.relname=required.table_name
+        join pg_catalog.pg_namespace schema on schema.oid=relation.relnamespace
+        join pg_catalog.pg_attribute attribute
+          on attribute.attrelid=relation.oid and attribute.attname=required.column_name and not attribute.attisdropped
+        where required.table_name=core.table_name
+          and schema.nspname=case
+              when required.table_name in ('stock','trade_calendar') then 'ref'
+              when required.table_name='stock_suspension_history' then 'fact' else 'audit' end
+          and attribute.atttypid<>required.column_type::regtype
+    ) as readable
+    from core
+"""
+_HALT_COLUMNS = {"market", "code", "status", "suspend_start_date", "suspend_end_date"}
 
 
-def _reviewed_stock_actions_sql() -> str:
-    availability = query_dataframe("""
-        select exists (
-            select from pg_catalog.pg_class relation
-            join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
-            where schema.nspname = 'audit' and relation.relname = 'stock_daily_recovery_scope'
-              and pg_catalog.has_schema_privilege(schema.oid, 'USAGE')
-              and pg_catalog.has_table_privilege(relation.oid, 'SELECT')
-              and 6 = (
-                  select count(*) from pg_catalog.pg_attribute attribute
-                  where attribute.attrelid = relation.oid and not attribute.attisdropped
-                    and attribute.attname in ('trade_date', 'baseline_active', 'baseline_halted',
-                                              'expected_priced', 'reviewed_changes', 'provisional_keys')
-              )
-        ) as available
-    """)
-    if availability.empty or not bool(availability.iloc[0]["available"]):
-        return """reviewed_receipt_conflicts as (
-            select null::date as trade_date where false
-        ), reviewed_actions as (
-            select null::date as trade_date, null::text as market, null::text as code, null::text as action
-            where false
-        )"""
+@dataclass(frozen=True)
+class _ConceptDatedEvidence:
+    stock_readable: bool
+    actions_readable: bool
+    finance_readable: bool
+
+
+def _concept_dated_evidence(trade_date: str, start_date: str, end_date: str, *, finance: bool) -> _ConceptDatedEvidence:
+    may_read_finance = finance and (
+        (not trade_date or date.fromisoformat(trade_date) == FORMAL_FINANCE_DAY)
+        and (not start_date or date.fromisoformat(start_date) <= FORMAL_FINANCE_DAY)
+        and (not end_date or date.fromisoformat(end_date) >= FORMAL_FINANCE_DAY)
+    )
+    availability = query_dataframe(
+        _CONCEPT_EVIDENCE_SQL, (may_read_finance, "stock_suspension_history", may_read_finance, list(_PROOF_COLUMNS)),
+    )
+    columns = _available_columns(availability)
+    actions = _reviewed_actions_available(columns)
+    stock_readable = (
+        not availability.empty and actions is not None
+        and (actions or not bool(availability.iloc[0]["actions_present"]))
+        and _HALT_COLUMNS <= columns.get("stock_suspension_history", frozenset())
+    )
+    finance_readable = (
+        stock_readable and may_read_finance and bool(availability.iloc[0]["proof_functions_available"])
+        and all(required <= columns.get(name, frozenset()) for name, required in _PROOF_COLUMNS.items())
+    )
+    return _ConceptDatedEvidence(stock_readable, bool(actions) and stock_readable, finance_readable)
+
+
+def _reviewed_stock_actions_ctes(evidence: _ConceptDatedEvidence) -> str:
+    conflicts = "select trade_date from invalid_stock_review_days" if evidence.actions_readable else (
+        "select null::date as trade_date where false"
+    )
     return f"""
-        candidate_scopes as materialized (
-            select scope.* from audit.stock_daily_recovery_scope scope
-            where exists (select from scoped where scoped.trade_date = scope.trade_date)
-        ), {_REVIEWED_SCOPE_CTES_SQL}, invalid_actions as materialized (
-            {_REVIEWED_ACTION_MISMATCH_SQL}
-        ), action_keys as (
-            select trade_date,market,code from reviewed_identities
-            where kind = 'action' and ordinary
-            group by trade_date,market,code
-            having count(*) = 1 and bool_and(valid_identity)
-        ), candidate_actions as materialized (
-            select event.trade_date,event.market,event.code,event.identity->>'action' as action
-            from reviewed_rows event join action_keys using (trade_date,market,code)
-            where event.kind = 'action' and not exists (
-                select from invalid_actions invalid
-                where (invalid.trade_date,invalid.market,invalid.code)=(event.trade_date,event.market,event.code)
+        candidate_stock_days as materialized (select distinct trade_date from scoped),
+        {reviewed_stock_actions_sql(evidence.actions_readable)},
+        reviewed_receipt_conflicts as ({conflicts})
+    """
+
+
+def _market_open_sql(day: str) -> str:
+    return f"""(
+        select count(*)=1 and bool_and(cal.is_open is true)
+        from ref.trade_calendar cal where cal.exchange='SHSE' and cal.trade_date={day}
+    )"""
+
+
+def _unrestricted_relations_sql(relations: tuple[tuple[str, str], ...]) -> str:
+    required = ", ".join(f"('{schema}','{relation}')" for schema, relation in relations)
+    return f"""
+        not exists (
+            select from (values {required}) required(schema_name, relation_name)
+            where not exists (
+                select from pg_catalog.pg_class relation
+                join pg_catalog.pg_namespace schema on schema.oid=relation.relnamespace
+                where (schema.nspname,relation.relname)=(required.schema_name,required.relation_name)
+                  and relation.relkind in ('r','p')
+                  and pg_catalog.has_schema_privilege(schema.oid,'USAGE')
+                  and pg_catalog.has_table_privilege(relation.oid,'SELECT')
+                  and not pg_catalog.row_security_active(relation.oid)
             )
-        ), valid_roster as materialized (
-            select trade_date,market,code,kind from reviewed_identities
-            where ordinary and valid_identity
-        ), calculated_priced as (
-            (select trade_date,market,code from valid_roster where kind = 'active'
-             union select trade_date,market,code from candidate_actions where action = 'listed')
-            except
-            (select trade_date,market,code from valid_roster where kind = 'halted'
-             union select trade_date,market,code from candidate_actions where action = 'delisted')
-        ), approved_priced as (
-            select trade_date,market,code from valid_roster where kind = 'priced'
-        ), priced_conflicts as (
-            (select * from calculated_priced except select * from approved_priced)
-            union
-            (select * from approved_priced except select * from calculated_priced)
-        ), reviewed_receipt_conflicts as materialized (
-            select trade_date from priced_conflicts
-            union
-            select trade_date from invalid_actions
-            union
-            select trade_date from reviewed_identities where not valid_identity or (not ordinary and not outside)
-            union
-            select trade_date from valid_roster group by trade_date,market,code,kind having count(*) > 1
-            union
-            select halted.trade_date from valid_roster halted where halted.kind='halted' and not exists (
-                select from valid_roster active where active.kind='active'
-                  and (active.trade_date,active.market,active.code)=(halted.trade_date,halted.market,halted.code)
-            )
-            union
-            select provisional.trade_date from valid_roster provisional where provisional.kind='provisional' and not exists (
-                select from candidate_actions listed where listed.action='listed'
-                  and (listed.trade_date,listed.market,listed.code)=(provisional.trade_date,provisional.market,provisional.code)
-            )
-        ), reviewed_actions as materialized (
-            select actions.* from candidate_actions actions where not exists (
-                select from reviewed_receipt_conflicts conflict where conflict.trade_date=actions.trade_date
-            )
-            union
-            -- Use the canonical venue to block an unresolved ordinary code even when the receipt named the wrong market.
-            select event.trade_date,venue.market,event.code,'invalid'::text
-            from reviewed_rows event join reviewed_receipt_conflicts using (trade_date)
-            cross join (values ('SHSE'),('SZSE')) venue(market)
-            where event.kind='action' and {_ordinary_a_share_sql('venue.market','event.code')}
         )
     """
 
 
-def _native_bar_scope_unavailable_sql(alias: str) -> str:
+def _live_stock_evidence_sql(evidence: _ConceptDatedEvidence) -> str:
+    required = (("ref", "stock"), ("ref", "trade_calendar"), ("fact", "stock_suspension_history"))
+    if evidence.actions_readable:
+        return _unrestricted_relations_sql((*required, ("audit", "stock_daily_recovery_scope")))
+    return f"""{_unrestricted_relations_sql(required)} and not exists (
+        select from pg_catalog.pg_class relation
+        join pg_catalog.pg_namespace schema on schema.oid=relation.relnamespace
+        where schema.nspname='audit' and relation.relname='stock_daily_recovery_scope'
+    )"""
+
+
+def _dated_identity_join(evidence: _ConceptDatedEvidence, market: str, code: str, day: str) -> str:
+    if not evidence.stock_readable:
+        return "cross join lateral (select 'unknown'::text as state) dated_identity"
+    return f"""
+        cross join lateral (
+            select case
+                when not (
+                    {_live_stock_evidence_sql(evidence)}
+                    and {_market_open_sql("candidate.trade_date")}
+                ) or exists (
+                    select from invalid_stock_review_actions conflict
+                    where conflict.trade_date=candidate.trade_date and (conflict.code=candidate.code or conflict.code is null)
+                ) then 'unknown'
+                when {dated_stock_day_condition("candidate")} then 'active'
+                when exists (
+                    select from reviewed_stock_actions review
+                    where (review.trade_date,review.market,review.code)=(candidate.trade_date,candidate.market,candidate.code)
+                      and review.action='delisted'
+                ) or (
+                    select count(*)=1 and bool_and(
+                        stock.market=candidate.market and stock.identity_status='authoritative'
+                        and pg_catalog.isfinite(stock.listed_date)
+                        and (stock.listed_date>candidate.trade_date or stock.delisted_date<=candidate.trade_date)
+                    )
+                    from ref.stock stock
+                    where stock.code=candidate.code and (
+                        stock.market=candidate.market or (
+                            (stock.listed_date is null or stock.listed_date<=candidate.trade_date)
+                            and (stock.delisted_date is null or stock.delisted_date>candidate.trade_date)
+                        )
+                    )
+                ) then 'inactive'
+                else 'unknown' end as state
+            from (select {market} as market,{code} as code,{day} as trade_date) candidate
+        ) dated_identity
+    """
+
+
+def _native_bar_scope_unavailable_sql(alias: str, evidence: _ConceptDatedEvidence) -> str:
     trade_day = f"{alias}.trade_date"
     return f"""
         exists (
             select from ref.concept_stock_membership member
-            left join ref.stock stock on (stock.market,stock.code)=(member.stock_market,member.stock_code)
-            left join reviewed_actions review
-              on (review.trade_date,review.market,review.code)=({trade_day},member.stock_market,member.stock_code)
+            {_dated_identity_join(evidence, "member.stock_market", "member.stock_code", trade_day)}
             where member.concept_id = {alias}.concept_id
               and member.valid_from <= {trade_day}
               and (member.valid_to is null or member.valid_to >= {trade_day})
-              and (not ({_ordinary_membership_sql('member')}) or not ({_dated_member_sql('stock','review',trade_day)}))
+              and (not ({_ordinary_membership_sql('member')}) or dated_identity.state<>'active')
         )
     """
 
@@ -462,12 +520,13 @@ def get_daily_bars_research(
         clauses.append("daily.trade_date <= %s::date")
         params.append(end_date)
     where_sql = f"where {' and '.join(clauses)}"
+    evidence = _concept_dated_evidence(trade_date, start_date, end_date, finance=False)
     scope_sql = f"""
         with scoped as (
             select daily.* from fact.concept_daily_1d daily {where_sql}
-        ), {_reviewed_stock_actions_sql()}
+        ), {_reviewed_stock_actions_ctes(evidence)}
     """
-    outside_scope = _native_bar_scope_unavailable_sql("daily")
+    outside_scope = _native_bar_scope_unavailable_sql("daily", evidence)
     count_frame = query_dataframe(
         f"""
         {scope_sql}
@@ -730,87 +789,37 @@ def _finance_membership_join(pit_mode: PITMode, pit_columns: bool) -> str:
     """
 
 
-_FINANCE_MEMBERSHIP_FIELDS = f"""
+_FINANCE_MEMBERSHIP_FIELDS = """
     membership.pit_visible,
-    membership.ordinary and {_dated_member_sql('stock_ref','review','scoped.trade_date')} as stock_eligible,
-    membership.ordinary is false or review.action is not distinct from 'invalid' or (
-        membership.ordinary is true and review.action is null
-        and (stock_ref.identity_status is distinct from 'authoritative' or stock_ref.listed_date is null)
-    ) as identity_unresolved,
+    membership.ordinary and dated_identity.state='active' as stock_eligible,
+    membership.ordinary is false or (membership.ordinary is true and dated_identity.state='unknown') as identity_unresolved,
     suspension.confirmed as is_suspended,
-    stock_daily.is_suspended is true and not suspension.confirmed as suspension_unresolved
+    (halt.code is not null or stock_daily.is_suspended is true) and not suspension.confirmed as suspension_unresolved
 """
 
 
-_FINANCE_DATED_JOINS = """
-    left join ref.stock stock_ref
-      on membership.ordinary and (stock_ref.market,stock_ref.code)=(membership.stock_market,membership.stock_code)
-    left join reviewed_actions review on membership.ordinary
-     and (review.trade_date,review.market,review.code)=(scoped.trade_date,membership.stock_market,membership.stock_code)
-    left join lateral (
-        select exists (
-            select from fact.stock_suspension_history halt
-            where (halt.market,halt.code)=(membership.stock_market,membership.stock_code)
-              and halt.status='suspended'
-              and scoped.trade_date between halt.suspend_start_date and halt.suspend_end_date
-        ) as confirmed
-    ) suspension on true
-"""
+def _finance_dated_joins(evidence: _ConceptDatedEvidence) -> str:
+    identity = _dated_identity_join(evidence, "membership.stock_market", "membership.stock_code", "scoped.trade_date")
+    return f"""
+        {identity}
+        left join coverage_halts halt
+          on (halt.market,halt.code,halt.trade_date)=(membership.stock_market,membership.stock_code,scoped.trade_date)
+        cross join lateral (
+            select halt.code is not null
+              and coalesce(stock_daily.volume,0)=0 and coalesce(stock_daily.amount,0)=0 as confirmed
+        ) suspension
+    """
 
 
-_FINANCE_SCOPE_MARKER_SQL = """
-    exists (
-        select from pg_catalog.pg_constraint marker
-        join pg_catalog.pg_class relation on relation.oid = marker.conrelid
-        join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
-        join pg_catalog.pg_attribute scope_column on scope_column.attrelid = relation.oid
-            and scope_column.attnum = any(marker.conkey)
-        where schema.nspname = 'audit' and relation.relname = 'stock_daily_financial_review'
-          and marker.conname = 'stock_daily_financial_scope_v2' and marker.contype = 'c'
-          and scope_column.attname = 'market_scope' and not scope_column.attisdropped
-    )
-"""
-
-
-def _finance_review_sql(trade_date: str, start_date: str, end_date: str) -> str:
-    could_include_reviewed_day = (
-        (not trade_date or date.fromisoformat(trade_date) == FORMAL_FINANCE_DAY)
-        and (not start_date or date.fromisoformat(start_date) <= FORMAL_FINANCE_DAY)
-        and (not end_date or date.fromisoformat(end_date) >= FORMAL_FINANCE_DAY)
-    )
+def _finance_review_sql(evidence: _ConceptDatedEvidence) -> str:
+    # Check both the installed constraint expression and live receipt in the fact statement.
     readable = "false"
-    if could_include_reviewed_day:
-        # Old deployments cannot parse a reference to a function they do not have.
-        # Catalog OIDs also let restricted roles check availability without resolving
-        # names in the audit schema. The fact statement reads the approval.
-        availability = query_dataframe("""
-            select exists (
-                select from pg_catalog.pg_proc p
-                join pg_catalog.pg_namespace n on n.oid = p.pronamespace
-                where n.nspname = 'audit' and p.proname = 'stock_daily_financial_readable'
-                  and p.pronargs = 1 and p.proargtypes[0] = 'pg_catalog.date'::pg_catalog.regtype
-                  and pg_catalog.has_schema_privilege(n.oid, 'USAGE')
-                  and pg_catalog.has_function_privilege(p.oid, 'EXECUTE')
-            ) and not exists (
-                select from (values
-                    ('audit', 'stock_daily_financial_read_identity'),
-                    ('audit', 'stock_daily_financial_review'),
-                    ('audit', 'stock_daily_recovery_scope'),
-                    ('fact', 'stock_market_indicators_daily')
-                ) required(schema_name, table_name)
-                where not exists (
-                    select from pg_catalog.pg_class relation
-                    join pg_catalog.pg_namespace n on n.oid = relation.relnamespace
-                    where n.nspname = required.schema_name and relation.relname = required.table_name
-                      and pg_catalog.has_table_privilege(relation.oid, 'SELECT')
-                )
-            ) as available
-        """)
-        if not availability.empty and bool(availability.iloc[0]["available"]):
-            readable = (
-                f"case when {_FINANCE_SCOPE_MARKER_SQL} then "
-                f"audit.stock_daily_financial_readable(date '{FORMAL_FINANCE_DAY}') else false end"
-            )
+    if evidence.finance_readable:
+        relations = tuple(
+            ("audit" if table.startswith("stock_daily_financial_") or table == "stock_daily_recovery_scope" else "fact", table)
+            for table in _PROOF_COLUMNS
+        )
+        readable = f"case when {_unrestricted_relations_sql(relations)} then {_FORMAL_FINANCE_READABLE_SQL} else false end"
     return f"""finance_review as materialized (
         select coalesce({readable}, false) as readable
         where exists (select from scoped where trade_date = date '{FORMAL_FINANCE_DAY}')
@@ -840,6 +849,7 @@ def get_daily_stats_research(
     _validate_date_range(trade_date, start_date, end_date)
     version = require_market_data_version(data_version)
     pit_columns = _pit_columns_available()
+    evidence = _concept_dated_evidence(trade_date, start_date, end_date, finance=True)
     clauses, params = _research_range_clauses(concept_id, trade_date, start_date, end_date)
     where_sql = f"where {' and '.join(clauses)}" if clauses else ""
     outside_scope = _membership_exists(
@@ -855,7 +865,8 @@ def get_daily_stats_research(
             where {_daily_concept_scope('concept_daily', pit_mode, scope=_candidate_membership_sql)}
         ), scoped as (
             select * from spine {where_sql}
-        ), {_finance_review_sql(trade_date, start_date, end_date)}, {_reviewed_stock_actions_sql()}, member_facts as (
+        ), {_finance_review_sql(evidence)}, {_reviewed_stock_actions_ctes(evidence)},
+        {_independent_halts_cte(evidence.stock_readable)}, member_facts as (
             select scoped.concept_id, scoped.trade_date, scoped.turnover_amount, scoped.outside_scope,
                    membership.stock_code, {_FINANCE_MEMBERSHIP_FIELDS},
                    stock_daily.close, price_band.upper_limit, price_band.lower_limit, price_band.price_band_status,
@@ -865,7 +876,7 @@ def get_daily_stats_research(
             left join fact.stock_daily_1d stock_daily
               on membership.ordinary and stock_daily.market = membership.stock_market and stock_daily.code = membership.stock_code
              and stock_daily.trade_date = scoped.trade_date
-            {_FINANCE_DATED_JOINS}
+            {_finance_dated_joins(evidence)}
             left join fact.stock_price_band_daily price_band
               on membership.ordinary and price_band.market = membership.stock_market and price_band.code = membership.stock_code
              and price_band.trade_date = scoped.trade_date
@@ -1003,6 +1014,7 @@ def get_money_flow_research(
     _validate_date_range(trade_date, start_date, end_date)
     version = require_market_data_version(data_version)
     pit_columns = _pit_columns_available()
+    evidence = _concept_dated_evidence(trade_date, start_date, end_date, finance=True)
     clauses, params = _research_range_clauses(concept_id, trade_date, start_date, end_date)
     where_sql = f"where {' and '.join(clauses)}" if clauses else ""
     frame = query_dataframe(
@@ -1013,7 +1025,8 @@ def get_money_flow_research(
             where {_daily_concept_scope('concept_daily', pit_mode, scope=_candidate_membership_sql)}
         ), scoped as (
             select * from spine {where_sql}
-        ), {_finance_review_sql(trade_date, start_date, end_date)}, {_reviewed_stock_actions_sql()}, member_flows as (
+        ), {_finance_review_sql(evidence)}, {_reviewed_stock_actions_ctes(evidence)},
+        {_independent_halts_cte(evidence.stock_readable)}, member_flows as (
             select scoped.concept_id, scoped.trade_date, membership.stock_code, {_FINANCE_MEMBERSHIP_FIELDS},
                    flow.main_inflow, flow.main_outflow, flow.net_inflow
             from scoped
@@ -1025,7 +1038,7 @@ def get_money_flow_research(
             left join fact.stock_daily_1d stock_daily
               on membership.ordinary and stock_daily.market = membership.stock_market and stock_daily.code = membership.stock_code
              and stock_daily.trade_date = scoped.trade_date
-            {_FINANCE_DATED_JOINS}
+            {_finance_dated_joins(evidence)}
         ), aggregated as materialized (
             select concept_id, trade_date,
                    count(*) filter (where identity_unresolved) as unresolved_identity_count,

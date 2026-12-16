@@ -8,7 +8,8 @@ from pydantic import BaseModel
 from core.config import DEFAULT_LIMIT, MAX_LIMIT
 from quotemux.models import ConceptQuoteItem, IndexQuoteItem, StockQuoteItem
 from platform_models import format_api_dump_value
-from quotemux.utils import normalize_index_code, normalize_stock_code, split_csv
+from quotemux.stock_scope import scoped_stock_code
+from quotemux.utils import normalize_index_code, split_csv
 
 
 def ensure_limit(limit: int) -> int:
@@ -30,10 +31,10 @@ def is_beijing_stock(code: str) -> bool:
 
 def require_codes(code: str, codes: str) -> list[str]:
     values = ([code] if code else []) + split_csv(codes)
-    if any(is_beijing_stock(item) for item in values):
-        raise HTTPException(status_code=400, detail="当前股票范围仅支持沪深市场")
-    items = [normalize_stock_code(item) for item in values]
-    items = [item for item in items if item]
+    try:
+        items = [scoped_stock_code(item) for item in values]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="股票代码和交易所必须对应沪深普通 A 股") from exc
     if not items:
         raise HTTPException(status_code=400, detail="code 和 codes 至少需要传一个")
     return list(dict.fromkeys(items))
