@@ -67,13 +67,20 @@ TRADE_MARKET_CODES = {
     "SHSE": {"069001001001", "069001001003", "069001001006"},
     "SZSE": {"069001002001", "069001002002", "069001002005"},
 }
-DATE_COLUMNS = {"tradedate", "tradingdate", "交易日", "交易日期"}
+DATE_COLUMNS = {"tradedate", "tradingdate", "valuationdate", "quotedate", "交易日", "交易日期"}
+_RQDATA_SECURITY_COLUMN = "orderbookid"
+_NATIVE_CODE_COLUMNS = {"valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN}
 CODE_COLUMNS = {
     "code", "symbol", "ticker", "stockcode", "securitycode", "seccode",
     "secucode", "tscode", "证券代码", "股票代码",
+    *_NATIVE_CODE_COLUMNS,
 }
+# Short HK tickers need an exchange marker to distinguish them from year keys.
+_HK_VENUE = r"(?:HK|HKG|XHKG|HKEX|SEHK|港股|港交所)"
+_HK_SEPARATOR = r"\s*(?:[.：:_-]\s*)?"
 SECURITY_CODE_TOKEN = re.compile(
-    r"(?:[A-Z\u4e00-\u9fff]+\.?)?[0-9]{6}|[0-9]{6}\.[A-Z\u4e00-\u9fff]+"
+    rf"{_HK_VENUE}{_HK_SEPARATOR}[0-9]{{1,5}}|[0-9]{{1,5}}{_HK_SEPARATOR}{_HK_VENUE}|"
+    r"(?:[A-Z\u4e00-\u9fff]+\.?)?[0-9]{5,6}|[0-9]{5,6}\.[A-Z\u4e00-\u9fff]+"
 )
 STAGE_UNITS = {
     "money_flow": dict.fromkeys(MONEY_FLOW_FIELDS, "yuan"),
@@ -307,7 +314,7 @@ def _is_security_record_column(column: str, value: object, declared: str, *, at_
     # A zero-valued root response code is API status, even when rows also use `code`.
     if at_root and key == "code" and type(value) in (int, str) and str(value).strip() == "0":
         return False
-    if key == declared:
+    if key == declared or key in _NATIVE_CODE_COLUMNS:
         return True
     if key not in CODE_COLUMNS:
         return False
@@ -465,6 +472,9 @@ def _source_cell(
     if date_pointer is None and not _date_matches(record.get(spec["date_field"])):
         raise ValueError("stock backfill original record date differs from the target")
     file_date_column = _identity_key(date_pointer[-1]) if date_pointer is not None else None
+    # RQData's bare date identifies a capital observation. Other originals can use
+    # the same heading for an independent date.
+    rqdata_row = any(_identity_key(column) == _RQDATA_SECURITY_COLUMN for column in record)
     identity_columns = {spec["code_field"], spec.get("date_field"), market_column}
     for column, value in record.items():
         key = _identity_key(column)
@@ -476,7 +486,7 @@ def _source_cell(
         elif key in MARKET_COLUMNS:
             if _populated(value) and not _market_matches(value, market, column):
                 raise ValueError("stock backfill original record market differs from the stock")
-        elif key in DATE_COLUMNS:
+        elif key in DATE_COLUMNS or (rqdata_row and key == "date"):
             if _populated(value) and not _date_matches(value):
                 raise ValueError("stock backfill original record date differs from the target")
         elif key != file_date_column:
