@@ -8,18 +8,18 @@ from pathlib import Path
 from typing import Callable
 
 from backfill_contracts import (
-    BEIJING_CODE,
     MONEY_FLOW_FIELDS as REQUIRED_FIELDS,
     WORKER_RUN_ID_ENV,
     FileMoneyFlowRow,
     active_stock_universe,
     backfill_file_rows,
     eligible_active_trade_dates,
+    has_reviewed_stock_scope,
     load_backfill_source_handlers,
     read_backfill_checkpoint,
     read_backfill_worker_input,
     read_exact_stock_money_flow_facts,
-    ORDINARY_A_SHARE_FILTER,
+    HISTORICAL_STOCK_FILTER,
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
     require_money_flow_relationships,
@@ -162,8 +162,6 @@ def _fetch_snapshot(
     rows = []
     for item in items:
         row = item.model_dump()
-        if BEIJING_CODE.fullmatch(str(row.get("code", "")).strip()):
-            continue
         if row.get("view") != view:
             raise RuntimeError(
                 f"资金流返回口径不符: trade_date={trade_date} code={row.get('code')} "
@@ -215,7 +213,7 @@ def _check_reviewed_turnover(cursor, trade_date: str, markets: dict[str, str], b
     cursor.execute(
         f"""
         select market, code, amount from fact.stock_daily_1d
-        where trade_date = %s::date and coalesce(amount, 0) > 0 and {ORDINARY_A_SHARE_FILTER}
+        where trade_date = %s::date and coalesce(amount, 0) > 0 and {HISTORICAL_STOCK_FILTER}
         """,
         (trade_date,),
     )
@@ -254,11 +252,8 @@ def _write_fact_rows_with_cursor(
 
     if active_stock_universe(trade_date, cursor=cursor) != markets:
         raise RuntimeError(f"资金流写入时日线股票池已变化: trade_date={trade_date}")
-    require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily", cursor=cursor)
-    cursor.execute(
-        "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date", (trade_date,),
-    )
-    if cursor.fetchone() is not None:
+    require_dated_financial_fact_scope(trade_date, "stock_money_flow_daily", cursor=cursor, markets=markets)
+    if has_reviewed_stock_scope(trade_date, cursor=cursor):
         _check_reviewed_turnover(cursor, trade_date, markets, by_code)
     else:
         if trade_date == APPROVED_DAY:

@@ -18,10 +18,12 @@ from backfill_contracts import (
     active_stock_universe,
     backfill_file_rows,
     eligible_active_trade_dates,
+    has_reviewed_stock_scope,
     load_backfill_source_handlers,
     read_backfill_checkpoint,
     read_backfill_worker_input,
-    ORDINARY_A_SHARE_FILTER,
+    HISTORICAL_STOCK_FILTER,
+    MARKET_SCOPE,
     require_dated_financial_fact_scope,
     require_enabled_backfill_source,
     require_non_tushare_source_package,
@@ -262,15 +264,11 @@ def _write_fact_rows_with_cursor(
 
     if active_stock_universe(trade_date, cursor=cursor) != markets:
         raise RuntimeError(f"市场指标写入时日线股票池已变化: trade_date={trade_date}")
-    require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily", cursor=cursor)
-    cursor.execute(
-        "select 1 from audit.stock_daily_recovery_scope where trade_date = %s::date",
-        (trade_date,),
-    )
+    require_dated_financial_fact_scope(trade_date, "stock_market_indicators_daily", cursor=cursor, markets=markets)
     # The daily amount may have changed since the funding transaction.
     # Check the locked funding rows against the same quotes as the indicators.
     reviewed_quotes = None
-    if cursor.fetchone() is not None:
+    if has_reviewed_stock_scope(trade_date, cursor=cursor):
         reviewed_quotes = _check_reviewed_quote_values(cursor, trade_date, rows)
     elif trade_date == APPROVED_DAY:
         raise RuntimeError("formal stock finance backfill lost committed dated quote coverage")
@@ -331,7 +329,7 @@ def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> 
     cursor.execute(
         f"""
         select market, code, close, volume, amount from fact.stock_daily_1d
-        where trade_date = %s::date and coalesce(amount, 0) > 0 and {ORDINARY_A_SHARE_FILTER}
+        where trade_date = %s::date and coalesce(amount, 0) > 0 and {HISTORICAL_STOCK_FILTER}
         """,
         (trade_date,),
     )
@@ -406,6 +404,9 @@ def _funded_money_flow_facts(
     receipt = json.loads(data, object_pairs_hook=unique_json_keys)
     if not isinstance(receipt, dict) or receipt.get("phase") != "market_indicators_intent":
         raise RuntimeError("配对指标补数的资金流凭据无效")
+    identity = receipt.get("identity")
+    if not isinstance(identity, dict) or identity.get("market_scope") != MARKET_SCOPE:
+        raise RuntimeError("配对指标补数的资金流凭据缺少当前沪深普通 A 股范围")
     scope = validate_stock_universes(receipt.get("money_flow_scope"))
     if not scope:
         raise RuntimeError("配对指标补数缺少已验证的资金流股票池")

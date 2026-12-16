@@ -20,13 +20,24 @@ import tempfile
 
 MIN_ACTIVE_BACKFILL_STOCKS = 1000
 STOCK_MARKETS = ("SHSE", "SZSE")
-MARKET_SCOPE = ",".join(STOCK_MARKETS)
-# Existing quotes, receipts and facts can still include Beijing. Keep unknown
-# markets visible so the exact-key checks below reject them rather than hide them.
-EXCLUDE_BEIJING_SQL = "coalesce(market, '') not in ('BJSE', 'BSE', 'BJ')"
-BEIJING_CODE = re.compile(
-    r"(?:(?:BJSE|BSE|BJ)\.?)?(?:[48][0-9]{5}|920[0-9]{3})(?:\.(?:BJSE|BSE|BJ))?", re.IGNORECASE,
-)
+MARKET_SCOPE = "shsz_ordinary_a_v2"
+_MARKET_ALIASES = {
+    "SHSE": ("SHSE", "SH", "SSE", "XSHG"),
+    "SZSE": ("SZSE", "SZ", "XSHE"),
+    "BJSE": ("BJSE", "BSE", "BJ", "XBEI", "XBSE", "BEIJING", "北交所", "北京证券交易所"),
+    "HKEX": ("HKEX", "HK", "HKSE", "SEHK", "XHKG", "香港", "港股", "港交所", "香港交易所"),
+}
+_CANONICAL_VENUES = {alias: venue for venue, aliases in _MARKET_ALIASES.items() for alias in aliases}
+_ORDINARY_CODES = {
+    "SHSE": r"(600|601|603|605|688)[0-9]{3}",
+    "SZSE": r"(000|001|002|003|300|301|302)[0-9]{3}",
+}
+_ARCHIVED_OUTSIDE_CODES = {
+    "SHSE": r"(689|900)[0-9]{3}",
+    "SZSE": r"(200|201)[0-9]{3}",
+    "BJSE": r"(43|83|87|88|92)[0-9]{4}",
+    "HKEX": r"[0-9]{4,5}",
+}
 MONEY_FLOW_FIELDS = ("main_inflow", "main_outflow", "net_inflow", "active_buy_amount")
 # Four directional buckets may each be rounded independently to 0.01 ten-thousand yuan.
 AMOUNT_ROUNDING_TOLERANCE_YUAN = 200
@@ -45,6 +56,81 @@ FILE_INPUT_FORMAT = "markethub-stock-backfill-input-v1"
 REVIEWED_INDICATOR_FIELDS = {
     "turnover_rate", "total_mv", "float_mv", "total_share", "float_share", "free_share",
 }
+
+
+def is_ordinary_stock(market: object, code: object) -> bool:
+    return (isinstance(market, str) and market in _ORDINARY_CODES and isinstance(code, str)
+            and code != "000000" and re.fullmatch(_ORDINARY_CODES[market], code) is not None)
+
+
+def is_archived_outside(market: object, code: object) -> bool:
+    venue = _CANONICAL_VENUES.get(market) if isinstance(market, str) else None
+    return (venue in _ARCHIVED_OUTSIDE_CODES and isinstance(code, str)
+            and re.fullmatch(_ARCHIVED_OUTSIDE_CODES[venue], code) is not None)
+
+
+def reviewed_stock_filter(market_sql: str, code_sql: str) -> str:
+    """Keep ordinary, unknown and conflicting historical stock keys for validation."""
+    outside = [
+        f"({market_sql} in ({', '.join(map(repr, _MARKET_ALIASES[venue]))}) and {code_sql} ~ '^{pattern}$')"
+        for venue, pattern in _ARCHIVED_OUTSIDE_CODES.items()
+    ]
+    return "(" + " or ".join(outside) + ") is not true"
+
+
+HISTORICAL_STOCK_FILTER = reviewed_stock_filter("market", "code")
+ORDINARY_A_SHARE_FILTER = "(" + " or ".join(
+    f"(market = '{market}' and code ~ '^{pattern}$')" for market, pattern in _ORDINARY_CODES.items()
+) + ") is true and code <> '000000'"
+
+
+def _identity_fields_match(row: Mapping, market: str, code: str) -> bool:
+    aliases = _MARKET_ALIASES[_CANONICAL_VENUES[market]]
+    for field in ("market", "exchange", "stock_market", "venue"):
+        value = row.get(field)
+        if value is not None and value != "" and (not isinstance(value, str) or value.strip().upper() not in aliases):
+            return False
+    permitted = {code} | {f"{alias}.{code}" for alias in aliases} | {f"{code}.{alias}" for alias in aliases}
+    for field in ("ts_code", "stock_code", "security_code", "symbol", "ticker"):
+        value = row.get(field)
+        if value is not None and value != "" and (not isinstance(value, str) or value.strip().upper() not in permitted):
+            return False
+    return True
+
+
+def project_reviewed_stock_rows(rows: object) -> list[Mapping]:
+    if not isinstance(rows, list):
+        raise RuntimeError("invalid dated historical stock rows")
+    projected = []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise RuntimeError("invalid dated historical stock row")
+        market, code = row.get("market"), row.get("code")
+        ordinary, outside = is_ordinary_stock(market, code), is_archived_outside(market, code)
+        if not (ordinary or outside) or not _identity_fields_match(row, market, code):
+            raise RuntimeError(f"invalid dated historical stock identity: {market!r} {code!r}")
+        if ordinary:
+            if (market, code) in seen:
+                raise RuntimeError(f"duplicate dated historical stock identity: {market} {code}")
+            seen.add((market, code))
+            projected.append(row)
+    return projected
+
+
+def file_stock_markets(rows: object, day: str, stage: str) -> dict[str, str]:
+    if not isinstance(rows, list):
+        raise ValueError(f"invalid rows in stock backfill input: {day} {stage}")
+    markets = {}
+    for row in rows:
+        if (not isinstance(row, Mapping) or not is_ordinary_stock(row.get("market"), row.get("code"))
+                or not _identity_fields_match(row, row["market"], row["code"]) or row.get("trade_date") != day):
+            raise ValueError(f"invalid stock identity or trade date in input: {day} {stage}")
+        code = row["code"]
+        if code in markets:
+            raise ValueError(f"duplicate stock identity in input: {day} {stage} {code}")
+        markets[code] = row["market"]
+    return markets
 
 
 class FileFloat(float):
@@ -162,16 +248,8 @@ def read_backfill_file(path: Path, expected_sha256: str, start_date: str, end_da
             ):
                 raise ValueError(f"invalid input provenance or rows: {day} {stage}")
             require_non_tushare_source_package(provider)
+            file_stock_markets(rows, day, stage)
             for index, row in enumerate(rows):
-                if (
-                    not isinstance(row, dict)
-                    or row.get("market") not in STOCK_MARKETS
-                    or not isinstance(row.get("code"), str)
-                    or re.fullmatch(r"[0-9]{6}", row["code"]) is None
-                    or BEIJING_CODE.fullmatch(row["code"])
-                    or row.get("trade_date") != day
-                ):
-                    raise ValueError(f"invalid stock identity or trade date in input: {day} {stage}")
                 if stage == "money_flow":
                     rows[index] = row = FileMoneyFlowRow(row)
                 for field, value in row.items():
@@ -244,11 +322,10 @@ def read_backfill_worker_input(start_date: str, end_date: str, stage: str, state
 
 def backfill_file_rows(days: dict, trade_date: str, stage: str, markets: Mapping[str, str]) -> tuple[list[dict], str]:
     entry = days[trade_date][stage]
-    for row in entry["rows"]:
-        code = row["code"]
+    for code, market in file_stock_markets(entry["rows"], trade_date, stage).items():
         if code not in markets:
             raise ValueError(f"stock backfill input code is not in the traded stock scope: {trade_date} {code}")
-        if row["market"] != markets[code]:
+        if market != markets[code]:
             raise ValueError(f"stock backfill input market differs from the active stock: {trade_date} {code}")
     return entry["rows"], f"file.{entry['provider']}@{entry['raw_sha256']}"
 
@@ -349,13 +426,6 @@ def read_backfill_checkpoint(
     if not isinstance(payload, dict) or "completed_trade_dates" not in payload:
         raise ValueError(f"断点状态格式无效: {path}")
     completed = payload.pop("completed_trade_dates")
-    # Old standalone checkpoints don't prove which markets were completed.
-    if completed == [] and payload in (
-        {},
-        {"source_package_id": source_package_id},
-        {"source_package_id": source_package_id, "stage": stage},
-    ):
-        return (), {}
     if payload.get("source_package_id") != source_package_id:
         raise ValueError(f"断点来源与当前 source package 不一致。请保留原文件并核对: {path}")
     if payload != identity:
@@ -420,6 +490,8 @@ def validate_stock_universes(value: object, dates: Iterable[str] | None = None) 
 
 def stock_universe_digest(markets: Mapping[str, str]) -> str:
     # Hash the same normalized code and market keys that the fact writers use.
+    if any(not is_ordinary_stock(market, code) for code, market in markets.items()):
+        raise ValueError("stock universe contains an invalid ordinary A-share identity")
     entries = sorted(markets.items())
     return sha256(json.dumps(entries, separators=(",", ":")).encode("ascii")).hexdigest()
 
@@ -443,7 +515,7 @@ def read_exact_stock_money_flow_facts(trade_date: str, markets: Mapping[str, str
         f"""
         select market, code, main_inflow, main_outflow, net_inflow, active_buy_amount, source
         from fact.stock_money_flow_daily
-        where trade_date = %s::date and {EXCLUDE_BEIJING_SQL}
+        where trade_date = %s::date and {HISTORICAL_STOCK_FILTER}
         order by market, code
         """,
         (trade_date,),
@@ -518,10 +590,51 @@ def stock_money_flow_fact_digest(
     return sha256(data).hexdigest()
 
 
-# Shanghai depositary receipts are retained in reviewed quote coverage.
-ORDINARY_A_SHARE_FILTER = (
-    f"{EXCLUDE_BEIJING_SQL} and not (market = 'SHSE' and left(code, 3) = '689')"
+_REVIEWED_STOCK_LISTS = ("expected_priced", "baseline_active", "baseline_halted", "provisional_keys", "reviewed_changes")
+_REVIEWED_STOCK_ROWS_SQL = (
+    "select jsonb_build_object("
+    + ", ".join(f"'{key}',{key}" for key in _REVIEWED_STOCK_LISTS)
+    + ") as reviewed from audit.stock_daily_recovery_scope where trade_date = "
 )
+StockKey = tuple[str, str]
+
+
+def _project_reviewed_roster(
+    reviewed: Mapping | None, trade_date: str,
+) -> tuple[set[StockKey], set[StockKey], set[StockKey], set[StockKey]] | None:
+    if reviewed is None:
+        return None
+    ordinary = {key: project_reviewed_stock_rows(reviewed[key]) for key in _REVIEWED_STOCK_LISTS}
+    if not any(ordinary.values()) and any(reviewed.values()):
+        return None  # The receipt is entirely outside the ordinary A-share scope.
+    keys = {kind: {(row["market"], row["code"]) for row in rows} for kind, rows in ordinary.items()}
+    active, halted = keys["baseline_active"], keys["baseline_halted"]
+    if not halted <= active:
+        raise RuntimeError("dated financial suspension does not belong to the baseline roster")
+    added, removed = set(), set()
+    day = date.fromisoformat(trade_date)
+    for row in ordinary["reviewed_changes"]:
+        key = row["market"], row["code"]
+        action, effective = row.get("action"), row.get("effective_date")
+        if not isinstance(effective, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", effective) is None:
+            raise RuntimeError(f"invalid dated financial lifecycle date: {key}")
+        if date.fromisoformat(effective) > day:
+            raise RuntimeError(f"dated financial lifecycle action is not yet effective: {key}")
+        if action == "listed" and key not in active:
+            added.add(key)
+        elif action == "delisted" and key in active - halted:
+            removed.add(key)
+        else:
+            raise RuntimeError(f"dated financial lifecycle action conflicts with the baseline: {key}")
+    priced = keys["expected_priced"]
+    if priced != (active | added) - (removed | halted) or not keys["provisional_keys"] <= added:
+        raise RuntimeError("dated financial priced roster differs from its approved lifecycle and suspension evidence")
+    return priced, added, removed, halted
+
+
+def has_reviewed_stock_scope(trade_date: str, *, cursor) -> bool:
+    row = cursor.execute(_REVIEWED_STOCK_ROWS_SQL + "%s::date", (trade_date,)).fetchone()
+    return row is not None and _project_reviewed_roster(row["reviewed"], trade_date) is not None
 
 
 def active_stock_universe(
@@ -529,27 +642,32 @@ def active_stock_universe(
 ) -> dict[str, str]:
     statement = f"""
         with target as (
-            select %s::date as trade_date
-        ), active as materialized (
-            select market::text as market, code::text as code
-            from fact.stock_daily_1d join target using (trade_date)
-            where coalesce(amount, 0) > 0 and {EXCLUDE_BEIJING_SQL}
-        ), reviewed as materialized (
-            select expected_priced
-            from audit.stock_daily_recovery_scope join target using (trade_date)
+            select trade_date from ref.trade_calendar
+            where exchange='SHSE' and is_open and trade_date=%s::date
+        ), halts as materialized (
+            select distinct halt.market,halt.code from fact.stock_suspension_history halt
+            join target on target.trade_date between halt.suspend_start_date and halt.suspend_end_date
+            where halt.status='suspended'
         )
-        select active.market, active.code,
-               not exists (select 1 from reviewed) or (
-                   (select array_agg(array[market, code] order by market, code) from active)
-                   is not distinct from
-                   (select array_agg(array[key.market, key.code] order by key.market, key.code)
-                    from reviewed
-                    cross join lateral jsonb_to_recordset(reviewed.expected_priced)
-                        as key(market text, code text)
-                    where {EXCLUDE_BEIJING_SQL})
-               ) as matches_reviewed_scope
-        from active
-        where not exists (select 1 from reviewed) or {ORDINARY_A_SHARE_FILTER}
+        select (
+            select jsonb_agg(jsonb_build_object(
+                'market',daily.market,'code',daily.code,'amount',daily.amount,'suspended',daily.is_suspended
+            ))
+            from fact.stock_daily_1d daily join target using(trade_date)
+            where {reviewed_stock_filter("daily.market", "daily.code")}
+        ) as active, (
+            {_REVIEWED_STOCK_ROWS_SQL}target.trade_date
+        ) as reviewed, (
+            select jsonb_agg(jsonb_build_array(stock.market,stock.code,stock.identity_status,stock.listed_date is not null))
+            from ref.stock stock
+            where (stock.listed_date is null or stock.listed_date<=target.trade_date)
+              and (stock.delisted_date is null or stock.delisted_date>target.trade_date)
+              and stock.code is distinct from '000000'
+              and {reviewed_stock_filter("stock.market", "stock.code")}
+        ) as catalog, (
+            select jsonb_agg(jsonb_build_array(market,code)) from halts
+        ) as halted
+        from target
     """
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
@@ -560,85 +678,95 @@ def active_stock_universe(
         from quotemux.infra.db.client import query_dataframe
 
         rows = query_dataframe(statement, (trade_date,)).to_dict("records")
-    markets = {str(row["code"]).zfill(6): str(row["market"]) for row in rows}
-    if any(
-        market not in STOCK_MARKETS or not re.fullmatch(r"[0-9]{6}", code)
-        or BEIJING_CODE.fullmatch(code)
-        for code, market in markets.items()
-    ):
-        raise RuntimeError(f"日线股票池含非沪深证券: trade_date={trade_date}")
-    if len(markets) < MIN_ACTIVE_BACKFILL_STOCKS or len(markets) != len(rows):
+    if len(rows) != 1:
+        raise RuntimeError(f"无法读取日线股票池: trade_date={trade_date}")
+    day_rows = rows[0]
+    reviewed = _project_reviewed_roster(day_rows["reviewed"], trade_date)
+    priced, added, removed, reviewed_halted = reviewed if reviewed is not None else (None, set(), set(), None)
+    authoritative = set()
+    catalog_keys = set()
+    for market, code, status, has_listed_date in day_rows["catalog"] or []:
+        key = market, code
+        if not is_ordinary_stock(*key) or key in catalog_keys:
+            raise RuntimeError(f"日线参考名册包含未知或重复股票: trade_date={trade_date} market={market} code={code}")
+        catalog_keys.add(key)
+        if status == "authoritative" and has_listed_date:
+            authoritative.add(key)
+        elif status not in ("authoritative", "provisional") or key not in added:
+            raise RuntimeError(f"日线参考名册包含未确认股票: trade_date={trade_date} market={market} code={code}")
+    roster = (authoritative | added) - removed
+    halted = roster.intersection((market, code) for market, code in day_rows["halted"] or [])
+    expected = roster - halted
+    if reviewed is not None and (priced != expected or reviewed_halted != halted):
+        raise RuntimeError(f"参考名册或停牌与定日复核不一致: trade_date={trade_date}")
+    markets = {}
+    seen = set()
+    for row in day_rows["active"] or []:
+        market, code, amount = row["market"], row["code"], row["amount"]
+        if (market, code) not in roster:
+            raise RuntimeError(f"日线股票池含未确认证券: trade_date={trade_date} market={market} code={code}")
+        if code in seen:
+            raise RuntimeError(f"日线股票池代码重复: trade_date={trade_date} code={code}")
+        seen.add(code)
+        if amount is None:
+            continue
+        if (not _valid_metric(amount) or amount < 0
+                or (amount > 0 and (row["suspended"] is not False or (market, code) in halted))):
+            raise RuntimeError(f"日线股票池成交或停牌状态无效: trade_date={trade_date} code={code}")
+        if amount > 0:
+            markets[code] = market
+    if len(markets) < MIN_ACTIVE_BACKFILL_STOCKS:
         raise RuntimeError(f"日线股票池缺失或代码重复: trade_date={trade_date}")
-    if not all(row["matches_reviewed_scope"] for row in rows):
-        raise RuntimeError(f"日线股票池与定日复核名册不一致: trade_date={trade_date}")
+    actual = {(market, code) for code, market in markets.items()}
+    if actual != expected:
+        raise RuntimeError(f"日线股票池与当日名册不一致: trade_date={trade_date} 缺失={len(expected - actual)}")
     return markets
 
 
-def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=None) -> None:
+def require_dated_financial_fact_scope(
+    trade_date: str, table: str, *, cursor=None, markets: Mapping[str, str] | None = None,
+) -> None:
     from psycopg import sql
 
-    # The backfill wrappers hold the shared writer lock across validation and writes.
-    # The upserts cannot remove old keys that are outside a reviewed day's stock scope.
-    statement = sql.SQL(
-            """
-            with reviewed as materialized (
-                select trade_date, expected_priced
-                from audit.stock_daily_recovery_scope
-                where trade_date = %s::date
-            ), expected as materialized (
-                select key.market, key.code
-                from reviewed
-                cross join lateral jsonb_to_recordset(reviewed.expected_priced)
-                    as key(market text, code text)
-                where {}
-            )
-            select (
-                select array[stored.market, stored.code]
-                from {} stored join reviewed using (trade_date)
-                where {} and not exists (
-                    select 1 from expected
-                    where expected.market = stored.market and expected.code = stored.code
-                )
-                order by stored.market, stored.code
-                limit 1
-            ) as unexpected
-            """
-        ).format(
-            sql.SQL(ORDINARY_A_SHARE_FILTER),
-            sql.Identifier("fact", table),
-            sql.SQL(EXCLUDE_BEIJING_SQL),
-        ).as_string()
+    if markets is None:
+        markets = active_stock_universe(trade_date, cursor=cursor)
+    # The shared writer lock protects these keys until the upsert completes.
+    statement = sql.SQL("""
+        select jsonb_agg(jsonb_build_array(market,code)) as keys from {}
+        where trade_date=%s::date and {}
+    """).format(sql.Identifier("fact", table), sql.SQL(HISTORICAL_STOCK_FILTER)).as_string()
     if cursor is not None:
-        cursor.execute(statement, (trade_date,))
-        row = cursor.fetchone()
-        if row is None:
-            raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
-        unexpected = row["unexpected"]
+        row = cursor.execute(statement, (trade_date,)).fetchone()
     else:
         from quotemux.infra.db.client import query_dataframe
 
         result = query_dataframe(statement, (trade_date,))
-        if len(result) != 1:
-            raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
-        unexpected = result.iloc[0]["unexpected"]
-    if unexpected is not None:
-        market, code = unexpected
-        raise RuntimeError(
-            f"财务事实存在定日复核范围外的证券: trade_date={trade_date} table={table} market={market} code={code}"
-        )
+        row = result.iloc[0] if len(result) == 1 else None
+    if row is None:
+        raise RuntimeError(f"无法校验定日财务事实范围: trade_date={trade_date} table={table}")
+    seen = set()
+    for market, code in row["keys"] or []:
+        if not is_ordinary_stock(market, code) or markets.get(code) != market or code in seen:
+            raise RuntimeError(
+                f"财务事实存在重复或定日范围外股票: trade_date={trade_date} table={table} market={market} code={code}"
+            )
+        seen.add(code)
 
 
 def eligible_active_trade_dates(start_date: str, end_date: str, *, cursor=None) -> tuple[str, ...]:
-    statement = """
+    statement = f"""
         select coalesce(array_agg(trade_date::text order by trade_date), array[]::text[]) as dates
         from (
             select trade_date
             from fact.stock_daily_1d
-            where trade_date >= %s::date
+            join ref.trade_calendar using (trade_date)
+            where exchange='SHSE' and is_open and trade_date >= %s::date
               and trade_date <= coalesce(nullif(%s, '')::date, current_date)
-              and market in ('SHSE', 'SZSE')
+              and {ORDINARY_A_SHARE_FILTER}
             group by trade_date
-            having count(*) filter (where coalesce(amount, 0) > 0) >= %s
+            having count(distinct (market,code)) filter (
+                where amount > 0 and amount < 'Infinity'::float8 and is_suspended is false
+            ) >= %s
         ) eligible
         """
     params = (start_date, end_date, MIN_ACTIVE_BACKFILL_STOCKS)
@@ -764,24 +892,30 @@ def require_complete_rows(
 ) -> dict[str, Mapping[str, object]]:
     """Require one complete provider row for every expected active stock.
 
-    An expected code must occur exactly once, any declared market must match
-    the roster, and every required fact field must be a finite number.
+    Each returned security must be an ordinary A share. Every active stock
+    must occur exactly once and have all required finite fact fields.
     """
-    expected = {str(code).zfill(6): market for code, market in expected_markets.items()}
+    expected = dict(expected_markets)
+    if any(not is_ordinary_stock(market, code) for code, market in expected.items()):
+        raise RuntimeError(f"{label} 股票池含无效身份: trade_date={trade_date}")
     fields = tuple(required_fields)
     by_code: dict[str, Mapping[str, object]] = {}
+    seen = set()
     for item in items:
-        code = str(item.get("code", "")).zfill(6)
-        if code not in expected or str(item.get("trade_date", "")).replace("-", "") != trade_date:
-            continue
-        if "market" in item and (item["market"] not in STOCK_MARKETS or item["market"] != expected[code]):
+        code = item.get("code")
+        market = next((venue for venue in STOCK_MARKETS if is_ordinary_stock(venue, code)), None)
+        if (market is None or not _identity_fields_match(item, market, code)
+                or ("market" in item and item["market"] != market)):
             raise RuntimeError(
-                f"{label} 返回市场与股票池不符: trade_date={trade_date} code={code} "
-                f"expected={expected[code]} actual={item['market']!r}"
+                f"{label} 返回非沪深普通 A 股或冲突身份: trade_date={trade_date} code={code!r}"
             )
-        if code in by_code:
+        if str(item.get("trade_date", "")).replace("-", "") != trade_date:
+            raise RuntimeError(f"{label} 返回交易日不符: trade_date={trade_date} code={code}")
+        if code in seen:
             raise RuntimeError(f"{label} 返回重复代码: trade_date={trade_date} code={code}")
-        by_code[code] = item
+        seen.add(code)
+        if code in expected:
+            by_code[code] = item
     missing = sorted(expected.keys() - by_code.keys())
     if missing:
         raise RuntimeError(f"{label} 缺少股票代码: trade_date={trade_date} missing={','.join(missing[:20])}")

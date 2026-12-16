@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 from datetime import date
 from typing import Any, Literal
@@ -7,6 +8,7 @@ from typing import Any, Literal
 import pandas as pd
 from fastapi import HTTPException
 from quotemux.infra.db.client import query_dataframe
+from quotemux.stock_scope import concept_membership_market_condition
 
 from routers.concept_research_models import (
     ConceptCatalogEnvelope,
@@ -23,6 +25,12 @@ from routers.concept_research_models import (
     ConceptMoneyFlowEnvelope,
     ConceptMoneyFlowResearchItem,
     ConceptResearchMeta,
+)
+from services.daily_coverage_read_model import (
+    _REVIEWED_ACTION_MISMATCH_SQL,
+    _REVIEWED_SCOPE_CTES_SQL,
+    _ordinary_a_share_sql,
+    _outside_share_sql,
 )
 from services.market_data_version import current_market_data_lineage, require_market_data_version
 
@@ -46,6 +54,9 @@ EFFECTIVE_DATE_SEMANTICS = (
 OUTSIDE_SCOPE_BARS = "CONCEPT_DAILY_BAR_MARKET_SCOPE_UNAVAILABLE"
 FORMAL_FINANCE_DAY = date(2026, 11, 19)
 FORMAL_FINANCE_REVIEW_UNAVAILABLE = f"CONCEPT_DATED_FINANCE_REVIEW_UNAVAILABLE:{FORMAL_FINANCE_DAY}"
+FINANCE_MEMBER_IDENTITY_UNRESOLVED = "CONCEPT_FINANCE_MEMBER_IDENTITY_UNRESOLVED"
+FINANCE_SUSPENSION_UNRESOLVED = "CONCEPT_FINANCE_SUSPENSION_UNRESOLVED"
+DATED_MEMBERSHIP_REVIEW_CONFLICT = "CONCEPT_DATED_MEMBERSHIP_REVIEW_CONFLICT"
 
 
 def _stock_membership_scope(alias: str) -> str:
@@ -53,6 +64,130 @@ def _stock_membership_scope(alias: str) -> str:
         ({alias}.stock_market = 'SHSE' and {alias}.stock_code ~ '^(6[0-9]{{5}}|900[0-9]{{3}}|5[0-9]{{5}})$')
         or ({alias}.stock_market = 'SZSE' and {alias}.stock_code ~ '^[01237][0-9]{{5}}$')
     ), false)"""
+
+
+def _ordinary_membership_sql(alias: str) -> str:
+    return f"({concept_membership_market_condition(alias)} and {alias}.stock_code <> '000000') is true"
+
+
+def _candidate_membership_sql(alias: str) -> str:
+    # Keep unresolved historical identities visible as coverage issues.
+    return f"not ({_outside_share_sql(f'{alias}.stock_market', f'{alias}.stock_code')})"
+
+
+def _dated_member_sql(stock: str, review: str, trade_day: str) -> str:
+    return f"""(
+        coalesce({review}.action, '') not in ('delisted', 'invalid')
+        and ({stock}.delisted_date is null or {trade_day} < {stock}.delisted_date)
+        and (
+            ({stock}.identity_status = 'authoritative' and {stock}.listed_date <= {trade_day})
+            or {review}.action = 'listed'
+        )
+    ) is true"""
+
+
+def _reviewed_stock_actions_sql() -> str:
+    availability = query_dataframe("""
+        select exists (
+            select from pg_catalog.pg_class relation
+            join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
+            where schema.nspname = 'audit' and relation.relname = 'stock_daily_recovery_scope'
+              and pg_catalog.has_schema_privilege(schema.oid, 'USAGE')
+              and pg_catalog.has_table_privilege(relation.oid, 'SELECT')
+              and 6 = (
+                  select count(*) from pg_catalog.pg_attribute attribute
+                  where attribute.attrelid = relation.oid and not attribute.attisdropped
+                    and attribute.attname in ('trade_date', 'baseline_active', 'baseline_halted',
+                                              'expected_priced', 'reviewed_changes', 'provisional_keys')
+              )
+        ) as available
+    """)
+    if availability.empty or not bool(availability.iloc[0]["available"]):
+        return """reviewed_receipt_conflicts as (
+            select null::date as trade_date where false
+        ), reviewed_actions as (
+            select null::date as trade_date, null::text as market, null::text as code, null::text as action
+            where false
+        )"""
+    return f"""
+        candidate_scopes as materialized (
+            select scope.* from audit.stock_daily_recovery_scope scope
+            where exists (select from scoped where scoped.trade_date = scope.trade_date)
+        ), {_REVIEWED_SCOPE_CTES_SQL}, invalid_actions as materialized (
+            {_REVIEWED_ACTION_MISMATCH_SQL}
+        ), action_keys as (
+            select trade_date,market,code from reviewed_identities
+            where kind = 'action' and ordinary
+            group by trade_date,market,code
+            having count(*) = 1 and bool_and(valid_identity)
+        ), candidate_actions as materialized (
+            select event.trade_date,event.market,event.code,event.identity->>'action' as action
+            from reviewed_rows event join action_keys using (trade_date,market,code)
+            where event.kind = 'action' and not exists (
+                select from invalid_actions invalid
+                where (invalid.trade_date,invalid.market,invalid.code)=(event.trade_date,event.market,event.code)
+            )
+        ), valid_roster as materialized (
+            select trade_date,market,code,kind from reviewed_identities
+            where ordinary and valid_identity
+        ), calculated_priced as (
+            (select trade_date,market,code from valid_roster where kind = 'active'
+             union select trade_date,market,code from candidate_actions where action = 'listed')
+            except
+            (select trade_date,market,code from valid_roster where kind = 'halted'
+             union select trade_date,market,code from candidate_actions where action = 'delisted')
+        ), approved_priced as (
+            select trade_date,market,code from valid_roster where kind = 'priced'
+        ), priced_conflicts as (
+            (select * from calculated_priced except select * from approved_priced)
+            union
+            (select * from approved_priced except select * from calculated_priced)
+        ), reviewed_receipt_conflicts as materialized (
+            select trade_date from priced_conflicts
+            union
+            select trade_date from invalid_actions
+            union
+            select trade_date from reviewed_identities where not valid_identity or (not ordinary and not outside)
+            union
+            select trade_date from valid_roster group by trade_date,market,code,kind having count(*) > 1
+            union
+            select halted.trade_date from valid_roster halted where halted.kind='halted' and not exists (
+                select from valid_roster active where active.kind='active'
+                  and (active.trade_date,active.market,active.code)=(halted.trade_date,halted.market,halted.code)
+            )
+            union
+            select provisional.trade_date from valid_roster provisional where provisional.kind='provisional' and not exists (
+                select from candidate_actions listed where listed.action='listed'
+                  and (listed.trade_date,listed.market,listed.code)=(provisional.trade_date,provisional.market,provisional.code)
+            )
+        ), reviewed_actions as materialized (
+            select actions.* from candidate_actions actions where not exists (
+                select from reviewed_receipt_conflicts conflict where conflict.trade_date=actions.trade_date
+            )
+            union
+            -- Use the canonical venue to block an unresolved ordinary code even when the receipt named the wrong market.
+            select event.trade_date,venue.market,event.code,'invalid'::text
+            from reviewed_rows event join reviewed_receipt_conflicts using (trade_date)
+            cross join (values ('SHSE'),('SZSE')) venue(market)
+            where event.kind='action' and {_ordinary_a_share_sql('venue.market','event.code')}
+        )
+    """
+
+
+def _native_bar_scope_unavailable_sql(alias: str) -> str:
+    trade_day = f"{alias}.trade_date"
+    return f"""
+        exists (
+            select from ref.concept_stock_membership member
+            left join ref.stock stock on (stock.market,stock.code)=(member.stock_market,member.stock_code)
+            left join reviewed_actions review
+              on (review.trade_date,review.market,review.code)=({trade_day},member.stock_market,member.stock_code)
+            where member.concept_id = {alias}.concept_id
+              and member.valid_from <= {trade_day}
+              and (member.valid_to is null or member.valid_to >= {trade_day})
+              and (not ({_ordinary_membership_sql('member')}) or not ({_dated_member_sql('stock','review',trade_day)}))
+        )
+    """
 
 
 def _catalog_market_scope(alias: str) -> str:
@@ -69,13 +204,16 @@ def _concept_market_scope(concept_id: str) -> str:
     )
 
 
-def _membership_exists(concept_id: str, trade_day: str = "", *, outside: bool = False) -> str:
+def _membership_exists(
+    concept_id: str, trade_day: str = "", *, outside: bool = False,
+    scope: Callable[[str], str] = _stock_membership_scope,
+) -> str:
     date_scope = (
         f"and effective_membership.valid_from <= {trade_day} "
         f"and (effective_membership.valid_to is null or effective_membership.valid_to >= {trade_day})"
         if trade_day else ""
     )
-    condition = _stock_membership_scope("effective_membership")
+    condition = scope("effective_membership")
     return (
         "exists (select 1 from ref.concept_stock_membership effective_membership "
         f"where effective_membership.concept_id = {concept_id} "
@@ -83,23 +221,28 @@ def _membership_exists(concept_id: str, trade_day: str = "", *, outside: bool = 
     )
 
 
-def _observed_concept_scope(concept_id: str, trade_day: str = "", *, require_in_scope: bool = False) -> str:
-    inside = _membership_exists(concept_id, trade_day)
+def _observed_concept_scope(
+    concept_id: str, trade_day: str = "", *, require_in_scope: bool = False,
+    scope: Callable[[str], str] = _stock_membership_scope,
+) -> str:
+    inside = _membership_exists(concept_id, trade_day, scope=scope)
     if require_in_scope:
         return inside
-    outside = _membership_exists(concept_id, trade_day, outside=True)
+    outside = _membership_exists(concept_id, trade_day, outside=True, scope=scope)
     return f"({inside} or not {outside})"
 
 
-def _daily_concept_scope(alias: str, pit_mode: PITMode) -> str:
+def _daily_concept_scope(
+    alias: str, pit_mode: PITMode, *, scope: Callable[[str], str] = _stock_membership_scope,
+) -> str:
     concept_id = f"{alias}.concept_id"
     effective_date = _uses_effective_date(pit_mode)
     conditions = [
         _concept_market_scope(concept_id),
-        _observed_concept_scope(concept_id, f"{alias}.trade_date", require_in_scope=effective_date),
+        _observed_concept_scope(concept_id, f"{alias}.trade_date", require_in_scope=effective_date, scope=scope),
     ]
     if not effective_date:
-        conditions.append(_observed_concept_scope(concept_id))
+        conditions.append(_observed_concept_scope(concept_id, scope=scope))
     return " and ".join(conditions)
 
 
@@ -218,8 +361,8 @@ def _snapshot_catalog_rows(concept_ids: list[str], trade_date: str) -> int | Non
         from ref.concept catalog cross join target
         where catalog.concept_id <> '000000'
           and {_catalog_market_scope('catalog')}
-          and {_observed_concept_scope('catalog.concept_id')}
-          and {_observed_concept_scope('catalog.concept_id', 'target.trade_date')}
+          and {_observed_concept_scope('catalog.concept_id', scope=_candidate_membership_sql)}
+          and {_observed_concept_scope('catalog.concept_id', 'target.trade_date', scope=_candidate_membership_sql)}
         """,
         (trade_date,),
     )
@@ -235,7 +378,7 @@ def _snapshot_effective_membership_rows(concept_ids: list[str], trade_date: str)
         from ref.concept_stock_membership membership
         where membership.valid_from <= %s::date
           and (membership.valid_to is null or membership.valid_to >= %s::date)
-          and {_stock_membership_scope('membership')}
+          and {_candidate_membership_sql('membership')}
           and {_concept_market_scope('membership.concept_id')}
         """,
         (trade_date, trade_date),
@@ -304,7 +447,7 @@ def get_daily_bars_research(
 ) -> ConceptDailyBarsEnvelope:
     _validate_date_range(trade_date, start_date, end_date)
     version = require_market_data_version(data_version)
-    clauses = [_daily_concept_scope("daily", pit_mode)]
+    clauses = [_daily_concept_scope("daily", pit_mode, scope=_candidate_membership_sql)]
     params: list[object] = []
     if concept_ids:
         clauses.append("daily.concept_id = any(%s)")
@@ -318,15 +461,20 @@ def get_daily_bars_research(
     if end_date:
         clauses.append("daily.trade_date <= %s::date")
         params.append(end_date)
-    outside_scope = _membership_exists("daily.concept_id", "daily.trade_date", outside=True)
     where_sql = f"where {' and '.join(clauses)}"
+    scope_sql = f"""
+        with scoped as (
+            select daily.* from fact.concept_daily_1d daily {where_sql}
+        ), {_reviewed_stock_actions_sql()}
+    """
+    outside_scope = _native_bar_scope_unavailable_sql("daily")
     count_frame = query_dataframe(
         f"""
+        {scope_sql}
         select count(*) as total_rows,
                count(*) filter (where open is null or high is null or low is null or close is null) as missing_ohlc,
                count(*) filter (where {outside_scope}) as outside_scope_bars
-        from fact.concept_daily_1d daily
-        {where_sql}
+        from scoped daily
         """,
         tuple(params),
     )
@@ -336,16 +484,15 @@ def get_daily_bars_research(
     )
     frame = query_dataframe(
         f"""
-        with scoped as materialized (
+        {scope_sql}, page as materialized (
             select daily.*, {outside_scope} as outside_scope
-            from fact.concept_daily_1d daily
-            {where_sql}
+            from scoped daily
             order by daily.concept_id, daily.trade_date
             limit %s offset %s
         )
         select scoped.concept_id, coalesce(concept.name, '') as concept_name,
                scoped.trade_date::text as trade_date, {quote_fields}
-        from scoped
+        from page scoped
         left join ref.concept concept on concept.concept_id = scoped.concept_id
         order by scoped.concept_id, scoped.trade_date
         """,
@@ -386,7 +533,7 @@ def get_daily_bars_research(
             sources={"fact.concept_daily_1d", "ref.concept", "ref.concept_stock_membership"},
             source_semantics={
                 "ohlc": "stored fact values only; pct_chg is never used to synthesize OHLC",
-                "market_scope": "native concept bars are withheld for known out-of-scope membership",
+                "market_scope": "native concept bars are withheld for non-ordinary or unresolved members",
                 **({"concept_universe": "valid_from <= trade_date and (valid_to is null or trade_date <= valid_to)"} if _uses_effective_date(pit_mode) else {}),
             },
             pit_mode=pit_mode,
@@ -563,6 +710,68 @@ def _research_range_clauses(concept_id: str | list[str], trade_date: str, start_
     return clauses, params
 
 
+def _finance_membership_join(pit_mode: PITMode, pit_columns: bool) -> str:
+    pit_visible = "true" if _uses_effective_date(pit_mode) else """
+        member.knowledge_time_status = 'known'
+        and member.knowledge_time < ((scoped.trade_date + interval '1 day') at time zone 'Asia/Shanghai')
+    """ if pit_columns else "false"
+    return f"""
+        left join lateral (
+            select member.stock_market, member.stock_code,
+                   {_ordinary_membership_sql('member')} as ordinary,
+                   coalesce(bool_or({pit_visible}), false) as pit_visible
+            from ref.concept_stock_membership member
+            where member.concept_id = scoped.concept_id
+              and member.valid_from <= scoped.trade_date
+              and (member.valid_to is null or member.valid_to >= scoped.trade_date)
+              and {_candidate_membership_sql('member')}
+            group by member.stock_market, member.stock_code
+        ) membership on true
+    """
+
+
+_FINANCE_MEMBERSHIP_FIELDS = f"""
+    membership.pit_visible,
+    membership.ordinary and {_dated_member_sql('stock_ref','review','scoped.trade_date')} as stock_eligible,
+    membership.ordinary is false or review.action is not distinct from 'invalid' or (
+        membership.ordinary is true and review.action is null
+        and (stock_ref.identity_status is distinct from 'authoritative' or stock_ref.listed_date is null)
+    ) as identity_unresolved,
+    suspension.confirmed as is_suspended,
+    stock_daily.is_suspended is true and not suspension.confirmed as suspension_unresolved
+"""
+
+
+_FINANCE_DATED_JOINS = """
+    left join ref.stock stock_ref
+      on membership.ordinary and (stock_ref.market,stock_ref.code)=(membership.stock_market,membership.stock_code)
+    left join reviewed_actions review on membership.ordinary
+     and (review.trade_date,review.market,review.code)=(scoped.trade_date,membership.stock_market,membership.stock_code)
+    left join lateral (
+        select exists (
+            select from fact.stock_suspension_history halt
+            where (halt.market,halt.code)=(membership.stock_market,membership.stock_code)
+              and halt.status='suspended'
+              and scoped.trade_date between halt.suspend_start_date and halt.suspend_end_date
+        ) as confirmed
+    ) suspension on true
+"""
+
+
+_FINANCE_SCOPE_MARKER_SQL = """
+    exists (
+        select from pg_catalog.pg_constraint marker
+        join pg_catalog.pg_class relation on relation.oid = marker.conrelid
+        join pg_catalog.pg_namespace schema on schema.oid = relation.relnamespace
+        join pg_catalog.pg_attribute scope_column on scope_column.attrelid = relation.oid
+            and scope_column.attnum = any(marker.conkey)
+        where schema.nspname = 'audit' and relation.relname = 'stock_daily_financial_review'
+          and marker.conname = 'stock_daily_financial_scope_v2' and marker.contype = 'c'
+          and scope_column.attname = 'market_scope' and not scope_column.attisdropped
+    )
+"""
+
+
 def _finance_review_sql(trade_date: str, start_date: str, end_date: str) -> str:
     could_include_reviewed_day = (
         (not trade_date or date.fromisoformat(trade_date) == FORMAL_FINANCE_DAY)
@@ -598,7 +807,10 @@ def _finance_review_sql(trade_date: str, start_date: str, end_date: str) -> str:
             ) as available
         """)
         if not availability.empty and bool(availability.iloc[0]["available"]):
-            readable = f"audit.stock_daily_financial_readable(date '{FORMAL_FINANCE_DAY}')"
+            readable = (
+                f"case when {_FINANCE_SCOPE_MARKER_SQL} then "
+                f"audit.stock_daily_financial_readable(date '{FORMAL_FINANCE_DAY}') else false end"
+            )
     return f"""finance_review as materialized (
         select coalesce({readable}, false) as readable
         where exists (select from scoped where trade_date = date '{FORMAL_FINANCE_DAY}')
@@ -628,19 +840,11 @@ def get_daily_stats_research(
     _validate_date_range(trade_date, start_date, end_date)
     version = require_market_data_version(data_version)
     pit_columns = _pit_columns_available()
-    pit_visible = (
-        "membership.stock_code is not null"
-        if _uses_effective_date(pit_mode)
-        else
-        "membership.knowledge_time_status = 'known' "
-        "and membership.knowledge_time is not null "
-        "and membership.knowledge_time < ((scoped.trade_date + interval '1 day') at time zone 'Asia/Shanghai')"
-        if pit_columns
-        else "false"
-    )
     clauses, params = _research_range_clauses(concept_id, trade_date, start_date, end_date)
     where_sql = f"where {' and '.join(clauses)}" if clauses else ""
-    outside_scope = _membership_exists("concept_daily.concept_id", "concept_daily.trade_date", outside=True)
+    outside_scope = _membership_exists(
+        "concept_daily.concept_id", "concept_daily.trade_date", outside=True, scope=_ordinary_membership_sql,
+    )
     frame = query_dataframe(
         f"""
         with spine as (
@@ -648,48 +852,42 @@ def get_daily_stats_research(
                    case when not ({outside_scope}) then concept_daily.amount end as turnover_amount,
                    {outside_scope} as outside_scope
             from fact.concept_daily_1d concept_daily
-            where {_daily_concept_scope('concept_daily', pit_mode)}
+            where {_daily_concept_scope('concept_daily', pit_mode, scope=_candidate_membership_sql)}
         ), scoped as (
             select * from spine {where_sql}
-        ), {_finance_review_sql(trade_date, start_date, end_date)}, member_facts as (
+        ), {_finance_review_sql(trade_date, start_date, end_date)}, {_reviewed_stock_actions_sql()}, member_facts as (
             select scoped.concept_id, scoped.trade_date, scoped.turnover_amount, scoped.outside_scope,
-                   membership.stock_market, membership.stock_code,
-                   ({pit_visible}) as pit_visible,
-                   stock_ref.code is not null
-                     and stock_ref.listed_date <= scoped.trade_date
-                     and (stock_ref.delisted_date is null or stock_ref.delisted_date >= scoped.trade_date)
-                     as stock_eligible,
-                    stock_daily.close, stock_daily.is_suspended,
-                    price_band.upper_limit, price_band.lower_limit, price_band.price_band_status,
+                   membership.stock_code, {_FINANCE_MEMBERSHIP_FIELDS},
+                   stock_daily.close, price_band.upper_limit, price_band.lower_limit, price_band.price_band_status,
                    money_flow.net_inflow
             from scoped
-            left join ref.concept_stock_membership membership
-              on membership.concept_id = scoped.concept_id
-             and {_stock_membership_scope('membership')}
-             and membership.valid_from <= scoped.trade_date
-             and (membership.valid_to is null or membership.valid_to >= scoped.trade_date)
+            {_finance_membership_join(pit_mode, pit_columns)}
             left join fact.stock_daily_1d stock_daily
-              on stock_daily.market = membership.stock_market and stock_daily.code = membership.stock_code
+              on membership.ordinary and stock_daily.market = membership.stock_market and stock_daily.code = membership.stock_code
              and stock_daily.trade_date = scoped.trade_date
-            left join ref.stock stock_ref
-              on stock_ref.market = membership.stock_market and stock_ref.code = membership.stock_code
+            {_FINANCE_DATED_JOINS}
             left join fact.stock_price_band_daily price_band
-              on price_band.market = membership.stock_market and price_band.code = membership.stock_code
+              on membership.ordinary and price_band.market = membership.stock_market and price_band.code = membership.stock_code
              and price_band.trade_date = scoped.trade_date
             left join fact.stock_money_flow_daily money_flow
-              on money_flow.market = membership.stock_market and money_flow.code = membership.stock_code
+              on membership.ordinary and money_flow.market = membership.stock_market and money_flow.code = membership.stock_code
              and money_flow.trade_date = scoped.trade_date
              and {_finance_fact_allowed('scoped.trade_date')}
         ), aggregated as materialized (
-            select concept_id, trade_date, max(turnover_amount) as turnover_amount, bool_or(outside_scope) as outside_scope,
+            select concept_id, trade_date,
+                   case when not bool_or(identity_unresolved or (stock_code is not null and not stock_eligible))
+                        then max(turnover_amount) end as turnover_amount,
+                   bool_or(outside_scope or identity_unresolved or (stock_code is not null and not stock_eligible)) as outside_scope,
+                   count(*) filter (where identity_unresolved) as unresolved_identity_count,
+                   count(*) filter (where pit_visible and stock_eligible and suspension_unresolved) as unresolved_suspension_count,
                    count(stock_code) filter (where pit_visible and stock_eligible)::int as member_count,
                    count(*) filter (
-                       where pit_visible and stock_eligible and not coalesce(is_suspended, false)
+                       where pit_visible and stock_eligible and not is_suspended and not suspension_unresolved
                          and close is not null and upper_limit is not null
                          and abs(close - upper_limit) <= 0.001
                    )::int as limit_up_count,
                    sum(net_inflow) filter (
-                       where pit_visible and stock_eligible and not coalesce(is_suspended, false)
+                       where pit_visible and stock_eligible and not is_suspended and not suspension_unresolved
                    ) as main_net_inflow_amount,
                     count(*) filter (
                         where stock_code is not null and pit_visible and stock_eligible
@@ -700,7 +898,7 @@ def get_daily_stats_research(
                     )::int as missing_price_band_count,
                    count(*) filter (
                        where stock_code is not null and pit_visible and stock_eligible
-                         and not coalesce(is_suspended, false) and net_inflow is null
+                         and not is_suspended and (net_inflow is null or suspension_unresolved)
                    )::int as missing_money_flow_count,
                    count(*) filter (
                        where stock_code is not null and stock_eligible and not pit_visible
@@ -710,6 +908,9 @@ def get_daily_stats_research(
         ), summary as (
             select count(*) as summary_total_rows,
                    count(*) filter (where outside_scope) as summary_outside_scope_bars,
+                   coalesce(sum(unresolved_identity_count), 0)::bigint as summary_unresolved_identity_count,
+                   coalesce(sum(unresolved_suspension_count), 0)::bigint as summary_unresolved_suspension_count,
+                   (select count(*) from reviewed_receipt_conflicts) as summary_review_conflict_count,
                    coalesce(sum(missing_price_band_count), 0)::bigint as summary_missing_price_band_count,
                    coalesce(sum(missing_money_flow_count), 0)::bigint as summary_missing_money_flow_count,
                    coalesce(sum(unknown_knowledge_count), 0)::bigint as summary_unknown_knowledge_count,
@@ -749,6 +950,15 @@ def get_daily_stats_research(
     outside_scope_bars = int(summary.get("outside_scope_bars", 0))
     if outside_scope_bars:
         issues.append(f"{OUTSIDE_SCOPE_BARS}:{outside_scope_bars}")
+    unresolved_identity = int(summary.get("unresolved_identity_count", 0))
+    if unresolved_identity:
+        issues.append(f"{FINANCE_MEMBER_IDENTITY_UNRESOLVED}:{unresolved_identity}")
+    review_conflict = int(summary.get("review_conflict_count", 0))
+    if review_conflict:
+        issues.append(f"{DATED_MEMBERSHIP_REVIEW_CONFLICT}:{review_conflict}")
+    unresolved_suspension = int(summary.get("unresolved_suspension_count", 0))
+    if unresolved_suspension:
+        issues.append(f"{FINANCE_SUSPENSION_UNRESOLVED}:{unresolved_suspension}")
     if unknown_knowledge:
         issues.append(f"CONCEPT_MEMBERSHIP_KNOWLEDGE_TIME_UNKNOWN:{unknown_knowledge}")
     if no_visible_members:
@@ -771,12 +981,13 @@ def get_daily_stats_research(
                 "ref.stock",
                 "schema.ref.concept_stock_membership.pit",
                 "fact.stock_daily_1d",
+                "fact.stock_suspension_history",
                 "fact.stock_price_band_daily",
                 "fact.stock_money_flow_daily",
             },
             source_semantics={
-                "main_net_inflow_amount": "sum of non-suspended member stock fact values in CNY",
-                "turnover_amount": "stored concept daily amount in CNY, withheld for known out-of-scope membership",
+                "main_net_inflow_amount": "CNY; sum of non-suspended ordinary A-share member stock facts",
+                "turnover_amount": "stored concept daily amount in CNY, withheld for non-ordinary or unresolved members",
                 "limit_up_count": "member close equals stored upper_limit within 0.001; no synthetic limit price",
                 "price_band_coverage": "both source-native limits, or explicit source-evidenced no_price_limit; one-sided, zero, and unknown states remain incomplete",
             },
@@ -794,65 +1005,47 @@ def get_money_flow_research(
     pit_columns = _pit_columns_available()
     clauses, params = _research_range_clauses(concept_id, trade_date, start_date, end_date)
     where_sql = f"where {' and '.join(clauses)}" if clauses else ""
-    pit_visible = (
-        "membership.stock_code is not null"
-        if _uses_effective_date(pit_mode)
-        else
-        "membership.knowledge_time_status = 'known' "
-        "and membership.knowledge_time is not null "
-        "and membership.knowledge_time < ((scoped.trade_date + interval '1 day') at time zone 'Asia/Shanghai')"
-        if pit_columns
-        else "false"
-    )
     frame = query_dataframe(
         f"""
         with spine as (
             select concept_daily.concept_id, concept_daily.trade_date
             from fact.concept_daily_1d concept_daily
-            where {_daily_concept_scope('concept_daily', pit_mode)}
+            where {_daily_concept_scope('concept_daily', pit_mode, scope=_candidate_membership_sql)}
         ), scoped as (
             select * from spine {where_sql}
-        ), {_finance_review_sql(trade_date, start_date, end_date)}, member_flows as (
-            select scoped.concept_id, scoped.trade_date, membership.stock_code, ({pit_visible}) as pit_visible,
-                   stock_ref.code is not null
-                     and stock_ref.listed_date <= scoped.trade_date
-                     and (stock_ref.delisted_date is null or stock_ref.delisted_date >= scoped.trade_date)
-                     as stock_eligible,
-                   stock_daily.is_suspended,
+        ), {_finance_review_sql(trade_date, start_date, end_date)}, {_reviewed_stock_actions_sql()}, member_flows as (
+            select scoped.concept_id, scoped.trade_date, membership.stock_code, {_FINANCE_MEMBERSHIP_FIELDS},
                    flow.main_inflow, flow.main_outflow, flow.net_inflow
             from scoped
-            left join ref.concept_stock_membership membership
-              on membership.concept_id = scoped.concept_id
-             and {_stock_membership_scope('membership')}
-             and membership.valid_from <= scoped.trade_date
-             and (membership.valid_to is null or membership.valid_to >= scoped.trade_date)
+            {_finance_membership_join(pit_mode, pit_columns)}
             left join fact.stock_money_flow_daily flow
-              on flow.market = membership.stock_market and flow.code = membership.stock_code
+              on membership.ordinary and flow.market = membership.stock_market and flow.code = membership.stock_code
              and flow.trade_date = scoped.trade_date
              and {_finance_fact_allowed('scoped.trade_date')}
             left join fact.stock_daily_1d stock_daily
-              on stock_daily.market = membership.stock_market and stock_daily.code = membership.stock_code
+              on membership.ordinary and stock_daily.market = membership.stock_market and stock_daily.code = membership.stock_code
              and stock_daily.trade_date = scoped.trade_date
-            left join ref.stock stock_ref
-              on stock_ref.market = membership.stock_market and stock_ref.code = membership.stock_code
+            {_FINANCE_DATED_JOINS}
         ), aggregated as materialized (
             select concept_id, trade_date,
+                   count(*) filter (where identity_unresolved) as unresolved_identity_count,
+                   count(*) filter (where pit_visible and stock_eligible and suspension_unresolved) as unresolved_suspension_count,
                    sum(main_inflow) filter (
-                       where pit_visible and stock_eligible and not coalesce(is_suspended, false)
+                       where pit_visible and stock_eligible and not is_suspended and not suspension_unresolved
                    ) as inflow,
                    sum(main_outflow) filter (
-                       where pit_visible and stock_eligible and not coalesce(is_suspended, false)
+                       where pit_visible and stock_eligible and not is_suspended and not suspension_unresolved
                    ) as outflow,
                    sum(net_inflow) filter (
-                       where pit_visible and stock_eligible and not coalesce(is_suspended, false)
+                       where pit_visible and stock_eligible and not is_suspended and not suspension_unresolved
                    ) as net_inflow,
                    count(*) filter (
                        where stock_code is not null and pit_visible and stock_eligible
-                         and not coalesce(is_suspended, false)
+                         and not is_suspended
                    )::int as visible_member_count,
                    count(*) filter (
                        where stock_code is not null and pit_visible and stock_eligible
-                         and not coalesce(is_suspended, false) and net_inflow is null
+                         and not is_suspended and (net_inflow is null or suspension_unresolved)
                    )::int as missing_flow_count,
                    count(*) filter (
                        where stock_code is not null and stock_eligible and not pit_visible
@@ -862,6 +1055,9 @@ def get_money_flow_research(
         ), summary as (
             select count(*) as summary_total_rows,
                    coalesce(sum(missing_flow_count), 0)::bigint as summary_missing_flow_count,
+                   coalesce(sum(unresolved_identity_count), 0)::bigint as summary_unresolved_identity_count,
+                   coalesce(sum(unresolved_suspension_count), 0)::bigint as summary_unresolved_suspension_count,
+                   (select count(*) from reviewed_receipt_conflicts) as summary_review_conflict_count,
                    coalesce(sum(unknown_knowledge_count), 0)::bigint as summary_unknown_knowledge_count,
                    count(*) filter (where visible_member_count = 0)::bigint as summary_no_visible_member_count,
                    coalesce((select not readable from finance_review), false) as summary_finance_review_missing
@@ -892,6 +1088,15 @@ def get_money_flow_research(
         issues.append(f"CONCEPT_MONEY_FLOW_INCOMPLETE:{missing_flow}")
     if summary.get("finance_review_missing"):
         issues.append(FORMAL_FINANCE_REVIEW_UNAVAILABLE)
+    unresolved_identity = int(summary.get("unresolved_identity_count", 0))
+    if unresolved_identity:
+        issues.append(f"{FINANCE_MEMBER_IDENTITY_UNRESOLVED}:{unresolved_identity}")
+    review_conflict = int(summary.get("review_conflict_count", 0))
+    if review_conflict:
+        issues.append(f"{DATED_MEMBERSHIP_REVIEW_CONFLICT}:{review_conflict}")
+    unresolved_suspension = int(summary.get("unresolved_suspension_count", 0))
+    if unresolved_suspension:
+        issues.append(f"{FINANCE_SUSPENSION_UNRESOLVED}:{unresolved_suspension}")
     if unknown_knowledge:
         issues.append(f"CONCEPT_MEMBERSHIP_KNOWLEDGE_TIME_UNKNOWN:{unknown_knowledge}")
     if no_visible_members:
@@ -916,12 +1121,13 @@ def get_money_flow_research(
                 "ref.stock",
                 "schema.ref.concept_stock_membership.pit",
                 "fact.stock_daily_1d",
+                "fact.stock_suspension_history",
                 "fact.stock_money_flow_daily",
             },
             source_semantics={
                 "inflow": "CNY",
                 "outflow": "CNY",
-                "net_inflow": "CNY; stored member stock facts only; suspended members excluded",
+                "net_inflow": "CNY; sum of non-suspended ordinary A-share member stock facts",
             },
             pit_mode=pit_mode,
         ),

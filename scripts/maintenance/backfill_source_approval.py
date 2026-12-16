@@ -20,7 +20,9 @@ from backfill_contracts import (
     MARKET_SCOPE,
     MAX_FILE_INPUT_BYTES,
     MONEY_FLOW_FIELDS,
+    STOCK_MARKETS,
     active_stock_universe,
+    file_stock_markets,
     require_non_tushare_source_package,
     stock_universe_digest,
     unique_json_keys,
@@ -178,10 +180,9 @@ def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -
         if (not _has_fields(definition, {"definition", "unit"}) or definition["unit"] != unit
                 or not _text(definition["definition"])):
             raise ValueError(f"missing definition or incorrect normalized unit: {stage}.{field}")
-    rows = entry["rows"]
-    markets = {row["code"]: row["market"] for row in rows}
-    if (len(markets) != len(rows) or stock_universe_digest(markets) != universe_pin
-            or set(markets.values()) != set(MARKET_SCOPE.split(","))):
+    markets = file_stock_markets(entry["rows"], APPROVED_DAY, stage)
+    if (stock_universe_digest(markets) != universe_pin
+            or set(markets.values()) != set(STOCK_MARKETS)):
         raise ValueError(f"source approval stock universe disagrees with dated input: {stage}")
     objects = review["raw_objects"]
     if not isinstance(objects, list):

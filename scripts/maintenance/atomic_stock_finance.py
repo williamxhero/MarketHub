@@ -10,7 +10,8 @@ from psycopg import sql
 import backfill_stock_market_indicators as indicators
 import backfill_stock_money_flow as money_flow
 from backfill_contracts import (
-    EXCLUDE_BEIJING_SQL,
+    HISTORICAL_STOCK_FILTER,
+    MARKET_SCOPE,
     active_stock_universe,
     backfill_file_rows,
     require_complete_rows,
@@ -23,7 +24,8 @@ FINANCIAL_REVIEW_FIELDS = (
     "batch_identity_sha256", "source_approval_sha256", "input_sha256", "stock_universe_sha256",
     "fact_rehearsal_sha256", "quote_values_sha256", "money_flow_sha256", "market_indicators_sha256",
 )
-REVIEW_COLUMNS = sql.SQL(", ").join(map(sql.Identifier, FINANCIAL_REVIEW_FIELDS))
+_SCOPED_RECEIPT_FIELDS = ("market_scope", *FINANCIAL_REVIEW_FIELDS)
+REVIEW_COLUMNS = sql.SQL(", ").join(map(sql.Identifier, _SCOPED_RECEIPT_FIELDS))
 FINANCIAL_FIELDS = {
     "money_flow": money_flow.REQUIRED_FIELDS,
     "market_indicators": indicators.REQUIRED_BASIC_FIELDS + indicators.REQUIRED_VALUATION_FIELDS
@@ -33,26 +35,39 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def _read_receipt(cursor, *, required: bool) -> dict[str, str] | None:
-    installed = cursor.execute(
-        "select to_regclass('audit.stock_daily_financial_review') is not null as installed"
-    ).fetchone()["installed"]
-    if not installed:
+    state = cursor.execute("""
+        select to_regclass('audit.stock_daily_financial_review') is not null as installed,
+               exists (select 1 from pg_catalog.pg_attribute
+                       where attrelid=to_regclass('audit.stock_daily_financial_review')
+                         and attname='market_scope' and attnum > 0 and not attisdropped) as scoped
+    """).fetchone()
+    if not state["installed"]:
         if required:
             raise RuntimeError("stock financial writes need the atomic review schema")
         return None
-    return cursor.execute(sql.SQL("""
+    if not state["scoped"]:
+        raise RuntimeError("financial review schema has no ordinary A-share scope")
+    receipt = cursor.execute(sql.SQL("""
         select {} from audit.stock_daily_financial_review where trade_date = %s::date
     """).format(REVIEW_COLUMNS), (APPROVED_DAY,)).fetchone()
+    if receipt is not None and receipt["market_scope"] != MARKET_SCOPE:
+        raise RuntimeError("the date already has a financial review outside the current ordinary A-share scope")
+    return receipt
 
 
 def _quote_proof(cursor, markets: dict[str, str]) -> dict[str, str]:
+    approved = require_approved_stock_quote(cursor)
+    return {"stock_universe_sha256": stock_universe_digest(markets),
+            **{key: approved[key] for key in ("fact_rehearsal_sha256", "quote_values_sha256")}}
+
+
+def _require_financial_read_identity(cursor) -> None:
     proof = cursor.execute("""
-        select fact_rehearsal_sha256, audit.stock_daily_recovery_value_sha256(trade_date) as quote_values_sha256
-        from audit.stock_daily_recovery_scope where trade_date = %s::date
-    """, (APPROVED_DAY,)).fetchone()
-    if not proof or not all(isinstance(value, str) and SHA256.fullmatch(value) for value in proof.values()):
-        raise RuntimeError("formal stock finance backfill needs committed dated quote coverage")
-    return {"stock_universe_sha256": stock_universe_digest(markets), **proof}
+        select exists (select 1 from audit.stock_daily_financial_read_identity where trade_date=%s::date)
+               and audit.stock_daily_financial_readable(%s::date) as readable
+    """, (APPROVED_DAY, APPROVED_DAY)).fetchone()
+    if proof is None or proof["readable"] is not True:
+        raise RuntimeError("committed stock financial read identity is missing or differs from the approved facts")
 
 
 def _read_financial_digests(cursor, markets: dict[str, str], days: dict | None = None) -> dict[str, str]:
@@ -64,7 +79,7 @@ def _read_financial_digests(cursor, markets: dict[str, str], days: dict | None =
             where trade_date = %s::date and {}
             order by market collate "C", code collate "C"
         """).format(sql.SQL(", ").join(map(sql.Identifier, fields)), sql.Identifier("fact", f"stock_{stage}_daily"),
-                    sql.SQL(EXCLUDE_BEIJING_SQL)), (APPROVED_DAY,)).fetchall()
+                    sql.SQL(HISTORICAL_STOCK_FILTER)), (APPROVED_DAY,)).fetchall()
         if len(rows) != len(expected_keys) or {(row["market"], row["code"]) for row in rows} != expected_keys:
             raise RuntimeError(f"stock financial rows differ from the approved universe: {stage}")
         expected_rows = None
@@ -97,6 +112,7 @@ def read_current_finance_review(cursor) -> dict[str, str] | None:
     current = {**_quote_proof(cursor, markets), **_read_financial_digests(cursor, markets)}
     if any(receipt[field] != value for field, value in current.items()):
         raise RuntimeError("committed stock financial review no longer matches the database")
+    _require_financial_read_identity(cursor)
     return receipt
 
 
@@ -163,15 +179,10 @@ def apply_approved_finance(
         lock table fact.stock_money_flow_daily, fact.stock_market_indicators_daily in share row exclusive mode
     """)
     if stored is not None:
-        current = {**identity, **quote, **_read_financial_digests(cursor, markets, days)}
+        current = {"market_scope": MARKET_SCOPE, **identity, **quote, **_read_financial_digests(cursor, markets, days)}
         if stored != current:
             raise RuntimeError("committed stock financial review no longer matches the database")
-        identity_status = cursor.execute("""
-            select audit.stock_daily_financial_readable(trade_date) as readable
-            from audit.stock_daily_financial_read_identity where trade_date = %s::date
-        """, (APPROVED_DAY,)).fetchone()
-        if identity_status is not None and not identity_status["readable"]:
-            raise RuntimeError("committed stock financial read identity no longer matches the database")
+        _require_financial_read_identity(cursor)
         return stored
 
     funds, funding_source = backfill_file_rows(days, APPROVED_DAY, "money_flow", markets)
@@ -181,17 +192,13 @@ def apply_approved_finance(
                            funded_file=(funds, funding_source), cursor=cursor)
     if require_approved_stock_quote(cursor) != approved_quote:
         raise RuntimeError("approved dated quote publication review changed during stock financial recovery")
-    receipt = {**identity, **quote, **_read_financial_digests(cursor, markets, days)}
+    receipt = {"market_scope": MARKET_SCOPE, **identity, **quote, **_read_financial_digests(cursor, markets, days)}
     saved = cursor.execute(sql.SQL("""
         insert into audit.stock_daily_financial_review (trade_date, {}) values (%s::date, {}) returning {}
-    """).format(REVIEW_COLUMNS, sql.SQL(", ").join(sql.Placeholder() for _ in FINANCIAL_REVIEW_FIELDS), REVIEW_COLUMNS),
-        (APPROVED_DAY, *(receipt[field] for field in FINANCIAL_REVIEW_FIELDS)),
+    """).format(REVIEW_COLUMNS, sql.SQL(", ").join(sql.Placeholder() for _ in _SCOPED_RECEIPT_FIELDS), REVIEW_COLUMNS),
+        (APPROVED_DAY, *(receipt[field] for field in _SCOPED_RECEIPT_FIELDS)),
     ).fetchone()
     if saved != receipt:
         raise RuntimeError("stored stock financial review differs from its approved inputs")
-    proof = cursor.execute("""
-        select audit.stock_daily_financial_readable(%s::date) as readable
-    """, (APPROVED_DAY,)).fetchone()
-    if not proof["readable"]:
-        raise RuntimeError("stored stock financial read identity differs from the approved facts")
+    _require_financial_read_identity(cursor)
     return receipt
