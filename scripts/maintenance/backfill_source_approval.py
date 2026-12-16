@@ -112,6 +112,8 @@ STAGE_UNITS = {
         "dv_ttm": "percent",
     },
 }
+_SHARE_CLASS_ROLES = (("a", "float_share", "free_share"), ("b", None, None), ("h", None, None))
+_SHARE_COUNT_SUFFIXES = ("", "数", "数量")
 _SHARE_VALUE_FIELDS = {
     "totalshare": "total_share",
     "totalshares": "total_share",
@@ -129,22 +131,82 @@ _SHARE_VALUE_FIELDS = {
     "limitedshares": None,
     "restrictedshares": None,
     **{
+        name: float_role
+        for share_class, float_role, _ in _SHARE_CLASS_ROLES
+        for label in ("float", "circulating")
+        for noun in ("share", "shares")
+        for name in (f"{share_class}{label}{noun}", f"{label}{share_class}{noun}")
+    },
+    **dict.fromkeys(
+        name
+        for label in ("float", "circulating")
+        for noun in ("share", "shares")
+        for name in (f"total{label}{noun}", f"aggregate{label}{noun}", f"{label}{noun}total")
+    ),
+    **dict.fromkeys(
+        name
+        for share_class in ("b", "h")
+        for noun in ("share", "shares")
+        for name in (
+            f"{share_class}{noun}", f"listed{share_class}{noun}",
+            f"free{noun}{share_class}", f"{share_class}free{noun}",
+            f"{share_class}freefloat{noun}", f"freefloat{share_class}{noun}",
+        )
+    ),
+    **dict.fromkeys(
+        name
+        for stem in ("流通股", "流通股本", "流通股份")
+        for suffix in _SHARE_COUNT_SUFFIXES
+        for name in (
+            f"总{stem}{suffix}", f"{stem}总数", f"{stem}总数量",
+            f"{stem}{suffix}合计", f"{stem}合计{suffix}",
+            f"{stem}{suffix}总计", f"{stem}总计{suffix}",
+        )
+    ),
+    **dict.fromkeys(
+        stem + suffix
+        for share_class in ("b", "h")
+        for stem in (
+            f"{share_class}股", f"{share_class}股本", f"{share_class}股份",
+            f"{share_class}股流通",
+        )
+        for suffix in _SHARE_COUNT_SUFFIXES
+    ),
+    **{
+        name: role
+        for share_class, float_role, free_role in _SHARE_CLASS_ROLES
+        for qualifier, role in (
+            ("流通", float_role), ("无限售条件流通", float_role), ("上市流通", float_role),
+            ("自由流通", free_role),
+        )
+        for noun in ("股", "股本", "股份")
+        for suffix in _SHARE_COUNT_SUFFIXES
+        for name in (
+            f"{qualifier}{share_class}{noun}{suffix}", f"{share_class}股{qualifier}{noun}{suffix}",
+            f"{qualifier}{noun}({share_class}股){suffix}", f"{qualifier}{noun}{suffix}({share_class}股)",
+        )
+    },
+    **{
         stem + suffix: role
         for role, names in (
             ("total_share", ("总股本", "总股份")),
-            ("float_share", ("流通a股", "流通a股本", "流通股", "流通股本", "流通股份",
-                             "无限售条件流通a股", "无限售条件流通股", "无限售条件流通股份")),
-            ("free_share", ("自由流通a股", "自由流通a股本", "自由流通股", "自由流通股本", "自由流通股份")),
+            ("float_share", ("流通股", "流通股本", "流通股份", "无限售条件流通股", "无限售条件流通股份")),
+            ("free_share", ("自由流通股", "自由流通股本", "自由流通股份")),
             (None, ("限售a股", "限售a股本", "限售股", "限售股本", "限售股份", "有限售条件股份",
-                    "有限售条件流通a股", "有限售条件流通股", "有限售条件流通股份")),
+                    "有限售条件流通a股", "有限售条件流通股", "有限售条件流通股份",
+                    "港股流通股", "港股流通股本", "港股流通股份", "流通港股", "自由流通港股")),
         )
         for stem in names
-        for suffix in ("", "数", "数量")
+        for suffix in _SHARE_COUNT_SUFFIXES
     },
 }
-_SHARE_UNIT_LABEL = r"(?:单位:?)?(?:股|万股)"
+_MIXED_FLOAT_COUNT = re.compile(
+    r"流通股[本份]?(?:数量|数)?\([abh]股?(?:\+[abh]股?){1,2}\)(?:数量|数)?"
+)
+_SHARE_UNITS = r"(?:股|万股|shares?)"
+_SHARE_UNIT_LABEL = rf"(?:(?:单位|units?):?)?{_SHARE_UNITS}"
 _SHARE_UNIT_SUFFIX = re.compile(
-    rf"(?:\({_SHARE_UNIT_LABEL}\)|\[{_SHARE_UNIT_LABEL}\]|【{_SHARE_UNIT_LABEL}】|/(?:股|万股)|万股)$"
+    rf"(?:\({_SHARE_UNIT_LABEL}\)|\[{_SHARE_UNIT_LABEL}\]|【{_SHARE_UNIT_LABEL}】|/{_SHARE_UNITS}|万股)$"
 )
 
 
@@ -362,7 +424,7 @@ def _identity_key(column: str) -> str:
 
 def _require_share_value_field(column: str, field: str) -> None:
     key = _SHARE_UNIT_SUFFIX.sub("", _identity_key(unicodedata.normalize("NFKC", column)))
-    if key in _SHARE_VALUE_FIELDS and _SHARE_VALUE_FIELDS[key] != field:
+    if _MIXED_FLOAT_COUNT.fullmatch(key) or _SHARE_VALUE_FIELDS.get(key, field) != field:
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
 
 
