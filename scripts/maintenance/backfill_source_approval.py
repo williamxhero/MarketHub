@@ -386,13 +386,17 @@ def _unpack_original(payload: bytes) -> bytes:
     return data
 
 
-def _csv_content_sha256(payload: bytes) -> str:
-    canonical = payload.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    return sha256(canonical.rstrip(b"\n")).hexdigest()
+def _csv_data_sha256(records: list[dict[str, str]]) -> str:
+    # A sorted sequence of fixed-length digests preserves repeated rows.
+    row_digests = sorted(
+        sha256(json.dumps(sorted(row.values()), separators=(",", ":")).encode("ascii")).digest()
+        for row in records
+    )
+    return sha256(b"".join(row_digests)).hexdigest()
 
 
 def _read_original(
-    directory_fd: int, pin: str, size: int, spec: object, *, excluded_payloads: frozenset[str] = frozenset(),
+    directory_fd: int, pin: str, size: int, spec: object, *, excluded_csv_data: frozenset[str] = frozenset(),
 ) -> tuple[dict, object, tuple[str, ...] | None]:
     row_date_fields = {"format", "code_field", "date_field"}
     file_date_fields = {"format", "code_field", "date_pointer"}
@@ -413,9 +417,12 @@ def _read_original(
     else:
         raise ValueError(f"invalid stock backfill originals object schema: {pin}")
     payload = _unpack_original(_read_evidence(directory_fd, f"{pin}.raw", pin, MAX_FILE_INPUT_BYTES, size=size))
-    if excluded_payloads and _csv_content_sha256(payload) in excluded_payloads:
-        raise ValueError(f"supermind supplemental object duplicates a fixed original: {pin}")
-    document = _json(payload) if format_name == "json" else _read_csv_records(payload)
+    if format_name == "json":
+        document = _json(payload)
+    else:
+        document = _read_csv_records(payload)
+        if excluded_csv_data and _csv_data_sha256(document) in excluded_csv_data:
+            raise ValueError(f"supermind supplemental object duplicates a fixed original: {pin}")
     if date_pointer is not None:
         code_column = _identity_key(spec["code_field"])
         if not date_pointer or not _date_matches(
@@ -556,9 +563,11 @@ def _replay_supermind(directory_fd: int) -> tuple[list[dict[str, str]], frozense
     payload = result.get("csv")
     if type(payload) is not bytes or sha256(payload).hexdigest() != SUPERMIND_CALCULATION_SHA256:
         raise ValueError("supermind replay output bytes differ from the fixed calculation")
-    # Recognize the fixed CSVs across gzip wrappers and line-ending conversions.
-    excluded_payloads = frozenset(_csv_content_sha256(_unpack_original(data)) for data in raw.values())
-    return _read_csv_records(payload), excluded_payloads
+    # Compare CSV records without headings so renamed and reordered copies are also recognized.
+    excluded_csv_data = frozenset(
+        _csv_data_sha256(_read_csv_records(_unpack_original(data))) for data in raw.values()
+    )
+    return _read_csv_records(payload), excluded_csv_data
 
 
 def _verify_supermind(
@@ -598,10 +607,10 @@ def _verify_supermind(
             != TARGET_STOCK_UNIVERSE_SHA256):
         raise ValueError("supermind stock coverage mismatch")
 
-    replay, excluded_payloads = _replay_supermind(directory_fd)
+    replay, excluded_csv_data = _replay_supermind(directory_fd)
     originals = {
         raw_pin: _read_original(
-            directory_fd, raw_pin, approved[raw_pin], spec, excluded_payloads=excluded_payloads,
+            directory_fd, raw_pin, approved[raw_pin], spec, excluded_csv_data=excluded_csv_data,
         )
         for raw_pin, spec in schemas.items()
     }
