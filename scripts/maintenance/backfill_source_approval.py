@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import unicodedata
 from zlib import error as ZlibError
 
 from backfill_contracts import (
@@ -68,26 +69,22 @@ TRADE_MARKET_CODES = {
     "SZSE": {"069001002001", "069001002002", "069001002005"},
 }
 DATE_COLUMNS = {"tradedate", "tradingdate", "valuationdate", "quotedate", "交易日", "交易日期"}
+# Event dates may coexist with a trade date. Only their use as evidence is excluded.
 _DIVIDEND_EVENT_DATE_COLUMNS = {
     "noticedate", "plannoticedate", "announcementdate", "announcedate", "anndate",
-    "planannouncementdate", "dividendnoticedate", "dividendannouncementdate", "impanndate",
-    "implementationnoticedate",
+    "planannouncementdate", "impanndate", "implementationnoticedate", "implementationannouncementdate",
     "dividprenoticedate", "dividagmpumdate", "dividplanannouncedate",
-    "equityrecorddate", "dividendrecorddate", "recorddate", "bookclosuredate", "dividregistdate",
-    "exdividenddate", "exdivdate", "exdate", "exrightsdate", "exrightdate", "exrightsdividenddate",
-    "dividoperatedate", "aregdate", "adivdate", "dividenddate",
-    "paydate", "paymentdate", "dividendpaydate", "dividendpaymentdate", "dividendpayabledate",
-    "cashdividendpaymentdate", "payabledate", "dividpaydate", "divlistdate", "dividstockmarketdate",
-    "公告日", "公告日期", "预案公告日", "预案公告日期", "实施公告日", "实施公告日期",
-    "分红公告日", "分红公告日期", "权益分派公告日", "权益分派公告日期",
-    "分红实施公告日", "分红实施公告日期", "权益分派实施公告日", "权益分派实施公告日期",
-    "股权登记日", "股权登记日期", "权益登记日", "权益登记日期", "登记日", "登记日期",
-    "除权日", "除权日期", "除息日", "除息日期", "除权除息日", "除权除息日期",
-    "除权(息)日", "除权(息)日期", "除权（息）日", "除权（息）日期",
-    "派息日", "派息日期", "分红日", "分红日期", "红利发放日", "红利发放日期",
-    "现金红利发放日", "现金红利发放日期", "红利到账日", "红利到账日期",
-    "红股上市日", "红股上市日期",
+    "equityrecorddate", "recorddate", "bookclosuredate", "dividregistdate", "declarationdate",
+    "exdividend", "exdividenddate", "exdivdate", "exdate", "exrightsdate", "exrightdate",
+    "exrightsdividenddate", "dividoperatedate", "aregdate", "adivdate", "dividenddate",
+    "paydate", "paymentdate", "payabledate", "payoutdate", "dividpaydate", "divlistdate",
+    "dividstockmarketdate",
 }
+_DIVIDEND_EVENT_DATE_ZH = re.compile(
+    r"(?:现金分红|现金红利|现金股息|分红|股息|红利|权益分派)?"
+    r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除权|除息|除权除息|除权\(息\)|"
+    r"派息|分红|发放|支付|到账|红股上市)日期?"
+)
 _RQDATA_SECURITY_COLUMN = "orderbookid"
 _NATIVE_CODE_COLUMNS = {"valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN}
 CODE_COLUMNS = {
@@ -329,6 +326,17 @@ def _identity_key(column: str) -> str:
     return "".join(column.casefold().split()).replace("_", "").replace("-", "")
 
 
+def _is_dividend_event_date(column: str) -> bool:
+    # Keep punctuation folding local to event names, never alter the raw column locator.
+    key = _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
+    if key in _DIVIDEND_EVENT_DATE_COLUMNS or _DIVIDEND_EVENT_DATE_ZH.fullmatch(key):
+        return True
+    return any(
+        key.startswith(prefix) and key[len(prefix):] in _DIVIDEND_EVENT_DATE_COLUMNS
+        for prefix in ("dividend", "cashdividend", "div")
+    )
+
+
 def _is_security_record_column(column: str, value: object, declared: str, *, at_root: bool) -> bool:
     key = _identity_key(column)
     # A zero-valued root response code is API status, even when rows also use `code`.
@@ -447,12 +455,12 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
     format_name = spec.get("format")
     if (format_name in ("json", "csv") and columns == row_date_fields
             and _text(spec["date_field"]) and spec["code_field"] != spec["date_field"]):
-        if _identity_key(spec["date_field"]) in _DIVIDEND_EVENT_DATE_COLUMNS:
+        if _is_dividend_event_date(spec["date_field"]):
             raise ValueError("a dividend event date cannot supply the original stock backfill trade date")
         date_pointer = None
     elif format_name == "json" and columns == file_date_fields:
         date_pointer = _pointer_tokens(spec["date_pointer"])
-        if any(_identity_key(token) in _DIVIDEND_EVENT_DATE_COLUMNS for token in date_pointer):
+        if any(_is_dividend_event_date(token) for token in date_pointer):
             raise ValueError("a dividend event date cannot supply the original stock backfill trade date")
     else:
         raise ValueError(f"invalid stock backfill originals object schema: {pin}")
@@ -516,7 +524,7 @@ def _source_cell(
         elif key != file_date_column:
             continue
         identity_columns.add(column)
-    if field in identity_columns or _identity_key(field) in _DIVIDEND_EVENT_DATE_COLUMNS:
+    if field in identity_columns or _is_dividend_event_date(field):
         raise ValueError("stock backfill original identity cannot supply a financial field")
     number = _source_number(record.get(field))
     if number is None:
