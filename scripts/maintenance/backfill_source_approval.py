@@ -73,13 +73,15 @@ DATE_COLUMNS = {"tradedate", "tradingdate", "valuationdate", "quotedate", "交�
 _DIVIDEND_EVENT_DATE_COLUMNS = {
     "noticedate", "plannoticedate", "announcementdate", "announcedate", "anndate",
     "planannouncementdate", "impanndate", "implementationnoticedate", "implementationannouncementdate",
-    "dividprenoticedate", "dividagmpumdate", "dividplanannouncedate",
+    "dividprenoticedate", "dividagmpumdate", "dividplanannouncedate", "dividplandate",
     "equityrecorddate", "recorddate", "bookclosuredate", "dividregistdate", "declarationdate",
     "exdividend", "exdividenddate", "exdivdate", "exdate", "exrightsdate", "exrightdate",
     "exrightsdividenddate", "dividoperatedate", "aregdate", "adivdate", "dividenddate",
     "paydate", "paymentdate", "payabledate", "payoutdate", "dividpaydate", "divlistdate",
     "dividstockmarketdate",
 }
+_EVENT_DATE_FORMAT = r"(?:(?:格式|format):?)?(?:yyyymmdd|yyyy/mm/dd|yyyy年mm月dd日)"
+_EVENT_DATE_SUFFIX = re.compile(rf"(?:\({_EVENT_DATE_FORMAT}\)|\[{_EVENT_DATE_FORMAT}\]|【{_EVENT_DATE_FORMAT}】)$")
 _DIVIDEND_EVENT_DATE_ZH = re.compile(
     r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)?"
     r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除息|除权(?:[/、,]?(?:除)?息|\((?:除)?息\))?|"
@@ -179,6 +181,12 @@ _FINANCIAL_UNITS = r"(?:(?:人民币)?(?:元|万元|亿元)|yuan|cny|rmb|tenthou
 _FINANCIAL_UNIT_LABEL = rf"(?:(?:单位|units?):?)?{_FINANCIAL_UNITS}"
 _FINANCIAL_UNIT_SUFFIX = re.compile(
     rf"(?:\({_FINANCIAL_UNIT_LABEL}\)|\[{_FINANCIAL_UNIT_LABEL}\]|【{_FINANCIAL_UNIT_LABEL}】|/?{_FINANCIAL_UNITS})$"
+)
+# BaoStock distribution terms may support calculations but are not daily financial values.
+_DIVIDEND_PER_SHARE = r"(?:(?:单位|units?):?)?(?:(?:人民币)?元|cny|rmb|yuan|股|shares?)(?:/|per)(?:股|shares?)"
+_DIVIDEND_TERMS = re.compile(
+    r"divid(?:cashpsbeforetax|cashpsaftertax|stocksps|cashstock|reservetostockps)"
+    rf"(?:\({_DIVIDEND_PER_SHARE}\)|\[{_DIVIDEND_PER_SHARE}\]|【{_DIVIDEND_PER_SHARE}】|{_DIVIDEND_PER_SHARE})?"
 )
 _SHARE_CLASS_ROLES = (("a", "float_share", "free_share"), ("b", None, None), ("h", None, None))
 _SHARE_COUNT_SUFFIXES = ("", "数", "数量")
@@ -529,6 +537,8 @@ def _require_financial_value_field(column: str, field: str) -> None:
     if _MIXED_FLOAT_COUNT.fullmatch(share_key) or _SHARE_VALUE_FIELDS.get(share_key, field) != field:
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
     financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
+    if any(_DIVIDEND_TERMS.fullmatch(name.replace(".", "")) for name in (financial_key, share_key)):
+        raise ValueError(f"dividend distribution terms cannot supply {field}: {column}")
     if _FINANCIAL_VALUE_FIELDS.get(financial_key, field) != field:
         raise ValueError(f"stock backfill original financial field cannot supply {field}: {column}")
     if _FOREIGN_AMOUNT_SUFFIX.sub("", financial_key) in {"notlimitedmarketcapb", "notlimitedmarketcaph"}:
@@ -546,6 +556,7 @@ def _require_financial_value_field(column: str, field: str) -> None:
 def _is_dividend_event_date(column: str) -> bool:
     # Keep punctuation folding local to event names, never alter the raw column locator.
     key = _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
+    key = _EVENT_DATE_SUFFIX.sub("", key)
     if key in _DIVIDEND_EVENT_DATE_COLUMNS or _DIVIDEND_EVENT_DATE_ZH.fullmatch(key):
         return True
     return any(
