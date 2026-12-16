@@ -75,7 +75,10 @@ CODE_COLUMNS = {
     "secucode", "tscode", "证券代码", "股票代码",
     *_NATIVE_CODE_COLUMNS,
 }
+# Short HK tickers need an exchange marker to distinguish them from year keys.
+_HK_VENUE = r"(?:HK|HKG|XHKG|HKEX|SEHK|港股|港交所)"
 SECURITY_CODE_TOKEN = re.compile(
+    rf"{_HK_VENUE}\.?[0-9]{{1,4}}|[0-9]{{1,4}}\.{_HK_VENUE}|"
     r"(?:[A-Z\u4e00-\u9fff]+\.?)?[0-9]{5,6}|[0-9]{5,6}\.[A-Z\u4e00-\u9fff]+"
 )
 STAGE_UNITS = {
