@@ -67,10 +67,12 @@ TRADE_MARKET_CODES = {
     "SHSE": {"069001001001", "069001001003", "069001001006"},
     "SZSE": {"069001002001", "069001002002", "069001002005"},
 }
-DATE_COLUMNS = {"tradedate", "tradingdate", "交易日", "交易日期"}
+DATE_COLUMNS = {"tradedate", "tradingdate", "valuationdate", "quotedate", "交易日", "交易日期"}
+_RQDATA_SECURITY_COLUMN = "orderbookid"
 CODE_COLUMNS = {
     "code", "symbol", "ticker", "stockcode", "securitycode", "seccode",
     "secucode", "tscode", "证券代码", "股票代码",
+    "valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN,
 }
 SECURITY_CODE_TOKEN = re.compile(
     r"(?:[A-Z\u4e00-\u9fff]+\.?)?[0-9]{6}|[0-9]{6}\.[A-Z\u4e00-\u9fff]+"
@@ -465,6 +467,12 @@ def _source_cell(
     if date_pointer is None and not _date_matches(record.get(spec["date_field"])):
         raise ValueError("stock backfill original record date differs from the target")
     file_date_column = _identity_key(date_pointer[-1]) if date_pointer is not None else None
+    # RQData's bare date identifies a capital observation. Other originals can use
+    # the same heading for an independent date.
+    rqdata_row = any(
+        _identity_key(column) == _RQDATA_SECURITY_COLUMN and _populated(value)
+        for column, value in record.items()
+    )
     identity_columns = {spec["code_field"], spec.get("date_field"), market_column}
     for column, value in record.items():
         key = _identity_key(column)
@@ -476,7 +484,7 @@ def _source_cell(
         elif key in MARKET_COLUMNS:
             if _populated(value) and not _market_matches(value, market, column):
                 raise ValueError("stock backfill original record market differs from the stock")
-        elif key in DATE_COLUMNS:
+        elif key in DATE_COLUMNS or (rqdata_row and key == "date"):
             if _populated(value) and not _date_matches(value):
                 raise ValueError("stock backfill original record date differs from the target")
         elif key != file_date_column:
