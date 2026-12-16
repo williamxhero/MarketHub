@@ -571,12 +571,11 @@ def _replay_supermind(directory_fd: int) -> tuple[list[dict[str, str]], frozense
     payload = result.get("csv")
     if type(payload) is not bytes or sha256(payload).hexdigest() != SUPERMIND_CALCULATION_SHA256:
         raise ValueError("supermind replay output bytes differ from the fixed calculation")
-    # Bind the target day's exact records even when copied into a different file or format.
+    # Exclude exact records from every date in both pinned archives even when copied into a different file or format.
     excluded_records = frozenset(
         _record_data_sha256(row)
-        for kind, date_field in (("quote", "quote_date"), ("valuation", "valuation_date"))
+        for kind in SUPERMIND_INPUTS
         for row in _read_csv_records(_unpack_original(raw[kind]))
-        if row[date_field] == TARGET_TRADE_DATE
     )
     return _read_csv_records(payload), excluded_records
 
