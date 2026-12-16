@@ -201,11 +201,27 @@ _EASTMONEY_SHARE_BASIS_FIELDS = {
     "totalshares": "total_share",
     "listedashares": "float_share",
 }
-_EASTMONEY_SEPARATORS = str.maketrans("", "", ".:/")
-_EASTMONEY_SHARE_UNIT = re.compile(
-    r"(?:单位|units?)?(?:(?:[0-9,]+)?(?:百|千|万|十万|百万|千万|亿|thousand|tenthousand|"
-    r"million|billion|k|m|b|mm|mn|bn)?(?:股|shares?)|原股数?|股数|(?:万|亿)?元)"
+_SHARE_HEADING_SEPARATORS = str.maketrans("", "", ".:/")
+_SHARE_COUNT_UNIT = (
+    r"(?:(?:[0-9,]+)?(?:百|千|万|十万|百万|千万|亿|thousand|tenthousand|"
+    r"million|billion|k|m|b|mm|mn|bn)?(?:股|shares?)|原股数?|股数)"
 )
+_EASTMONEY_SHARE_UNIT = re.compile(rf"(?:单位|units?)?(?:{_SHARE_COUNT_UNIT}|(?:万|亿)?元)")
+_FTSHARE_CAPITAL_FIELDS = {
+    "totsharenum": "total_share",
+    "asharecircunlimitnum": "float_share",
+    # The unqualified A-share circulation count cannot establish unrestricted shares.
+    "asharecircnum": None,
+    "asharecirclimitnum": None,
+    "bsharenum": None,
+    "bsharecircnum": None,
+    "bshareuncircnum": None,
+    "hsharenum": None,
+    "ossharenum": None,
+    "sharecircnum": None,
+}
+_FTSHARE_CAPITAL_SHARE_UNIT = re.compile(rf"(?:单位|units?)?{_SHARE_COUNT_UNIT}")
+_FTSHARE_CAPITAL_HEADING = re.compile(rf"(?P<field>{'|'.join(_FTSHARE_CAPITAL_FIELDS)})(?P<unit>.*)")
 _SHARE_VALUE_FIELDS = {
     "totalshare": "total_share",
     "totalshares": "total_share",
@@ -317,6 +333,7 @@ _FOREIGN_AMOUNT_LABEL = rf"(?:(?:单位|units?):?)?{_FOREIGN_AMOUNT_UNIT}"
 _FOREIGN_AMOUNT_SUFFIX = re.compile(
     rf"(?:\({_FOREIGN_AMOUNT_LABEL}\)|\[{_FOREIGN_AMOUNT_LABEL}\]|【{_FOREIGN_AMOUNT_LABEL}】|/?{_FOREIGN_AMOUNT_UNIT})$"
 )
+_FTSHARE_CAPITAL_NON_SHARE_UNIT = re.compile(rf"(?:单位|units?)?(?:{_FINANCIAL_UNITS}|{_FOREIGN_AMOUNT_UNIT})")
 # These labels identify a metric family without enough detail to select a target on their own.
 _VALUE_FAMILIES = frozenset({
     "市值", "marketcap", "marketcapitalization", "股息率", "股息收益率", "股利收益率", "dividendyield", "dividendrate",
@@ -535,11 +552,29 @@ def _identity_key(column: str) -> str:
     return "".join(column.casefold().split()).replace("_", "").replace("-", "")
 
 
+def _ftshare_capital_column(key: str) -> tuple[str, bool]:
+    heading = _FTSHARE_CAPITAL_HEADING.fullmatch(key.translate(_SHARE_HEADING_SEPARATORS))
+    if not heading:
+        return "", False
+    unit = heading["unit"]
+    if not unit:
+        return heading["field"], True
+    if (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
+        unit = unit[1:-1]
+    if _FTSHARE_CAPITAL_SHARE_UNIT.fullmatch(unit):
+        return heading["field"], True
+    if _FTSHARE_CAPITAL_NON_SHARE_UNIT.fullmatch(unit):
+        return heading["field"], False
+    return "", False
+
+
 def _require_financial_value_field(column: str, field: str) -> None:
     heading = unicodedata.normalize("NFKC", column).casefold()
     key = _identity_key(heading)
     share_key = _SHARE_UNIT_SUFFIX.sub("", key)
-    if _MIXED_FLOAT_COUNT.fullmatch(share_key) or _SHARE_VALUE_FIELDS.get(share_key, field) != field:
+    ftshare_field, share_units = _ftshare_capital_column(key)
+    if (_MIXED_FLOAT_COUNT.fullmatch(share_key) or _SHARE_VALUE_FIELDS.get(share_key, field) != field
+            or (ftshare_field and (not share_units or _FTSHARE_CAPITAL_FIELDS[ftshare_field] != field))):
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
     financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
     if any(_DIVIDEND_TERMS.fullmatch(name.replace(".", "")) for name in (financial_key, share_key)):
@@ -554,7 +589,8 @@ def _require_financial_value_field(column: str, field: str) -> None:
         remaining = _FOREIGN_AMOUNT_SUFFIX.sub("", left + right)
         metric = _FINANCIAL_UNIT_SUFFIX.sub("", remaining)
         if (metric in _FINANCIAL_VALUE_FIELDS or metric in _VALUE_FAMILIES
-                or _SHARE_UNIT_SUFFIX.sub("", remaining) in _SHARE_VALUE_FIELDS):
+                or _SHARE_UNIT_SUFFIX.sub("", remaining) in _SHARE_VALUE_FIELDS
+                or _ftshare_capital_column(remaining)[0]):
             raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
 
 
@@ -825,7 +861,7 @@ def _source_cell(
 
 def _eastmoney_share_column(column: str) -> tuple[str | None, bool]:
     # Only fold additional separators for these three headings. Keep the original cell reference intact.
-    key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_EASTMONEY_SEPARATORS)
+    key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
     for name, field in _EASTMONEY_SHARE_BASIS_FIELDS.items():
         if not key.startswith(name):
             continue
