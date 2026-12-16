@@ -353,8 +353,54 @@ def checked_facts(
     return facts
 
 
+# Immutable applied run receipts for historical inspection only. Never extend
+# HISTORICAL_RECOVERY_PINS from these or accept a caller-supplied receipt hash.
+_ARCHIVED_RUNS = {
+    "2026-11-13": "3e87a0bc4cddd928e275d19bbcaa6069de2be01c39e746d3f133d957440408c0",
+    "2026-11-16": "080843ed414372b3cb2d7db19964f935c9cf0625d7493eb7704f626f779c1218",
+    "2026-11-17": "cc4ad9b9a49f92a8fc9e8672da07a9a3b81a3f1c054aeed56e04efdaa9b2b056",
+    "2026-11-18": "9685c84959b60cbd1345945ea7e2e2eab3e6b1b311cb6d990b024f174b02516e",
+    "2026-11-19": "d05a0ff52db6ad8b6f695b3dacfc91824737e6c5b70daa984bd99ada5e837a25",
+    "2026-11-20": "66f48549b79a83db2d914c8be76e760d34f0c7be2a11d396b027c119948d065c",
+    "2026-11-23": "c69ef83cb946f16fcb2e5edb2c91621179089007919ca5d33f6ff31afc5b65fd",
+    "2026-11-24": "219b29008f5beb94cc8474f6a56c0996a3fc2adcd9357acb366f2142f482fd7c",
+    "2026-11-25": "b8b0fda394727079e11e7a72bdebbab558f5859305978b829d11316779ca40b0",
+    "2026-11-26": "7ce4351307c65cff30d110a3a48b7632d4a780ac9cfe97a6eda2390754a49282",
+    "2026-11-27": "93dc3c353ea11fdefe3c59323d2a312635b954da5f89558cc284879f1ffa823c",
+    "2026-11-30": "4477d3780d26ce3d3d9e3f04a06d89bdcebcd6afaf72ed36c8c9a3fa3d5c15cd",
+    "2026-12-01": "1f747c0f2bcccba74798a92bf36a12ec74e74589bc9e2ac04a9a9aaa4640bcb3",
+    "2026-12-02": "54fda5cbef15df14208cdbe19bff9de8d3b36edd528d0cf6b82ade4895b86e2a",
+    "2026-12-03": "5df4568231f929629fd3b4a0feefcc968681fa68a7d3b47c7480451d45423e7b",
+    "2026-12-04": "ff51e51bdad7739c2c55117cc50821f08cf50339dbefe70ee782f7f07009335b",
+}
+
+
+def _verify_applied_run(args: argparse.Namespace, path: Path) -> str:
+    pin = _ARCHIVED_RUNS.get(args.trade_date)
+    require(pin is not None, "no archived run for this trade date")
+    run = read_json(path, pin)
+    require(run["format"] == "markethub-dated-stock-recovery-run-v1"
+            and run["mode"] == "applied"
+            and run["coverage_receipt_written"] is True
+            and run["coverage_receipt_present"] is True
+            and run["target_trade_date"] == args.trade_date,
+            "expected the applied run for this date")
+    require(run["reference_sha256"] == args.reference_sha256
+            and run["notice_receipt_sha256"] == args.notices_sha256
+            and run["fact_rehearsal_sha256"] == args.facts_sha256,
+            "evidence does not match the archived run")
+    return pin
+
+
 def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
+    return _prepare_recovery(args, applied_receipt=None)
+
+
+def _prepare_recovery(
+    args: argparse.Namespace, *, applied_receipt: Path | None,
+) -> tuple[dict, dict, dict]:
     target = exact_day(args.trade_date)
+    run_pin = _verify_applied_run(args, applied_receipt) if applied_receipt is not None else None
     snapshot = read_json(args.reference, args.reference_sha256)
     receipt = read_json(args.notices, args.notices_sha256)
     manifest = read_json(args.facts, args.facts_sha256)
@@ -367,7 +413,7 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
     require(receipt.get("catalog_population_complete") is False and receipt.get("production_writes") == 0
             and manifest.get("format") == "markethub-dated-stock-data-rehearsal-v1"
             and manifest.get("production_writes") == 0, "inputs must be scoped recovery evidence")
-    project_legacy = (
+    project_legacy = run_pin is not None or (
         args.trade_date, args.reference_sha256, args.notices_sha256, args.facts_sha256,
     ) in HISTORICAL_RECOVERY_PINS
     if project_legacy:
@@ -403,7 +449,41 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
         "production_admission": False,
         "production_writes": 0,
     }
+    if run_pin is not None:
+        report.update(
+            format="markethub-archived-stock-review-v1",
+            decision="historical_review_only",
+            applied_receipt_sha256=run_pin,
+        )
     return report, snapshot, facts
+
+
+def _projection_digest(rows: list) -> str:
+    payload = json.dumps(
+        rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    )
+    return sha256(payload.encode("ascii")).hexdigest()
+
+
+def review_archived_day(args: argparse.Namespace, applied_receipt: Path) -> dict:
+    """Compare a pinned historical run without producing a recovery input."""
+    require(applied_receipt is not None, "an archived run receipt is required")
+    report, _, facts = _prepare_recovery(args, applied_receipt=applied_receipt)
+    return {
+        key: report[key] for key in (
+            "format", "decision", "target_trade_date", "applied_receipt_sha256",
+            "reference_sha256", "notice_receipt_sha256", "fact_rehearsal_sha256",
+            "native_release_archive_sha256", "baseline_release", "scope_counts",
+            "catalog_authority_granted", "production_admission", "production_writes",
+        )
+    } | {
+        "projection_sha256": {
+            "listed": _projection_digest(sorted(facts["price_bands"])),
+            "halted": _projection_digest(report["suspended"]),
+            **{kind: _projection_digest([rows[key] for key in sorted(rows)])
+               for kind, rows in facts.items()},
+        },
+    }
 
 
 def preflight(args: argparse.Namespace) -> dict:
@@ -501,13 +581,20 @@ def add_evidence_arguments(parser: argparse.ArgumentParser) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     add_evidence_arguments(parser)
-    parser.add_argument("--ordinary-facts", type=Path, help="review an ordinary A-share draft alongside the broader files")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--applied-receipt", type=Path,
+                      help="inspect a pinned historical run (read only)")
+    mode.add_argument("--ordinary-facts", type=Path,
+                      help="review an ordinary A-share draft alongside the broader files")
     parser.add_argument("--ordinary-facts-sha256", help="expected digest of the ordinary A-share draft manifest")
     args = parser.parse_args()
     try:
         require((args.ordinary_facts is None) == (args.ordinary_facts_sha256 is None),
                 "ordinary facts path and SHA-256 must be supplied together")
-        result = preflight(args) if args.ordinary_facts is None else review_ordinary_facts(args)
+        if args.applied_receipt is not None:
+            result = review_archived_day(args, args.applied_receipt)
+        else:
+            result = preflight(args) if args.ordinary_facts is None else review_ordinary_facts(args)
         print(json.dumps(result, sort_keys=True))
     except (OSError, TypeError, KeyError, ValueError, OverflowError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
