@@ -81,9 +81,9 @@ _DIVIDEND_EVENT_DATE_COLUMNS = {
     "dividstockmarketdate",
 }
 _DIVIDEND_EVENT_DATE_ZH = re.compile(
-    r"(?:现金分红|现金红利|现金股息|分红|股息|红利|权益分派)?"
-    r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除权|除息|除权除息|除权\(息\)|"
-    r"派息|分红|发放|支付|到账|红股上市)日期?"
+    r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)?"
+    r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除息|除权(?:[/、,]?(?:除)?息|\((?:除)?息\))?|"
+    r"派息|分红|派发|发放|支付|到账|红股上市)日期?"
 )
 _RQDATA_SECURITY_COLUMN = "orderbookid"
 _NATIVE_CODE_COLUMNS = {"valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN}
