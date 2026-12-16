@@ -190,7 +190,7 @@ create table if not exists audit.stock_daily_financial_read_identity (
 
 -- Binary64 encodings keep the recovered values independent of text formatting.
 -- Loaded timestamps are metadata and do not change the reviewed quote values.
-create or replace function audit.stock_daily_recovery_value_sha256(reviewed_day date)
+create or replace function audit.stock_daily_recovery_value_sha256_legacy_v1(reviewed_day date)
 returns text language plpgsql stable
 set search_path = pg_catalog, pg_temp
 as $$
@@ -209,6 +209,53 @@ begin
         where trade_date = reviewed_day and market in ('SHSE', 'SZSE')
     );
 end;
+$$;
+
+-- Retain v1 above for forensic replay only. Domain separation prevents an
+-- old receipt, even for an already A-only day, from approving a new recovery.
+create or replace function audit.stock_daily_recovery_value_sha256_a_v2(reviewed_day date)
+returns text language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+    return (
+        with scoped as (
+            select *
+            from fact.stock_daily_1d
+            where trade_date = reviewed_day and (
+                (market in ('SHSE','SH','SSE','XSHG') and code ~ '^(689|900)[0-9]{3}$')
+                or (market in ('SZSE','SZ','XSHE') and code ~ '^(200|201)[0-9]{3}$')
+                or (market in ('BJSE','BSE','BJ','XBEI','XBSE','BEIJING','北交所','北京证券交易所')
+                    and code ~ '^(43|83|87|88|92)[0-9]{4}$')
+                or (market in ('HKEX','HK','HKSE','SEHK','XHKG','香港','港股','港交所','香港交易所')
+                    and code ~ '^[0-9]{4,5}$')
+            ) is not true
+        )
+        select encode(sha256(convert_to('stock_daily_shsz_a_v2:' || jsonb_agg(jsonb_build_array(
+                market, code, to_char(trade_date, 'YYYY-MM-DD'),
+                encode(float8send(open), 'hex'), encode(float8send(high), 'hex'),
+                encode(float8send(low), 'hex'), encode(float8send(close), 'hex'),
+                encode(float8send(volume), 'hex'), encode(float8send(amount), 'hex'),
+                is_suspended, is_st, encode(float8send(pre_close), 'hex'),
+                encode(float8send(change), 'hex'), encode(float8send(pct_chg), 'hex'),
+                encode(float8send(adj_factor), 'hex')
+            ) order by market collate "C", code collate "C")::text, 'UTF8')), 'hex')
+        from scoped
+        having count(*) > 0 and count(*) = count(distinct (market,code))
+           and bool_and((code <> '000000' and (
+               (market = 'SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+               or (market = 'SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$')
+           )) is true)
+    );
+end;
+$$;
+
+-- Existing finance readers and publication checks use the current scope.
+create or replace function audit.stock_daily_recovery_value_sha256(reviewed_day date)
+returns text language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+    select audit.stock_daily_recovery_value_sha256_a_v2(reviewed_day);
 $$;
 
 create or replace function audit.stock_daily_formal_publication_review(reviewed_day date)
@@ -295,11 +342,9 @@ begin
         return null;
     end;
 
-    if approved_basis is null or exists (
-        select from fact.stock_daily_1d
-        where trade_date = reviewed_day and amount > 0
-          and coalesce(market, '') not in ('SHSE', 'SZSE', 'BJSE', 'BSE', 'BJ')
-    ) then
+    -- The joined v2 quote proof already rejects unknown or conflicting
+    -- identities, while permitting retained out-of-scope history.
+    if approved_basis is null then
         return null;
     end if;
 
@@ -633,6 +678,33 @@ create table if not exists readmodel.dataset_build_state (
     primary key(dataset_id,dataset_version),
     check(checksum_sha256 is null or checksum_sha256 ~ '^[0-9a-f]{64}$')
 );
+
+-- Scope changes invalidate coverage even when no fact row changed. Retain
+-- the old read model for audit, but do not reuse its dataset or market token.
+do $$
+begin
+    if not exists (
+        select from pg_attribute
+        where attrelid = 'readmodel.dataset_build_state'::regclass
+          and attname = 'stock_daily_scope' and not attisdropped
+    ) then
+        alter table readmodel.dataset_build_state add column stock_daily_scope text;
+        -- NOT VALID leaves legacy records intact. Check proposed rows before
+        -- ON CONFLICT so a rolling v1 builder cannot inherit a v2 scope tag.
+        alter table readmodel.dataset_build_state add constraint stock_daily_build_scope
+            check (dataset_id <> 'stock_daily_1d'
+                   or stock_daily_scope is not distinct from 'shsz_ordinary_a_v2') not valid;
+        update audit.dataset_version_state
+        set generation = generation + 1, updated_at_utc = clock_timestamp()
+        where dataset_id in ('stock_daily_1d', 'stock_research_daily');
+        if to_regclass('audit.market_data_version_state') is not null then
+            update audit.market_data_version_state
+            set generation = generation + 1, updated_at_utc = clock_timestamp()
+            where singleton;
+        end if;
+    end if;
+end;
+$$;
 
 create table if not exists readmodel.stock_daily_coverage_day (
     dataset_version text not null,

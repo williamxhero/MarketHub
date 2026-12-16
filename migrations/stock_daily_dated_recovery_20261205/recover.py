@@ -21,9 +21,8 @@ from psycopg.types.json import Jsonb
 
 from preflight import (
     MARKET_PREFIXES, SHA256, ScopeError, add_evidence_arguments, check_quote_values, compare_keys,
-    prepare_recovery, read_json, real_value, require, rows_by_key, scoped_rows,
+    legacy_scope_sql, ordinary_a_share, prepare_recovery, read_json, real_value, require, rows_by_key, scoped_rows,
 )
-from quotemux.infra.common import stock_market_name
 from quotemux.infra.db import config
 from quotemux.infra.db.locks import STOCK_FACT_PUBLICATION_LOCK
 from quotemux.strict_read import reject_in_strict_public_read
@@ -44,34 +43,34 @@ CATALOG_REVIEW_FIELDS = (
     "release_approval_sha256", "ordinary_facts_review_sha256", "membership_sha256",
     "source_provenance_sha256",
 )
-ACTIVE_SQL = """
+ACTIVE_SQL = f"""
     select s.market, s.code, exists (
         select 1 from fact.stock_suspension_history h
         where h.market = s.market and h.code = s.code and h.status = 'suspended'
           and h.suspend_start_date <= %(day)s and h.suspend_end_date >= %(day)s
     ) as halted
     from ref.stock s
-    where s.market in ('SHSE', 'SZSE') and s.code <> '000000'
+    where s.code <> '000000'
       and s.listed_date <= %(day)s and (s.delisted_date is null or s.delisted_date > %(day)s)
       and s.identity_status = 'authoritative'
-      and not (s.market = 'SHSE' and left(s.code, 3) = '900')
-      and not (s.market = 'SZSE' and left(s.code, 3) = '200')
+      and {legacy_scope_sql('s.market', 's.code')}
 """
 
 
+def _check_ordinary_keys(keys: Iterable[tuple[str, str]], label: str) -> None:
+    for market, code in keys:
+        require(ordinary_a_share(market, code), f"invalid {label} A-share identity: {market}:{code}")
+
+
 def checked_payload(facts: dict) -> tuple[dict, dict]:
+    for kind in ("daily", "price_bands", "adjustment_factors"):
+        _check_ordinary_keys(facts[kind], kind)
     check_quote_values(facts["daily"], facts["price_bands"])
     daily, bands = {}, {}
     for key, row in facts["daily"].items():
-        market, code = key
-        require(market in MARKET_PREFIXES and stock_market_name(code) == market,
-                f"market does not match stock code: {key}")
         combined = {**row, "adj_factor": facts["adjustment_factors"][key]["adj_factor"]}
         daily[key] = tuple(combined[col] for col in DAILY_COLUMNS)
     for key, row in facts["price_bands"].items():
-        market, code = key
-        require(market in MARKET_PREFIXES and stock_market_name(code) == market,
-                f"market does not match stock code: {key}")
         bands[key] = tuple(row[col] for col in BAND_COLUMNS)
     return daily, bands
 
@@ -82,8 +81,7 @@ def check_reference(cursor, snapshot: dict, report: dict) -> list[tuple[str, str
     halted = {key for key, row in rows.items() if row["halted"]}
     compare_keys(halted, {tuple(row) for row in report["suspended"]}, "live suspension")
     missing = []
-    for item in snapshot["controls"]:
-        key = item["market"], item["code"]
+    for key, item in rows_by_key(snapshot["controls"], "baseline controls").items():
         observed = cursor.execute(
             """
             select market, code, listed_date::text as listed_date, delisted_date::text as delisted_date,
@@ -110,12 +108,22 @@ def check_reference(cursor, snapshot: dict, report: dict) -> list[tuple[str, str
 
 
 def read_target(cursor, table: str, columns: tuple[str, ...], day: str) -> dict:
-    statement = sql.SQL("select {} from {} where trade_date = %s and market in ('SHSE', 'SZSE')").format(
+    statement = sql.SQL("select {} from {} where trade_date = %s and {}").format(
         sql.SQL(", ").join(map(sql.Identifier, ("market", "code", *columns))),
         sql.Identifier("fact", table),
+        sql.SQL(legacy_scope_sql("market", "code")),
     )
     rows = rows_by_key(cursor.execute(statement, (day,)).fetchall(), f"existing {table}")
     return {key: tuple(row[col] for col in columns) for key, row in rows.items()}
+
+
+def read_adjacent_rows(cursor, day: str, market: str) -> list[dict]:
+    rows = cursor.execute(f"""
+        select market, code, close, pre_close, adj_factor, amount, volume
+        from fact.stock_daily_1d
+        where trade_date = %s and is_suspended is false and {legacy_scope_sql('market', 'code')}
+    """, (day,)).fetchall()
+    return [row for (venue, _), row in rows_by_key(rows, "adjacent daily").items() if venue == market]
 
 
 def check_existing(actual: dict, expected: dict, label: str, *, allow_null_factor: bool = False) -> None:
@@ -181,10 +189,7 @@ def _market_factor_continuity(
             require(date is not None and approved.trade_date == date,
                     f"approved factor {side} does not match the adjacent open session: {market}")
         if date is not None:
-            rows = cursor.execute("""
-                select market, code, close, pre_close, adj_factor, amount, volume from fact.stock_daily_1d
-                where trade_date = %s and market = %s and is_suspended is false
-            """, (date, market)).fetchall()
+            rows = read_adjacent_rows(cursor, date, market)
             for row in rows:
                 key = row["market"], row["code"]
                 if key not in daily:
@@ -220,6 +225,7 @@ def factor_continuity(
     cursor, day: str, daily: dict, *, markets: Iterable[str] = (), basis: AdjustmentBasis | None = None,
 ) -> dict:
     """Compare only observed pairs. Overlap does not certify the absolute factor basis."""
+    _check_ordinary_keys(daily, "factor continuity")
     per_market = {}
     represented = {market for market, _ in daily}.union(markets)
     if basis is not None:
@@ -325,7 +331,7 @@ def _basis_review_exists(cursor, report: dict, basis: AdjustmentBasis) -> bool:
 def _record_reviewed_daily_values(cursor, report: dict, basis: AdjustmentBasis) -> str:
     day = report["target_trade_date"]
     digest = cursor.execute(
-        "select audit.stock_daily_recovery_value_sha256(%s::date) as digest", (day,),
+        "select audit.stock_daily_recovery_value_sha256_a_v2(%s::date) as digest", (day,),
     ).fetchone()["digest"]
     require(digest is not None, "approved recovery has no daily value identity")
     expected = {
@@ -403,11 +409,13 @@ def _load_catalog_review(path: Path, pin: str, report: dict, daily: dict, bands:
             "recovery inputs differ from the independently reviewed catalog and ordinary facts")
     excluded = ordinary["excluded_security"]
     cdr = excluded["market"], excluded["code"]
-    require(cdr[0] == "SHSE" and cdr[1].startswith("689") and cdr in bands and cdr in daily and cdr not in catalog,
+    require(cdr[0] == "SHSE" and cdr[1].startswith("689")
+            and cdr in {tuple(key) for key in report["archived_cdr_keys"]}
+            and cdr not in bands and cdr not in daily and cdr not in catalog,
             "ordinary review must separately identify the reviewed Shanghai depositary receipt")
     listed = {key for key, row in catalog.items() if row["status"] == "L"}
-    priced = set(daily) - {cdr}
-    compare_keys(set(bands) - {cdr}, listed, "formal ordinary catalog L partition")
+    priced = set(daily)
+    compare_keys(set(bands), listed, "formal ordinary catalog L partition")
     st_index = DAILY_COLUMNS.index("is_st")
     for key in sorted(priced):
         require(key in listed, f"priced ordinary security missing from dated L membership: {key}")
@@ -454,6 +462,11 @@ def recover(conn, report: dict, snapshot: dict, daily: dict, bands: dict, expect
     from adjustment_basis import FORMAL_FACTOR_DAY
 
     day = report["target_trade_date"]
+    _check_ordinary_keys(daily, "recovery daily")
+    _check_ordinary_keys(bands, "recovery price bands")
+    for field in ("priced", "suspended"):
+        _check_ordinary_keys(report[field], f"approved {field}")
+    rows_by_key(report["reviewed_changes"], "approved reviewed changes")
     require(basis is None or day == FORMAL_FACTOR_DAY, "adjustment basis approval does not apply to this recovery date")
     require(catalog_review is None or basis is not None,
             "formal dated catalog recovery also requires independent adjustment basis approval")

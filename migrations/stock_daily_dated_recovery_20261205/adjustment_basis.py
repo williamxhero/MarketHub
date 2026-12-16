@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from preflight import (
-    MARKET_PREFIXES, SHA256, child, exact_day, fact_number, read_json, read_verified, require,
+    MARKET_PREFIXES, SHA256, child, exact_day, fact_number, ordinary_a_share, read_json, read_verified, require,
 )
 
 
@@ -54,7 +54,7 @@ def _verify_session(
         require(_has_fields(row, {"code", "adj_factor"}), f"invalid approved factor row: {label}")
         code, token = row["code"], row["adj_factor"]
         require(
-            isinstance(code, str) and code in target and code not in factors,
+            ordinary_a_share(market, code) and code in target and code not in factors,
             f"unexpected or repeated approved factor security: {label}",
         )
         if token is None and side != "target":

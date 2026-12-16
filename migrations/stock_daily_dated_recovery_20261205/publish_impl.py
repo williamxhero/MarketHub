@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from datetime import date
 from hashlib import file_digest, sha256
 from ipaddress import ip_address
@@ -158,15 +157,13 @@ def inspect_snapshot(connection, report: dict, snapshot: dict, facts: dict, data
             dated = inspect_dated_catalog(connection, day, *dated_review)
             excluded = dated["excluded_security"]
             key = (excluded["market"], excluded["code"])
-            del daily[key]
-            del bands[key]
+            require(key in {tuple(item) for item in report["archived_cdr_keys"]} and key not in daily and key not in bands,
+                    "ordinary export lacks the archived depositary receipt exclusion")
             require(len(daily) == ordinary_facts["scope_counts"]["daily"]
                     and len(bands) == ordinary_facts["scope_counts"]["price_bands"]
                     and [list(item) for item in sorted(bands.keys() - daily.keys())]
                     == ordinary_facts["unpriced_listed_securities"],
                     "ordinary export differs from the approved facts scope")
-            priced = Counter(market for market, _ in daily)
-            observed["coverage"] = {market: {"expected": count, "complete": count} for market, count in priced.items()}
             observed["dated_catalog"] = dated
     return observed
 
