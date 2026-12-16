@@ -51,6 +51,99 @@ WINDOW_APPROVAL_FORMAT = "markethub-dated-adjustment-window-approval-v1"
 WINDOW_INPUT_FORMAT = "markethub-dated-stock-recovery-window-v1"
 WINDOW_SESSION_FORMAT = "markethub-adjustment-window-session-v1"
 SIDES = {"previous", "target", "next"}
+# Complete stored scope projection checked against the pinned applied archive.
+_ADJACENT_EXIT = ("2026-11-12", "2026-11-13", "SZSE", "002731")
+_ADJACENT_EXIT_SCOPE_PIN = "b634b24b1af5c40eedb4007a7adbd182335947db0be89d65d059c4a34bd5b6ab"
+
+
+def _pinned_adjacent_exit(
+    cursor, day: str, neighbor_day: str, market: str, code: str, *, factor_missing: bool,
+) -> bool:
+    if (day, neighbor_day, market, code) != _ADJACENT_EXIT:
+        return False
+    relations = cursor.execute("""
+        select names.name, relation.relkind,
+               pg_catalog.row_security_active(relation.oid) as restricted,
+               case relation.relkind
+                   when 'r' then not exists (
+                       select 1 from pg_catalog.pg_inherits child
+                       where child.inhparent = relation.oid
+                          or (child.inhrelid = relation.oid and not relation.relispartition)
+                   )
+                   when 'p' then not exists (
+                       select 1 from pg_catalog.pg_partition_tree(relation.oid) partition
+                       join pg_catalog.pg_class child on child.oid = partition.relid
+                       where child.relkind not in ('r', 'p')
+                   )
+                   else false
+               end as local_tables
+        from unnest(array['audit.stock_daily_recovery_scope', 'ref.trade_calendar',
+                          'ref.stock', 'fact.stock_daily_1d',
+                          'fact.stock_suspension_history']) names(name)
+        left join pg_catalog.pg_class relation
+          on relation.oid = pg_catalog.to_regclass(names.name)
+        """).fetchall()
+    if any(row["name"] == "audit.stock_daily_recovery_scope" and row["relkind"] is None
+           for row in relations):
+        return False
+    label = f"reviewed adjacent exit: {market}:{code} {neighbor_day}"
+    require(
+        all(row["local_tables"] is True and row["restricted"] is False for row in relations),
+        f"incomplete evidence visibility for {label}",
+    )
+    receipts = cursor.execute("""
+        select reference_sha256, notice_receipt_sha256, fact_rehearsal_sha256, reviewed_changes,
+               baseline_active, baseline_halted, expected_priced, provisional_keys
+        from audit.stock_daily_recovery_scope where trade_date = %s
+        """, (neighbor_day,)).fetchall()
+    if not receipts:
+        return False
+    require(len(receipts) == 1, f"duplicate coverage receipt for {label}")
+    scope = dict(receipts[0])
+    for field in ("reviewed_changes", "baseline_active", "baseline_halted", "expected_priced",
+                  "provisional_keys"):
+        scope[field] = scoped_rows(scope[field], field)
+    require(
+        _digest(scope) == _ADJACENT_EXIT_SCOPE_PIN,
+        f"coverage receipt differs from the archived proof for {label}",
+    )
+    key = {"market": market, "code": code}
+    changes = [row for row in scope["reviewed_changes"]
+               if (row["market"], row["code"]) == (market, code)]
+    require(
+        len(changes) == 1
+        and changes[0]["action"] == "delisted"
+        and changes[0]["effective_date"] == neighbor_day
+        and scope["baseline_active"].count(key) == 1
+        and all(key not in scope[field] for field in
+                ("baseline_halted", "expected_priced", "provisional_keys")),
+        f"coverage receipt contradicts {label}",
+    )
+    require(factor_missing, f"approved next factor conflicts with {label}")
+    live = cursor.execute("""
+        select (
+            select count(*) = 2 and count(distinct trade_date) = 2 and bool_and(is_open is true)
+            from ref.trade_calendar
+            where exchange = %(market)s and trade_date between %(day)s and %(next)s
+        ) as calendar_matches, (
+            select count(*) = 1 and bool_and(
+                market = %(market)s and identity_status = 'authoritative'
+                and isfinite(listed_date) and listed_date <= %(day)s
+                and (delisted_date is null or delisted_date = %(next)s)
+            )
+            from ref.stock where code = %(code)s
+        ) as identity_matches, not exists (
+            select 1 from fact.stock_daily_1d
+            where market = %(market)s and code = %(code)s and trade_date = %(next)s
+        ) as no_daily, not exists (
+            select 1 from fact.stock_suspension_history
+            where market = %(market)s and code = %(code)s
+              and (suspend_start_date is null or suspend_start_date <= %(next)s)
+              and (suspend_end_date is null or suspend_end_date >= %(day)s)
+        ) as no_suspension
+        """, {"market": market, "code": code, "day": day, "next": neighbor_day}).fetchone()
+    require(all(value is True for value in live.values()), f"live evidence contradicts {label}")
+    return True
 
 
 def _check_factor_path_edge(reachable, key, left, right) -> None:
@@ -224,11 +317,22 @@ def _window_market_continuity(
                 adjacent = neighbor_day, price, factor
                 left, right = (adjacent, target) if previous else (target, adjacent)
                 path_edges[side].append((key, left, right))
-        missing = (
-            {code for _, code in daily}
-            - compared_codes
-            - {code for venue, code in waived if venue == market}
-        )
+        missing = {code for _, code in daily} - compared_codes
+        exit_day, exit_neighbor, exit_market, exit_code = _ADJACENT_EXIT
+        exit_key = exit_market, exit_code
+        if (
+            not previous
+            and (day, neighbor_day, market) == (exit_day, exit_neighbor, exit_market)
+            and exit_code in missing and exit_key not in lifecycle_waivers
+        ):
+            factor_missing = (
+                exit_code not in approved.factors if neighbor_day in candidates
+                else exit_code in approved.factors and approved.factors[exit_code] is None
+            )
+            if _pinned_adjacent_exit(cursor, day, neighbor_day, market, exit_code,
+                                     factor_missing=factor_missing):
+                waived.add(exit_key)
+        missing -= {code for _, code in waived}
         require(not missing, f"approved {side} quote gap: {market} {sorted(missing)[:5]}")
         result[side] = {
             "trade_date": neighbor_day,
