@@ -182,6 +182,17 @@ _FINANCIAL_UNIT_SUFFIX = re.compile(
 )
 _SHARE_CLASS_ROLES = (("a", "float_share", "free_share"), ("b", None, None), ("h", None, None))
 _SHARE_COUNT_SUFFIXES = ("", "数", "数量")
+_EASTMONEY_FREE_SHARE = "freeliqcishares"
+_EASTMONEY_SHARE_BASIS_FIELDS = {
+    _EASTMONEY_FREE_SHARE: "free_share",
+    "totalshares": "total_share",
+    "listedashares": "float_share",
+}
+_EASTMONEY_SEPARATORS = str.maketrans("", "", ".:/")
+_EASTMONEY_SHARE_UNIT = re.compile(
+    r"(?:单位|units?)?(?:(?:[0-9,]+)?(?:百|千|万|十万|百万|千万|亿|thousand|tenthousand|"
+    r"million|billion|k|m|b|mm|mn|bn)?(?:股|shares?)|原股数?|股数|(?:万|亿)?元)"
+)
 _SHARE_VALUE_FIELDS = {
     "totalshare": "total_share",
     "totalshares": "total_share",
@@ -195,6 +206,7 @@ _SHARE_VALUE_FIELDS = {
     "valuationcirculatingcap": "float_share",
     "freeshare": "free_share",
     "freefloatshares": "free_share",
+    _EASTMONEY_FREE_SHARE: "free_share",
     "limitedashares": None,
     "limitedshares": None,
     "restrictedshares": None,
@@ -737,6 +749,41 @@ def _source_cell(
     return (pin, position, field), number
 
 
+def _eastmoney_share_column(column: str) -> tuple[str | None, bool]:
+    # Only fold additional separators for these three headings. Keep the original cell reference intact.
+    key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_EASTMONEY_SEPARATORS)
+    for name, field in _EASTMONEY_SHARE_BASIS_FIELDS.items():
+        if not key.startswith(name):
+            continue
+        unit = key[len(name):]
+        if not unit:
+            return field, True
+        if (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
+            unit = unit[1:-1]
+        if _EASTMONEY_SHARE_UNIT.fullmatch(unit):
+            return field, re.fullmatch(r"(?:单位|units?)?(?:股|股数|原股数?|shares?)", unit) is not None
+    return None, False
+
+
+def _require_eastmoney_share_basis(anchor: tuple, shift: int, originals: dict, row: dict) -> None:
+    if shift != -4:
+        raise ValueError("FREELIQCI_SHARES requires a decimal shift of -4 from shares to ten thousand shares")
+    pin, position, _ = anchor
+    spec, document, _ = originals[pin]
+    record = _follow_pointer(document, position) if spec["format"] == "json" else document[position]
+    for column, raw in record.items():
+        field, raw_shares = _eastmoney_share_column(column)
+        if field is None:
+            continue
+        if field not in row:
+            raise ValueError(f"FREELIQCI_SHARES original share basis requires normalized {field}: {column}")
+        number = _source_number(raw)
+        if number is None or number < 0 or number != number.to_integral_value() or not raw_shares:
+            raise ValueError(f"FREELIQCI_SHARES original share basis requires a nonnegative whole share count: {column}")
+        if _shift_decimal(number, -4) != _normalized_number(row, field):
+            raise ValueError(f"FREELIQCI_SHARES original share basis differs from normalized {field}: {column}")
+
+
 def _phields_yuan(row: dict, field: str) -> str:
     # Use the original JSON literal. Neither float rounding nor a Decimal context
     # rounding a sub-cent discrepancy away can establish an exact match.
@@ -960,6 +1007,10 @@ def _verify_index_row(
         code, market = row["code"], row["market"]
         anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
         _require_financial_value_field(anchor[2], field)
+        if _eastmoney_share_column(anchor[2])[0] == "free_share":
+            if field != "free_share":
+                raise ValueError(f"FREELIQCI_SHARES cannot supply {field}")
+            _require_eastmoney_share_basis(anchor, shift, originals, row)
         cells = frozenset([anchor, *(
             _source_cell(ref, originals, code, market, excluded_records=excluded_records)[0] for ref in support
         )])
