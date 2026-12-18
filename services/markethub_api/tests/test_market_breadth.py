@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from services.market_breadth import BREADTH_SQL, build_market_breadth
+from services.market_breadth import breadth_sql, build_market_breadth
 
 
 def test_universe_requires_positive_listing_qualification() -> None:
-    assert "listed_date is not null" in BREADTH_SQL.lower()
-    assert "trade_date)s::date < delisted_date" in BREADTH_SQL.lower()
+    sql = breadth_sql(actions_available=False, halts_available=False).lower()
+    assert "candidate.market = 'shse'" in sql
+    assert "candidate.market = 'szse'" in sql
+    assert "^(600|601|603|605|688)[0-9]{3}$" in sql
+    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in sql
+    assert "identity.listed_date<=candidate.trade_date" in sql
+    assert "identity.delisted_date<=candidate.trade_date" in sql
 
 
 def test_complete_close_breadth_has_disjoint_universe_accounting() -> None:
