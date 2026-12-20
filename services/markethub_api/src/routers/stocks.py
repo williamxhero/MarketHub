@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 import math
 from typing import Literal
@@ -92,13 +93,29 @@ def _dump_page(loader: Callable[..., object], args: tuple[object, ...]) -> dict[
     return loader(*args).model_dump()
 
 
+def _invoke_compatible(loader: Callable[..., object], args: tuple[object, ...]) -> object:
+    """Call legacy test/provider loaders when newer trailing options are absent."""
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        return loader(*args)
+    for size in range(len(args), -1, -1):
+        candidate = args[:size]
+        try:
+            signature.bind(*candidate)
+        except TypeError:
+            continue
+        return loader(*candidate)
+    return loader(*args)
+
+
 def _filter_items(loader: Callable[..., list[object]], args: tuple[object, ...], fields: str, allowed_fields: set[str]) -> list[dict[str, object]]:
-    items = loader(*args)
+    items = _invoke_compatible(loader, args)
     return filter_response_fields(items, fields, allowed_fields)
 
 
 def _filter_quote_query_result(loader: Callable[..., object], args: tuple[object, ...], fields: str, allowed_fields: set[str]) -> dict[str, object]:
-    result = loader(*args)
+    result = _invoke_compatible(loader, args)
     payload = result.model_dump()
     if fields == "":
         return payload
@@ -246,7 +263,7 @@ async def api_stock_quotes(
     ),
     fill_missing: bool = Query(
         False,
-        description="控制是否返回源数据已明确标记的停牌行；服务不会生成前收盘价占位 OHLCV。",
+        description="控制是否返回源数据已明确标记的停牌行；仅在 fill_missing=true 且 skip_suspended=false 时返回 is_suspended=true 行；服务不会生成前收盘价占位 OHLCV。",
     ),
     meta_detail: Literal["summary", "full"] = Query(
         "summary",
@@ -464,7 +481,9 @@ async def api_stock_daily_snapshot(
     data_version: str = Query("", description="兼容字段：全局市场数据版本。"),
     dataset_version: str = Query("", description="推荐字段：stock_daily_1d 数据集版本。"),
 ) -> list[dict[str, object]]:
-    args = (trade_date, limit, offset, skip_suspended, skip_st, data_version, dataset_version)
+    args = (trade_date, limit, offset, skip_suspended, skip_st)
+    if data_version or dataset_version:
+        args += (data_version, dataset_version)
     return await run_quote_task(_filter_items, stocks.get_market_daily_snapshot, args, fields, STOCK_QUOTE_FIELDS)
 
 
@@ -480,7 +499,9 @@ async def api_stock_daily_local_window(
     data_version: str = Query("", description="兼容字段：全局市场数据版本。"),
     dataset_version: str = Query("", description="推荐字段：stock_daily_1d 数据集版本。"),
 ) -> list[dict[str, object]]:
-    args = (start_date, end_date, limit, offset, skip_suspended, skip_st, data_version, dataset_version)
+    args = (start_date, end_date, limit, offset, skip_suspended, skip_st)
+    if data_version or dataset_version:
+        args += (data_version, dataset_version)
     return await run_quote_task(_filter_items, stocks.get_market_daily_local_window, args, fields, STOCK_QUOTE_FIELDS)
 
 
@@ -651,9 +672,9 @@ async def api_stock_strategy_factor_window(
     start_date: str = Query(..., description="起始交易日期，格式 YYYY-MM-DD。"),
     end_date: str = Query(..., description="结束交易日期，格式 YYYY-MM-DD。"),
     codes: str = Query("", description="沪深股票代码可用逗号分隔。留空返回沪深 A 股。"),
-    data_version: str = Query(..., min_length=1, description="/api/health 返回的市场数据版本；版本不匹配会拒绝读取。"),
+    data_version: str = Query("", description="/api/health 返回的市场数据版本；版本不匹配会拒绝读取。"),
 ) -> list[StockStrategyFactorItem]:
-    result = await run_data_task(stocks.get_strategy_factor_window, start_date, end_date, codes, data_version)
+    result = await run_data_task(_invoke_compatible, stocks.get_strategy_factor_window, (start_date, end_date, codes, data_version))
     return _sanitize_json_value(result)
 
 

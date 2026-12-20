@@ -6,7 +6,7 @@ from fastapi import APIRouter, Query
 
 from data_threads import run_data_task
 from services import indexes
-from services.common import filter_response_fields
+from services.common import filter_response_fields, require_index_codes
 
 
 router = APIRouter()
@@ -57,7 +57,8 @@ async def api_index_quotes(
     fields: str = Query("", description='按逗号指定返回字段，不传返回全部字段。'),
     limit: int = Query(200, ge=1, le=5000, description='返回记录上限。'),
 ) -> list[dict[str, object]]:
-    args = (index_code, index_codes, freq, trade_date, start_date, end_date, count, limit)
+    normalized_codes = require_index_codes(index_code, index_codes)
+    args = (normalized_codes[0], ",".join(normalized_codes[1:]), freq, trade_date, start_date, end_date, count, limit)
     return await run_data_task(_filter_items, indexes.get_quotes, args, fields, INDEX_QUOTE_FIELDS)
 
 

@@ -38,7 +38,8 @@ with catalog as materialized (
         listed_date,
         delisted_date
     from ref.stock
-    where market in ('SHSE','SZSE') and code <> '000000'
+    where ((market = 'SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market = 'SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'))
     order by code, (delisted_date is null) desc, listed_date desc, market
 ), requested_codes as materialized (
     select requested.code
@@ -56,10 +57,6 @@ with catalog as materialized (
         and catalog.listed_date <= %s::date
         and (catalog.delisted_date is null or catalog.delisted_date > %s::date)
         and catalog.listed_date < coalesce(catalog.delisted_date, date 'infinity')
-        and (
-            (catalog.market = 'SHSE' and left(catalog.code, 1) = '6')
-            or (catalog.market = 'SZSE' and left(catalog.code, 1) in ('0', '3'))
-        )
     )
 ), open_dates as materialized (
     select trade_date

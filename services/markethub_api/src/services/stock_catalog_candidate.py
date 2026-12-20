@@ -11,6 +11,7 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from quotemux.stock_scope import stock_market_condition
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _CODE = re.compile(r"^[0-9]{6}$")
@@ -27,7 +28,7 @@ _PUBLIC_FIELDS = (
     "area",
 )
 
-_AUTHORITATIVE_SOURCE_QUERY = """
+_AUTHORITATIVE_SOURCE_QUERY = f"""
 select stock.identity_status, stock.identity_source, stock.market, stock.code, stock.name,
        stock.authority_provider, stock.authority_input_id, item.input_id as evidence_input_id,
        stock.industry, stock.listing_board, stock.listed_date::text as listed_date,
@@ -38,6 +39,7 @@ left join audit.stock_authority_input_item item
  and item.market = stock.market
  and item.code = stock.code
 where stock.code <> '000000'
+  and {stock_market_condition('stock', market_column='market', code_column='code')}
 order by stock.code, stock.market
 """
 
@@ -62,7 +64,7 @@ with local_time as (
 )
 select max(calendar.trade_date)::text as trade_date
 from ref.trade_calendar calendar, local_time
-where calendar.exchange in ('SSE','SHSE','SZSE','BSE','BJSE')
+where calendar.exchange in ('SSE','SHSE','SZSE')
   and calendar.is_open
   and calendar.trade_date <= case
       when local_time.value::time < time '15:30' then local_time.value::date - 1

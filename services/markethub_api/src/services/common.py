@@ -1,6 +1,7 @@
 ﻿from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import re
 
 from fastapi import HTTPException
 from pydantic import BaseModel
@@ -28,11 +29,35 @@ def is_beijing_stock(code: str) -> bool:
     ) or value.startswith(("BJ", "BSE"))
 
 
+def is_ordinary_shsz_a_share(code: str) -> bool:
+    try:
+        raw = str(code).strip().upper()
+        if "." in raw:
+            base, suffix = raw.rsplit(".", 1)
+            if suffix not in {"SH", "SSE", "SHSE", "SZ", "SZSE", "XSHE", "XSHG"}:
+                return False
+            if suffix in {"SH", "SSE", "SHSE", "XSHG"} and not base.startswith(("600", "601", "603", "605", "688")):
+                return False
+            if suffix in {"SZ", "SZSE", "XSHE"} and not base.startswith(("000", "001", "002", "003", "300", "301", "302")):
+                return False
+        value = normalize_stock_code(code)
+    except (TypeError, ValueError):
+        return False
+    return bool(re.fullmatch(r"(?:600|601|603|605|688|000|001|002|003|300|301|302)\d{3}", value))
+
+
 def require_codes(code: str, codes: str) -> list[str]:
     values = ([code] if code else []) + split_csv(codes)
-    if any(is_beijing_stock(item) for item in values):
-        raise HTTPException(status_code=400, detail="当前股票范围仅支持沪深市场")
-    items = [normalize_stock_code(item) for item in values]
+    if not values:
+        raise HTTPException(status_code=400, detail="code 和 codes 至少需要传一个")
+    try:
+        if any(not is_ordinary_shsz_a_share(item) for item in values):
+            raise ValueError("out-of-scope stock identity")
+        items = [normalize_stock_code(item) for item in values]
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="当前股票范围仅支持沪深普通 A 股") from exc
+    if any(not is_ordinary_shsz_a_share(item) for item in items):
+        raise HTTPException(status_code=400, detail="当前股票范围仅支持沪深普通 A 股")
     items = [item for item in items if item]
     if not items:
         raise HTTPException(status_code=400, detail="code 和 codes 至少需要传一个")

@@ -14,6 +14,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from quotemux.infra.db.client import query_dataframe
+from quotemux.stock_scope import stock_market_condition
 from services.dataset_versions import STOCK_DAILY_DATASET_ID, dataset_version_from_state
 from services.request_timing import record_stage_ms
 
@@ -38,6 +39,13 @@ on conflict(dataset_id,dataset_version) do update set
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+_ORDINARY_STOCK_SCOPE = stock_market_condition("stock")
+_ORDINARY_DECISION_SCOPE = stock_market_condition("decision")
+_ORDINARY_DAILY_SCOPE = stock_market_condition("daily")
+_ORDINARY_FACT_SCOPE = stock_market_condition("fact")
+_ORDINARY_COVERAGE_SCOPE = stock_market_condition("coverage")
 
 
 class DatasetVersionChanged(RuntimeError):
@@ -67,8 +75,8 @@ with recovery_provisional as materialized (
           select 1 from recovery_provisional recovered
           where recovered.market=ref.stock.market and recovered.code=ref.stock.code
       ))
-      and ((market='SHSE' and left(code,1)='6')
-        or (market='SZSE' and left(code,1) in ('0','3'))
+      and ((market='SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market='SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$')
       )
     order by code,(delisted_date is null) desc,listed_date desc,market
 ), open_dates as materialized (
@@ -78,7 +86,7 @@ with recovery_provisional as materialized (
     select scope.trade_date, decision.market, decision.code, decision.action
     from audit.stock_daily_recovery_scope scope join open_dates using (trade_date)
     cross join lateral jsonb_to_recordset(scope.reviewed_changes) as decision(market text, code text, action text)
-    where decision.market in ('SHSE','SZSE')
+    where __ORDINARY_DECISION_SCOPE__
 ), dated_catalog as (
     select catalog.market,catalog.code,open_dates.trade_date
     from catalog cross join open_dates
@@ -138,20 +146,20 @@ with scopes as materialized (
 ), reviewed_sets as materialized (
     select scope.trade_date, stock.market, stock.code, 'active' as kind from scopes scope
     cross join lateral jsonb_to_recordset(scope.baseline_active) as stock(market text, code text)
-    where stock.market not in ('BJSE','BSE','BJ') or stock.market is null
+    where __ORDINARY_STOCK_SCOPE__
     union all
     select scope.trade_date, stock.market, stock.code, 'halted' as kind from scopes scope
     cross join lateral jsonb_to_recordset(scope.baseline_halted) as stock(market text, code text)
-    where stock.market not in ('BJSE','BSE','BJ') or stock.market is null
+    where __ORDINARY_STOCK_SCOPE__
 ), live_active as materialized (
     select scope.trade_date, stock.market, stock.code
     from scopes scope join ref.stock stock
       on stock.listed_date <= scope.trade_date
      and (stock.delisted_date is null or stock.delisted_date > scope.trade_date)
-    where stock.market in ('SHSE','SZSE') and stock.code <> '000000'
+    where __ORDINARY_STOCK_SCOPE__
       and stock.identity_status = 'authoritative'
-      and not (stock.market = 'SHSE' and left(stock.code,3) = '900')
-      and not (stock.market = 'SZSE' and left(stock.code,3) = '200')
+      and ((stock.market = 'SHSE' and stock.code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (stock.market = 'SZSE' and stock.code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'))
 ), live_sets as materialized (
     select trade_date,market,code,'active' as kind from live_active
     union all
@@ -168,7 +176,7 @@ with scopes as materialized (
 ), approved_priced as materialized (
     select scope.trade_date, stock.market, stock.code from scopes scope
     cross join lateral jsonb_to_recordset(scope.expected_priced) as stock(market text, code text)
-    where stock.market not in ('BJSE','BSE','BJ') or stock.market is null
+    where __ORDINARY_STOCK_SCOPE__
 ), calculated_priced as (
     select state.trade_date,state.market,state.code
     from query_read_daily_state state join scopes using (trade_date)
@@ -195,7 +203,7 @@ from (
     union all
     select daily.trade_date,daily.market,daily.code,'unexpected_fact',4
     from scopes scope join fact.stock_daily_1d daily using (trade_date)
-    where daily.market in ('SHSE','SZSE')
+    where __ORDINARY_DAILY_SCOPE__
       and not exists (
         select 1 from permitted_facts permitted
         where (permitted.trade_date,permitted.market,permitted.code)=(daily.trade_date,daily.market,daily.code)
@@ -203,7 +211,7 @@ from (
 ) mismatches
 order by trade_date,priority,market,code
 limit 1
-"""
+""".replace("__ORDINARY_STOCK_SCOPE__", _ORDINARY_STOCK_SCOPE).replace("__ORDINARY_DECISION_SCOPE__", _ORDINARY_DECISION_SCOPE).replace("__ORDINARY_DAILY_SCOPE__", _ORDINARY_DAILY_SCOPE)
 
 
 _INSERT_DAY_SQL = """
@@ -362,9 +370,9 @@ def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> 
     with _connect() as probe:
         _, generation, dataset_version = _dataset_state(probe)
         bounds = probe.execute(
-            "select max(first) first,max(last) last from ("
-            "select market,min(trade_date) first,max(trade_date) last from fact.stock_daily_1d "
-            "where market in ('SHSE','SZSE') group by market) market_bounds"
+            f"select max(first) first,max(last) last from ("
+            f"select market,min(trade_date) first,max(trade_date) last from fact.stock_daily_1d as fact "
+            f"where {_ORDINARY_FACT_SCOPE} group by market) market_bounds"
         ).fetchone()
     if bounds is None or bounds["first"] is None or bounds["last"] is None:
         raise RuntimeError("stock_daily_1d is empty")
@@ -551,8 +559,8 @@ def load_stock_daily_coverage_summary(
             "coalesce(sum(actual_rows),0)::bigint actual_total,"
             "coalesce(sum(missing_rows),0)::bigint missing_total,"
             "coalesce(sum(duplicate_rows),0)::bigint duplicate_total "
-            "from readmodel.stock_daily_coverage_day "
-            "where dataset_version=%s and market in ('SHSE','SZSE') and trade_date between %s::date and %s::date",
+            f"from readmodel.stock_daily_coverage_day as coverage "
+            f"where dataset_version=%s and {_ORDINARY_COVERAGE_SCOPE} and trade_date between %s::date and %s::date",
             (dataset_version, start_date, end_date),
         )
         row = day.iloc[0].to_dict() if len(day.index) == 1 else {}
@@ -563,8 +571,8 @@ def load_stock_daily_coverage_summary(
         gap_params += (codes,)
     gaps = query_dataframe(
         "select market,code,trade_date,reason,expected_rows,actual_rows "
-        "from readmodel.stock_daily_coverage_gap "
-        "where dataset_version=%s and market in ('SHSE','SZSE') and trade_date between %s::date and %s::date" + gap_filter +
+        f"from readmodel.stock_daily_coverage_gap as coverage "
+        f"where dataset_version=%s and {_ORDINARY_COVERAGE_SCOPE} and trade_date between %s::date and %s::date" + gap_filter +
         " order by trade_date,market,code limit 100",
         gap_params,
     )

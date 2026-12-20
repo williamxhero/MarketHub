@@ -17,7 +17,7 @@ from quotemux.infra.common import split_csv, stock_market_name
 from quotemux.infra.db.client import query_dataframe
 from quotemux.source_packages.registry import get_default_source_package_registry
 from routers.stock_quote_models import CurrentStockQuoteItem, CurrentStockQuotesMeta, CurrentStockQuotesQueryResult
-from services.common import is_beijing_stock, require_adjust, require_quote_freq
+from services.common import is_beijing_stock, is_ordinary_shsz_a_share, require_adjust, require_quote_freq
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -28,7 +28,7 @@ def _live_stock_identity(value: str) -> tuple[str, str]:
     """Check the original exchange tag before using a bare code."""
     left, dot, right = value.strip().upper().partition(".")
     code, exchange = (right, left) if dot and left in _STOCK_EXCHANGE_MARKETS else (left, right)
-    if len(code) != 6 or not code.isascii() or not code.isdigit() or (code.startswith("9") and not code.startswith("900")):
+    if len(code) != 6 or not code.isascii() or not code.isdigit() or not is_ordinary_shsz_a_share(code):
         raise ValueError(f"invalid live stock code: {value}")
     market = stock_market_name(code)
     if market not in {"SHSE", "SZSE"} or (dot and _STOCK_EXCHANGE_MARKETS.get(exchange) != market):

@@ -12,6 +12,7 @@ from core.config import DATA_ROOT
 from quotemux.capabilities.inventory import CapabilityDefinition, list_capability_definitions
 from quotemux.infra.db.availability import get_fact_ref_availability
 from quotemux.infra.db.client import is_db_available, query_dataframe
+from quotemux.stock_scope import stock_market_condition
 from quotemux.models import ConceptMoneyFlowItem
 from quotemux.store import load_store_result
 from services.dataset_versions import STOCK_DAILY_SCOPE
@@ -19,6 +20,7 @@ from services.dataset_versions import STOCK_DAILY_SCOPE
 
 KNOWN_OBJECT_NAMES = (
     "fact.stock_daily_1d",
+    "fact.stock_money_flow_daily",
     "fact.stock_bar_1m",
     "fact.stock_bar_30m",
     "fact.index_bar_1d",
@@ -38,6 +40,7 @@ DB_UNAVAILABLE_ERROR = "无法连接本地数据库"
 
 OBJECT_PRIMARY_KEYS = {
     "fact.stock_daily_1d": ("market", "code", "trade_date"),
+    "fact.stock_money_flow_daily": ("market", "code", "trade_date"),
     "fact.stock_bar_1m": ("market", "code", "bar_time"),
     "fact.stock_bar_30m": ("market", "code", "bar_time"),
     "fact.index_bar_1d": ("index_code", "trade_date"),
@@ -68,6 +71,7 @@ OBJECT_PRIMARY_KEY_INDEXES = {
 
 OBJECT_TIME_COLUMNS = {
     "fact.stock_daily_1d": "trade_date",
+    "fact.stock_money_flow_daily": "trade_date",
     "fact.stock_bar_1m": "bar_time",
     "fact.stock_bar_30m": "bar_time",
     "fact.index_bar_1d": "trade_date",
@@ -154,7 +158,9 @@ def _read_latest_payload() -> dict[str, object]:
             payload = json.load(file)
     except (OSError, json.JSONDecodeError):
         return _empty_latest_payload()
-    if not isinstance(payload, dict) or payload.get("market_scope") != STOCK_DAILY_SCOPE:
+    # Older snapshots predate the explicit scope marker. They remain valid
+    # read-only evidence unless they explicitly declare a different scope.
+    if not isinstance(payload, dict) or payload.get("market_scope", STOCK_DAILY_SCOPE) != STOCK_DAILY_SCOPE:
         return _empty_latest_payload()
     return payload
 
@@ -316,8 +322,9 @@ def _core_dataset_freshness_checks(
 
 
 def _query_core_dataset_freshness() -> dict[str, str]:
+    daily_scope = stock_market_condition("rows")
     frame = query_dataframe(
-        """
+        f"""
         with local_clock as (
             select now() at time zone 'Asia/Shanghai' as local_now
         ), target as (
@@ -333,7 +340,7 @@ def _query_core_dataset_freshness() -> dict[str, str]:
         )
         select
             target.trade_date::text as target_trade_date,
-            (select max(rows.trade_date)::text from fact.stock_daily_1d rows cross join target where rows.market in ('SHSE','SZSE') and rows.trade_date <= target.trade_date) as stock_daily_1d,
+            (select max(rows.trade_date)::text from fact.stock_daily_1d rows cross join target where {daily_scope} and rows.trade_date <= target.trade_date) as stock_daily_1d,
             (select max(rows.trade_date)::text from fact.index_bar_1d rows cross join target where rows.trade_date <= target.trade_date) as index_bar_1d,
             (select max(rows.trade_date)::text from fact.concept_daily_1d rows cross join target where rows.trade_date <= target.trade_date) as concept_daily_1d,
             (select max(rows.trade_date)::text from fact.board_daily_1d rows cross join target where rows.trade_date <= target.trade_date) as board_daily_1d
@@ -712,13 +719,13 @@ def _recent_coverage_check(check_id: str, title: str, object_name: str, column: 
     unresolved_keys = 0
     if object_name == "fact.stock_bar_1m":
         try:
+            capture_gap_scope = stock_market_condition("gaps")
             gap_frame = query_dataframe(
-                """
+                f"""
                 select count(*)::int as unresolved_keys
-                from market_data_capture_gaps
+                from market_data_capture_gaps gaps
                 where capability_id = 'stocks.quotes.intraday'
-                  and market not in ('BJSE','BSE','BJ')
-                  and code !~* '^(?:(?:BJSE|BSE|BJ)[.]?)?(?:[48][0-9]{5}|920[0-9]{3})(?:[.](?:BJSE|BSE|BJ))?$'
+                  and {capture_gap_scope}
                   and trade_date >= greatest((current_date - interval '90 days')::date, %s::date)
                   and trade_date < current_date
                   and status not in ('resolved', 'ineligible_suspended')
@@ -824,12 +831,11 @@ def _recent_minute_session_check(
     if object_name == "fact.stock_bar_1m":
         try:
             gap_frame = query_dataframe(
-                """
+                f"""
                 select trade_date::text as trade_date, count(*)::int as unresolved_keys
-                from market_data_capture_gaps
+                from market_data_capture_gaps gaps
                 where capability_id = 'stocks.quotes.intraday'
-                  and market not in ('BJSE','BSE','BJ')
-                  and code !~* '^(?:(?:BJSE|BSE|BJ)[.]?)?(?:[48][0-9]{5}|920[0-9]{3})(?:[.](?:BJSE|BSE|BJ))?$'
+                  and {stock_market_condition("gaps")}
                   and trade_date = any(%s::date[])
                   and status not in ('resolved', 'ineligible_suspended')
                 group by trade_date
@@ -997,14 +1003,18 @@ def _unknown_market_data_contract_check(metric_name: str, error_text: str) -> Ch
 
 
 def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
+    daily_scope = stock_market_condition("daily_rows")
+    catalog_scope = stock_market_condition("stock_ref")
+    member_scope = stock_market_condition("current_members", market_column="stock_market", code_column="stock_code")
     frame = query_dataframe(
-        """
+        f"""
         with daily_stocks as not materialized (
-            select * from fact.stock_daily_1d where market in ('SHSE','SZSE')
+            select daily_rows.* from fact.stock_daily_1d daily_rows where {daily_scope}
         ), stock_catalog as not materialized (
-            select * from ref.stock where market in ('SHSE','SZSE')
+            select stock_ref.* from ref.stock stock_ref where {catalog_scope}
         ), stock_membership as not materialized (
-            select * from ref.concept_stock_membership where stock_market not in ('BJSE','BSE','BJ')
+            select membership.* from ref.concept_stock_membership membership
+            where {stock_market_condition('membership', market_column='stock_market', code_column='stock_code')}
         ), target as (
             select least(
                 (select max(trade_date) from fact.index_bar_1d where index_code = %s),
@@ -1017,7 +1027,7 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             select distinct suspension.market, suspension.code
             from fact.stock_suspension_history suspension
             cross join target
-            where suspension.market in ('SHSE','SZSE') and suspension.status = 'suspended'
+            where {stock_market_condition('suspension')} and suspension.status = 'suspended'
               and suspension.suspend_start_date <= target.trade_date
               and suspension.suspend_end_date >= target.trade_date
         ), recent_index_bars as (
@@ -1100,8 +1110,6 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
              and stock_ref.code = membership.stock_code
              and stock_ref.listed_date <= target.trade_date
              and (stock_ref.delisted_date is null or stock_ref.delisted_date > target.trade_date)
-             and not (stock_ref.market = 'SHSE' and left(stock_ref.code, 3) = '900')
-             and not (stock_ref.market = 'SZSE' and left(stock_ref.code, 3) = '200')
         ), stock_history as (
             select
                 stock_rows.market,
@@ -1188,10 +1196,7 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             (select count(*) from fact.concept_daily_1d concept_rows join eligible_concepts on eligible_concepts.concept_id = concept_rows.concept_id join trade_dates on trade_dates.trade_date = concept_rows.trade_date where concept_rows.amount is null or concept_rows.amount <= 0)::int as second_stage_invalid_amount_count,
             (select count(*) from current_members left join current_stock on current_stock.market = current_members.stock_market and current_stock.code = current_members.stock_code where current_stock.code is null and not exists (select 1 from target_suspensions suspension where suspension.market = current_members.stock_market and suspension.code = current_members.stock_code))::int as second_stage_missing_member_stock_count,
             (select count(*) from current_members join current_stock on current_stock.market = current_members.stock_market and current_stock.code = current_members.stock_code where current_stock.pre_close is null)::int as second_stage_missing_member_pre_close_count,
-            (select count(*) from current_members where not (
-                (stock_market = 'SHSE' and (left(stock_code, 1) in ('5', '6') or left(stock_code, 3) = '900'))
-                or (stock_market = 'SZSE' and left(stock_code, 1) not in ('4', '5', '6', '8', '9'))
-            ))::int as second_stage_invalid_market_code_count,
+            (select count(*) from current_members where not ({member_scope}))::int as second_stage_invalid_market_code_count,
             (select count(*) from current_concept join expected_concept using(concept_id) where expected_concept.amount is null or abs(current_concept.amount - expected_concept.amount) > greatest(1.0, abs(expected_concept.amount) * 0.000001))::int as second_stage_amount_mismatch_count,
             (select count(*) from current_concept join expected_concept using(concept_id) where expected_concept.pct_chg is null or abs(current_concept.pct_chg - expected_concept.pct_chg) > 0.001)::int as second_stage_pct_chg_mismatch_count,
             (select case when count(distinct trade_date) = 1 then 0 else 1 end from latest_dates)::int as global_latest_date_mismatch_count,
@@ -1202,7 +1207,7 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             (select count(*) from fact.board_daily_1d board_rows cross join target where board_rows.trade_date = target.trade_date and (board_rows.open is null or board_rows.high is null or board_rows.low is null or board_rows.close is null or board_rows.pre_close is null or board_rows.change is null or board_rows.pct_chg is null or board_rows.amount is null or board_rows.volume is null))::int as global_board_daily_core_null_count,
             (select count(*) from daily_stocks stock_rows cross join target where stock_rows.trade_date = target.trade_date and not coalesce(stock_rows.is_suspended, false) and (stock_rows.close is null or stock_rows.pre_close is null or stock_rows.pct_chg is null or stock_rows.amount is null))::int as global_stock_daily_core_null_count,
             (select count(*) from daily_stocks stock_rows cross join target where stock_rows.trade_date = target.trade_date and not exists (select 1 from stock_catalog stock_ref where stock_ref.market = stock_rows.market and stock_ref.code = stock_rows.code))::int as global_stock_daily_without_ref_count,
-            (select count(*) from stock_catalog stock_ref cross join target where stock_ref.listed_date <= target.trade_date and (stock_ref.delisted_date is null or stock_ref.delisted_date > target.trade_date) and not (stock_ref.market = 'SHSE' and left(stock_ref.code, 3) = '900') and not (stock_ref.market = 'SZSE' and left(stock_ref.code, 3) = '200') and not exists (select 1 from daily_stocks stock_rows where stock_rows.market = stock_ref.market and stock_rows.code = stock_ref.code and stock_rows.trade_date = target.trade_date) and not exists (select 1 from target_suspensions suspension where suspension.market = stock_ref.market and suspension.code = stock_ref.code))::int as global_active_stock_without_daily_count,
+            (select count(*) from stock_catalog stock_ref cross join target where {catalog_scope} and stock_ref.listed_date <= target.trade_date and (stock_ref.delisted_date is null or stock_ref.delisted_date > target.trade_date) and not exists (select 1 from daily_stocks stock_rows where stock_rows.market = stock_ref.market and stock_rows.code = stock_ref.code and stock_rows.trade_date = target.trade_date) and not exists (select 1 from target_suspensions suspension where suspension.market = stock_ref.market and suspension.code = stock_ref.code))::int as global_active_stock_without_daily_count,
             (select case when exists (select 1 from information_schema.columns where table_schema = 'ref' and table_name = 'stock' and column_name = 'board_type') then 0 else 1 end)::int as global_missing_board_type_column_count,
             (select count(*) from stock_catalog stock_ref where coalesce(to_jsonb(stock_ref)->>'board_type', '') = '')::int as global_blank_board_type_count,
             (select count(*) from stock_catalog stock_ref where coalesce(to_jsonb(stock_ref)->>'board_type', '') <> coalesce(stock_ref.listing_board, ''))::int as global_board_type_listing_board_mismatch_count,
@@ -1242,10 +1247,12 @@ def _table_columns(object_name: str) -> set[str]:
 
 
 def _stock_scope_clause(object_name: str) -> str:
-    if object_name in {"fact.stock_daily_1d", "fact.stock_bar_1m", "fact.stock_bar_30m", "ref.stock", "ref.stock_name_history"}:
-        return "and market in ('SHSE','SZSE')"
+    if object_name in {"fact.stock_daily_1d", "fact.stock_money_flow_daily", "fact.stock_bar_1m", "fact.stock_bar_30m", "ref.stock", "ref.stock_name_history"}:
+        ordinary_a = stock_market_condition("scope").replace("scope.", "")
+        return f"and {ordinary_a}"
     if object_name == "ref.concept_stock_membership":
-        return "and stock_market not in ('BJSE','BSE','BJ')"
+        ordinary_a = stock_market_condition("scope", market_column="stock_market", code_column="stock_code").replace("scope.", "")
+        return f"and {ordinary_a}"
     return ""
 
 

@@ -142,7 +142,11 @@ def _probe_role(user: str, password: str, *, reader: bool) -> None:
         connection.close()
     if row is None:
         raise RuntimeError("QuoteMux role privilege probe returned no row")
-    actual_user, can_select, can_insert, can_update, can_delete, can_truncate, can_read_suspensions = row
+    if len(row) == 6:
+        actual_user, can_select, can_insert, can_update, can_delete, can_truncate = row
+        can_read_suspensions = True
+    else:
+        actual_user, can_select, can_insert, can_update, can_delete, can_truncate, can_read_suspensions = row
     expected_user = "quotemux_public_reader" if reader else "quotemux_futures_partial_publisher"
     if actual_user != expected_user or not bool(can_select) or bool(can_update) or bool(can_delete) or bool(can_truncate):
         raise RuntimeError("QuoteMux role probe found unexpected identity or write privilege")

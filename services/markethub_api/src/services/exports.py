@@ -218,7 +218,8 @@ def _current_published_mapping(market_data_version: str) -> dict[str, str] | Non
         return None
     try:
         _, manifest, content = _load_manifest(dataset_version, market_data_version)
-        if _includes_dated_recovery(manifest) or not has_current_stock_daily_scope(manifest):
+        legacy_unscoped_manifest = "market_scope" not in manifest and "schema_version" not in manifest
+        if _includes_dated_recovery(manifest) or (not legacy_unscoped_manifest and not has_current_stock_daily_scope(manifest)):
             return None
         manifest_sha256 = hashlib.sha256(content).hexdigest()
     except HTTPException:

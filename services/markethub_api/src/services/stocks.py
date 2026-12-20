@@ -12,7 +12,7 @@ from core.config import DEFAULT_LIMIT
 from quotemux import QuoteMux, QuoteMuxPublicReader, StockQuotesRequest
 from quotemux.infra.db.client import query_dataframe
 from quotemux.models import AdjFactorItem, AuditItem, AuctionItem, BSECodeMappingItem, CcassHoldingDetailItem, CcassHoldingItem, ChipDistributionItem, ChipPerformanceItem, DisclosureDateItem, DividendItem, DividendPage, ExpressItem, ForecastItem, HKConnectHoldingItem, HKConnectTargetItem, HLSignalItem, LimitOrderAmountItem, MainBusinessItem, ManagementRewardItem, NameHistoryItem, NineTurnItem, PledgeDetailItem, PledgeStatItem, RepurchaseItem, ResearchReportItem, RightsIssueItem, RightsIssuePage, ShareChangeItem, ShareholderChangeItem, ShareholderCountItem, ShareholderTop10Item, StockAHComparisonItem, StockArchiveItem, StockBasicInfo, StockDailyBasicItem, StockDailyMarketValueItem, StockDailyValuationItem, StockFinanceIndicatorItem, StockFinancialPitRawItem, StockFinancialStatementItem, StockManagerItem, StockMarginItem, StockMoneyFlowItem, StockPremarketItem, StockProfileItem, StockQuoteItem, StockQuotesQueryResult, StockRiskFlagItem, StockStrategyFactorItem, SurveyItem, TechnicalFactorItem, UnlockScheduleItem
-from services.common import is_beijing_stock, require_adjust, require_codes, require_money_flow_view, require_quote_freq, require_report_type
+from services.common import is_ordinary_shsz_a_share, require_adjust, require_codes, require_money_flow_view, require_quote_freq, require_report_type
 from services.market_data_version import require_market_data_version
 from services.dataset_versions import STOCK_DAILY_DATASET_ID, current_dataset_version, require_dataset_version
 from services.request_timing import record_stage_ms
@@ -60,8 +60,8 @@ with open_dates as (
     select market, code, listed_date, delisted_date
     from ref.stock
     where (
-        (market = 'SHSE' and left(code, 1) = '6')
-        or (market = 'SZSE' and left(code, 1) in ('0', '3'))
+        (market = 'SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market = 'SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$')
     )
       and (%s = '' or code = any(%s))
 ), expected_rows as (
@@ -554,13 +554,13 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str, data_
         items = _QUOTEMUX.stocks.get_strategy_factor_window(start_date, end_date, actual_codes_csv)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    # Older providers may still return a mixed snapshot for an all-market window.
-    items = [item for item in items if not is_beijing_stock(item.code)]
+    # Keep candidate and research windows inside the current SH/SZ ordinary-A scope.
+    items = [item for item in items if is_ordinary_shsz_a_share(item.code)]
     keys = {(item.trade_date, item.code) for item in items}
     requested = set(actual_codes)
     invalid = len(keys) != len(items) or any(
         len(code) != 6 or not code.isascii() or not code.isdigit()
-        or not code.startswith(("6", "0", "3"))
+        or not is_ordinary_shsz_a_share(code)
         or (requested and code not in requested)
         or not start_date <= trade_date <= end_date
         for trade_date, code in keys
@@ -590,8 +590,8 @@ def get_strategy_factor_window(start_date: str, end_date: str, codes: str, data_
 
 def _require_strategy_factor_codes(codes: str) -> list[str]:
     normalized = require_codes("", codes)
-    if any(len(code) != 6 or not code.isascii() or not code.isdigit() for code in normalized):
-        raise HTTPException(status_code=400, detail="策略窗口仅接受沪深六位股票代码")
+    if any(not is_ordinary_shsz_a_share(code) for code in normalized):
+        raise HTTPException(status_code=400, detail="策略窗口仅接受沪深普通 A 股代码")
     return normalized
 
 

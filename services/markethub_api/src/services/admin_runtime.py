@@ -89,6 +89,8 @@ WARMUP_FINISHED_ITEM_STATUSES = (WARMUP_ITEM_STATUS_SUCCESS, WARMUP_ITEM_STATUS_
 WARMUP_SCHEMA_SQL = (
     "create table if not exists admin_warmup_tasks (task_id text primary key, status text not null, created_at timestamp without time zone not null default now(), started_at timestamp without time zone, finished_at timestamp without time zone, error_message text not null default '')",
     "create table if not exists admin_warmup_items (task_id text not null references admin_warmup_tasks(task_id) on delete cascade, position integer not null, capability_id text not null, status text not null, capture_run_id bigint, started_at timestamp without time zone, finished_at timestamp without time zone, error_message text not null default '', detail_json jsonb not null default '{}'::jsonb, primary key (task_id, position))",
+    "alter table if exists admin_warmup_tasks add column if not exists created_at timestamp without time zone not null default now(), add column if not exists started_at timestamp without time zone, add column if not exists finished_at timestamp without time zone, add column if not exists error_message text not null default ''",
+    "alter table if exists admin_warmup_items add column if not exists capture_run_id bigint, add column if not exists started_at timestamp without time zone, add column if not exists finished_at timestamp without time zone, add column if not exists error_message text not null default '', add column if not exists detail_json jsonb not null default '{}'::jsonb",
     "create index if not exists idx_admin_warmup_tasks_created_at on admin_warmup_tasks (created_at desc)",
     "create index if not exists idx_admin_warmup_tasks_status on admin_warmup_tasks (status, created_at desc)",
     "create index if not exists idx_admin_warmup_items_task_position on admin_warmup_items (task_id, position asc)",
@@ -96,6 +98,8 @@ WARMUP_SCHEMA_SQL = (
 
 _WARMUP_SCHEMA_READY = False
 _WARMUP_SCHEMA_FAILED = False
+_WARMUP_SCHEMA_ERROR = ''
+_WARMUP_SCHEMA_LOCK = threading.Lock()
 
 
 def _swagger_operation_href(api_path: str, openapi_schema: dict[str, object] | None) -> str:
@@ -1486,18 +1490,36 @@ def _serialize_datetime(value: object) -> str:
 
 
 def _ensure_warmup_schema() -> bool:
-    global _WARMUP_SCHEMA_FAILED, _WARMUP_SCHEMA_READY
+    global _WARMUP_SCHEMA_ERROR, _WARMUP_SCHEMA_FAILED, _WARMUP_SCHEMA_READY
     if _WARMUP_SCHEMA_READY:
         return True
-    if _WARMUP_SCHEMA_FAILED:
-        return False
-    for statement in WARMUP_SCHEMA_SQL:
-        if not execute_sql(statement):
-            _WARMUP_SCHEMA_FAILED = True
-            return False
-    _WARMUP_SCHEMA_READY = True
-    _WARMUP_SCHEMA_FAILED = False
-    return True
+    with _WARMUP_SCHEMA_LOCK:
+        if _WARMUP_SCHEMA_READY:
+            return True
+        # A failed attempt can be caused by a temporary connection or pool
+        # outage.  Keep the diagnostic flag, but allow the next request to
+        # retry instead of permanently disabling the warmup API for this
+        # process.
+        _WARMUP_SCHEMA_ERROR = ''
+        for position, statement in enumerate(WARMUP_SCHEMA_SQL, start=1):
+            try:
+                statement_ok = execute_sql(statement)
+            except Exception as exc:
+                statement_ok = False
+                _WARMUP_SCHEMA_ERROR = f'warmup schema DDL {position}/{len(WARMUP_SCHEMA_SQL)} raised {type(exc).__name__}: {exc}'
+            if not statement_ok:
+                if _WARMUP_SCHEMA_ERROR == '':
+                    _WARMUP_SCHEMA_ERROR = f'warmup schema DDL {position}/{len(WARMUP_SCHEMA_SQL)} returned false'
+                _WARMUP_SCHEMA_FAILED = True
+                return False
+        _WARMUP_SCHEMA_READY = True
+        _WARMUP_SCHEMA_FAILED = False
+        _WARMUP_SCHEMA_ERROR = ''
+        return True
+
+
+def _warmup_schema_failure_message() -> str:
+    return _WARMUP_SCHEMA_ERROR or 'warmup schema 初始化失败'
 
 
 def _normalize_warmup_capability_ids(capability_ids: tuple[str, ...]) -> tuple[str, ...]:
@@ -1606,7 +1628,7 @@ def get_warmup_task(task_id: str) -> dict[str, object]:
 def create_warmup_task(capability_ids: tuple[str, ...]) -> dict[str, object]:
     normalized_ids = _normalize_warmup_capability_ids(capability_ids)
     if not _ensure_warmup_schema():
-        raise RuntimeError('warmup schema 初始化失败')
+        raise RuntimeError(_warmup_schema_failure_message())
     active_rows = query_dataframe(
         'select task_id from admin_warmup_tasks where status in (%s, %s) order by created_at desc limit 1',
         WARMUP_ACTIVE_TASK_STATUSES,
@@ -1625,7 +1647,7 @@ def create_warmup_task(capability_ids: tuple[str, ...]) -> dict[str, object]:
 
 def run_warmup_task(task_id: str) -> dict[str, object]:
     if not _ensure_warmup_schema():
-        raise RuntimeError('warmup schema 初始化失败')
+        raise RuntimeError(_warmup_schema_failure_message())
     with _WARMUP_RUNNER_LOCK:
         execute_sql(
             'update admin_warmup_tasks set status = %s, started_at = coalesce(started_at, now()), error_message = %s where task_id = %s and status = %s',

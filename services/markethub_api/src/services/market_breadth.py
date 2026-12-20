@@ -19,7 +19,8 @@ BREADTH_SQL = """
 with catalog as materialized (
     select distinct on (code) market,code,listed_date,delisted_date
     from ref.stock
-    where market in ('SHSE','SZSE') and code <> '000000'
+    where ((market='SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market='SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'))
     order by code,(delisted_date is null) desc,listed_date desc,market
 ), universe as materialized (
     select market,code
@@ -27,8 +28,6 @@ with catalog as materialized (
     where listed_date is not null
       and listed_date <= %(trade_date)s::date
       and (delisted_date is null or %(trade_date)s::date < delisted_date)
-      and ((market='SHSE' and left(code,1)='6')
-        or (market='SZSE' and left(code,1) in ('0','3')))
 ), classified as materialized (
     select u.market,u.code,b.loaded_at,
            (b.code is not null
@@ -152,7 +151,7 @@ def build_market_breadth(
         "universe": {
             "contract": UNIVERSE_CONTRACT,
             "markets": ["SHSE", "SZSE"],
-            "security_scope": "A shares only; SHSE 6*, SZSE 0*/3*",
+            "security_scope": "ordinary A shares only; SHSE 600/601/603/605/688, SZSE 000/001/002/003/300/301/302",
             "eligibility": "listed_date <= trade_date < delisted_date",
             "suspension_policy": "eligible suspended securities remain in universe and require dated suspension evidence",
         },

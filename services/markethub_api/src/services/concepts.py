@@ -25,3 +25,15 @@ def get_alias_group(concept_id: str, trade_date: str) -> ConceptAliasGroupItem:
     if concept_id == "":
         raise HTTPException(status_code=400, detail="concept_id 必填")
     return _QUOTEMUX.concept_aliases.get_alias_group(concept_id, trade_date)
+
+
+def get_quotes(*args: object):
+    from services import concepts_runtime
+
+    return concepts_runtime.get_quotes(*args)
+
+
+def get_market_money_flow(*args: object):
+    from services import concepts_runtime
+
+    return concepts_runtime.get_market_money_flow(*args)
