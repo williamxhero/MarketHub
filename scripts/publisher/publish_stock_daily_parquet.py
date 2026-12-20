@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -17,6 +18,17 @@ import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 from psycopg.rows import dict_row
+
+_MARKETHUB_API_SRC = Path(__file__).resolve().parents[2] / "services" / "markethub_api" / "src"
+if str(_MARKETHUB_API_SRC) not in sys.path:
+    sys.path.insert(0, str(_MARKETHUB_API_SRC))
+_QUOTEMUX_SRC = Path(__file__).resolve().parents[3] / "QuoteMux" / "src"
+if str(_QUOTEMUX_SRC) not in sys.path:
+    sys.path.insert(0, str(_QUOTEMUX_SRC))
+_QUOTEMUX_PACKAGES = Path(__file__).resolve().parents[3] / "QuoteMux_Packages"
+if str(_QUOTEMUX_PACKAGES) not in sys.path:
+    sys.path.insert(0, str(_QUOTEMUX_PACKAGES))
+
 from services.daily_coverage_read_model import (
     ensure_current_stock_daily_coverage,
     inspect_stock_daily_day,
@@ -41,6 +53,11 @@ try:
         plan_partition,
     )
 except ModuleNotFoundError:  # pragma: no cover - used by the standalone deployed copy
+    import sys
+
+    publisher_directory = str(Path(__file__).resolve().parent)
+    if publisher_directory not in sys.path:
+        sys.path.insert(0, publisher_directory)
     from stock_daily_partition_lifecycle import (
         PARTITION_SCHEMA_VERSION,
         PARTITION_SOURCE_IDENTITY_VERSION,
@@ -132,7 +149,8 @@ with bounds as not materialized (
     select distinct scope.trade_date,stock.market,stock.code
     from reviewed_scope scope
     cross join lateral jsonb_to_recordset(scope.expected_priced) as stock(market text, code text)
-    where stock.market in ('SHSE','SZSE')
+    where (stock.market='SHSE' and stock.code ~ '^(600|601|603|605|688)[0-9]{3}$')
+       or (stock.market='SZSE' and stock.code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$')
 )
 """
 
@@ -146,8 +164,8 @@ _COVERAGE_SQL = _PUBLICATION_SCOPE_SQL + """
       and (delisted_date is null or delisted_date > bounds.first)
       and listed_date < coalesce(delisted_date,date 'infinity')
       and (
-        (market='SHSE' and left(code,1)='6')
-        or (market='SZSE' and left(code,1) in ('0','3'))
+        (market='SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market='SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$')
       )
 ), open_dates as materialized (
     select trade_date from ref.trade_calendar cross join bounds
@@ -195,8 +213,8 @@ where b.market in ('SHSE','SZSE')
     or (
         scope.trade_date is null and s.code is not null
         and (
-            (b.market='SHSE' and left(b.code,1)='6')
-            or (b.market='SZSE' and left(b.code,1) in ('0','3'))
+            (b.market='SHSE' and b.code ~ '^(600|601|603|605|688)[0-9]{3}$')
+            or (b.market='SZSE' and b.code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$')
         )
         and (s.listed_date is null or s.listed_date<=b.trade_date)
         and (s.delisted_date is null or b.trade_date<s.delisted_date)
