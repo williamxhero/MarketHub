@@ -10,6 +10,12 @@ def test_universe_requires_positive_listing_qualification() -> None:
     assert "trade_date)s::date < delisted_date" in BREADTH_SQL.lower()
 
 
+def test_universe_is_limited_to_ordinary_shsz_a_share_ranges() -> None:
+    assert "^(600|601|603|605|688)[0-9]{3}$" in BREADTH_SQL
+    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in BREADTH_SQL
+    assert "left(code,1)='6'" not in BREADTH_SQL
+
+
 def test_complete_close_breadth_has_disjoint_universe_accounting() -> None:
     result = build_market_breadth(
         trade_date="2026-09-02",

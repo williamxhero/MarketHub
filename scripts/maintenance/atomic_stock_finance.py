@@ -10,7 +10,7 @@ from psycopg import sql
 import backfill_stock_market_indicators as indicators
 import backfill_stock_money_flow as money_flow
 from backfill_contracts import (
-    EXCLUDE_BEIJING_SQL,
+    ORDINARY_A_SHARE_FILTER,
     active_stock_universe,
     backfill_file_rows,
     require_complete_rows,
@@ -61,10 +61,10 @@ def _read_financial_digests(cursor, markets: dict[str, str], days: dict | None =
     for stage, fields in FINANCIAL_FIELDS.items():
         rows = cursor.execute(sql.SQL("""
             select market, code, {}, source from {}
-            where trade_date = %s::date and {}
+            where trade_date = %s::date and ({})
             order by market collate "C", code collate "C"
         """).format(sql.SQL(", ").join(map(sql.Identifier, fields)), sql.Identifier("fact", f"stock_{stage}_daily"),
-                    sql.SQL(EXCLUDE_BEIJING_SQL)), (APPROVED_DAY,)).fetchall()
+                    sql.SQL(ORDINARY_A_SHARE_FILTER)), (APPROVED_DAY,)).fetchall()
         if len(rows) != len(expected_keys) or {(row["market"], row["code"]) for row in rows} != expected_keys:
             raise RuntimeError(f"stock financial rows differ from the approved universe: {stage}")
         expected_rows = None

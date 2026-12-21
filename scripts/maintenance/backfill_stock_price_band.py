@@ -14,10 +14,11 @@ import sys
 import tempfile
 
 from backfill_contracts import (
-    EXCLUDE_BEIJING_SQL,
     MARKET_SCOPE,
     MAX_WORKER_STATE_BYTES,
     MIN_ACTIVE_BACKFILL_STOCKS,
+    ORDINARY_A_SHARE_CODES,
+    ORDINARY_A_SHARE_FILTER,
     load_backfill_source_handlers,
     unique_json_keys,
     validate_completed_trade_dates,
@@ -212,7 +213,7 @@ def _trade_dates(cursor, start: str, end: str) -> list[str]:
         select to_char(trade_date, 'YYYYMMDD') as day from (
             select trade_date from ref.trade_calendar where exchange='SHSE' and is_open
             union select trade_date from audit.stock_daily_recovery_scope
-            union select trade_date from fact.stock_daily_1d where {EXCLUDE_BEIJING_SQL}
+            union select trade_date from fact.stock_daily_1d where ({ORDINARY_A_SHARE_FILTER})
         ) dates where trade_date between %s::date and %s::date order by trade_date
     """, (start, end))
     return [row["day"] for row in cursor.fetchall()]
@@ -224,8 +225,10 @@ def _keys(rows: list[dict]) -> dict[str, str]:
     markets = {}
     for row in rows:
         code, market = row["code"], row["market"]
+        pattern = ORDINARY_A_SHARE_CODES.get(market)
         if (not isinstance(code, str) or not re.fullmatch("[0-9]{6}", code) or code in markets
-                or market not in MARKETS or stock_market_name(code) != market):
+                or market not in MARKETS or pattern is None or not pattern.fullmatch(code)
+                or stock_market_name(code) != market):
             raise RuntimeError(f"无效或重复的价格带证券: {market} {code}")
         markets[code] = market
     return markets
@@ -234,7 +237,12 @@ def _keys(rows: list[dict]) -> dict[str, str]:
 def _reviewed_rows(rows: list[dict]) -> list[dict]:
     # Compare the Shanghai/Shenzhen projection of the historical receipt.
     # Its digest still binds the original row.
-    return [row for row in rows if row["market"] not in ("BJSE", "BSE", "BJ")]
+    return [
+        row for row in rows
+        if isinstance(row.get("code"), str)
+        and (pattern := ORDINARY_A_SHARE_CODES.get(row.get("market"))) is not None
+        and pattern.fullmatch(row["code"])
+    ]
 
 
 def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
@@ -243,7 +251,7 @@ def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
         raise RuntimeError(f"缺少开市交易日: {day}")
     cursor.execute(f"""
         select market, code, is_suspended, amount from fact.stock_daily_1d
-        where trade_date = %s and {EXCLUDE_BEIJING_SQL}
+        where trade_date = %s and ({ORDINARY_A_SHARE_FILTER})
     """, (day,))
     daily = cursor.fetchall()
     markets = _keys(daily)
@@ -346,7 +354,7 @@ def _checked_rows(day: str, markets: dict[str, str], items: list[dict]) -> dict[
 def _read_facts(cursor, day: str) -> dict[tuple, tuple]:
     cursor.execute(f"""
         select market, code, upper_limit, lower_limit, price_band_status, source_evidence_sha256, source
-        from fact.stock_price_band_daily where trade_date = %s and {EXCLUDE_BEIJING_SQL}
+        from fact.stock_price_band_daily where trade_date = %s and ({ORDINARY_A_SHARE_FILTER})
     """, (day,))
     rows = cursor.fetchall()
     _keys(rows)
@@ -372,7 +380,7 @@ def _digest(rows: dict[tuple, tuple]) -> str:
 def _check_daily(cursor, day: str, expected: dict[tuple, tuple]) -> None:
     cursor.execute(f"""
         select market, code, low, high from fact.stock_daily_1d
-        where trade_date = %s and not coalesce(is_suspended, false) and {EXCLUDE_BEIJING_SQL}
+        where trade_date = %s and not coalesce(is_suspended, false) and ({ORDINARY_A_SHARE_FILTER})
     """, (day,))
     for row in cursor.fetchall():
         key = row["market"], row["code"]

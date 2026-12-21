@@ -106,7 +106,7 @@ class _UnhealthySnapshotVersionConnection:
         return False
 
     def execute(self, sql: str, _params: object) -> _Result:
-        if "join readmodel.stock_catalog_version" in sql:
+        if "join only readmodel.stock_catalog_version" in sql:
             return _Result(None)
         return _Result(
             {
@@ -413,11 +413,13 @@ def test_concurrent_pages_stay_with_their_pinned_immutable_snapshot(
         ],
     )
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        old_page_one = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 0, "mhf-v1-old")
-        old_page_two = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 1, "mhf-v1-old")
-        new_page_one = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 0, "mhf-v1-new")
+    # Establish the old projection's offset-zero pin before requesting page two.
+    # The public contract requires callers to pin pagination from the first page.
+    old_page_one = stocks.get_catalog("", "", "", "", True, 1, 0, "mhf-v1-old:shsz-v1")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        old_page_two = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 1, "mhf-v1-old:shsz-v1")
+        new_page_one = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 0, "mhf-v1-new:shsz-v1")
 
-    assert old_page_one.result()[0].name == "mhc-v1-old-page-0"
+    assert old_page_one[0].name == "mhc-v1-old-page-0"
     assert old_page_two.result()[0].name == "mhc-v1-old-page-1"
     assert new_page_one.result()[0].name == "mhc-v1-new-page-0"

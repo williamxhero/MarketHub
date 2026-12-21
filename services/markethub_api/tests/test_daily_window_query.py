@@ -144,6 +144,12 @@ def test_payload_enforces_daily_universe_and_dates() -> None:
         _payload(page_size=100001)
 
 
+def test_catalog_scope_is_limited_to_ordinary_shsz_a_share_ranges() -> None:
+    assert "^(600|601|603|605|688)[0-9]{3}$" in daily_window._BASE_CTE
+    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in daily_window._BASE_CTE
+    assert "left(catalog.code, 1)" not in daily_window._BASE_CTE
+
+
 def test_build_response_uses_keyset_cursor_and_gzip_without_changing_json(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(daily_window, "_load_coverage_uncached", lambda _payload: (_coverage_row().iloc[0].to_dict(), json.loads(_coverage_row().iloc[0]["coverage_json"])))
 
@@ -347,7 +353,9 @@ def test_v2_sql_is_read_only_and_deterministically_sorted() -> None:
     assert "order by daily_rows.trade_date, daily_rows.code" in daily_window._PAGE_QUERY
     assert "order by delivered.trade_date, delivered.code" in daily_window._PAGE_QUERY
     assert "daily_rows.trade_date < universe.delisted_date" in daily_window._PAGE_QUERY
-    assert "date '2021-11-15'" in daily_window._BASE_CTE
+    assert "^(600|601|603|605|688)[0-9]{3}$" in daily_window._BASE_CTE
+    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in daily_window._BASE_CTE
+    assert "stock_code_migration" not in daily_window._BASE_CTE
 
 
 def test_v2_route_is_discoverable_and_returns_items_meta(monkeypatch: pytest.MonkeyPatch) -> None:

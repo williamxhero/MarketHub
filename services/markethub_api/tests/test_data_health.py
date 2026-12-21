@@ -538,8 +538,10 @@ def test_market_data_contract_excludes_b_shares_without_full_daily_provider_cont
 
     data_health._query_market_data_contract_metrics("000001")
 
-    assert "stock_ref.market = 'SHSE' and left(stock_ref.code, 3) = '900'" in captured_query
-    assert "stock_ref.market = 'SZSE' and left(stock_ref.code, 3) = '200'" in captured_query
+    assert "stock_ref.code ~ '^(600|601|603|605|688)[0-9]{3}$'" in captured_query
+    assert "stock_ref.code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'" in captured_query
+    assert "left(stock_ref.code, 3) = '900'" not in captured_query
+    assert "left(stock_ref.code, 3) = '200'" not in captured_query
 
 
 def test_market_data_contract_uses_canonical_concept_membership_snapshot(monkeypatch) -> None:

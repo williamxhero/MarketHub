@@ -331,7 +331,7 @@ def _check_reviewed_quote_values(cursor, trade_date: str, rows: list[tuple]) -> 
     cursor.execute(
         f"""
         select market, code, close, volume, amount from fact.stock_daily_1d
-        where trade_date = %s::date and coalesce(amount, 0) > 0 and {ORDINARY_A_SHARE_FILTER}
+        where trade_date = %s::date and coalesce(amount, 0) > 0 and ({ORDINARY_A_SHARE_FILTER})
         """,
         (trade_date,),
     )

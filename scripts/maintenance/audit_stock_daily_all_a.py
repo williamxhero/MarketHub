@@ -14,30 +14,20 @@ from psycopg.rows import dict_row
 
 AUDIT_SQL = """
 with catalog as materialized (
-    select distinct on (code) market,code,listed_date,delisted_date
+    select distinct on (market,code) market,code,listed_date,delisted_date
     from ref.stock
     where code <> '000000'
-    order by code,(delisted_date is null) desc,listed_date desc,market
+      and ((market='SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market='SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'))
+    order by market,code,(delisted_date is null) desc,listed_date desc
 ), universe as materialized (
     select market,code,
-           case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end as listed_date,
+           listed_date,
            delisted_date
     from catalog
-    where (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) <= %(end)s::date
+    where listed_date <= %(end)s::date
       and (delisted_date is null or delisted_date > %(start)s::date)
-      and (case when market='BJSE' then greatest(listed_date,date '2021-11-15') else listed_date end) < coalesce(delisted_date,date 'infinity')
-      and ((market='SHSE' and left(code,1)='6')
-        or (market='SZSE' and left(code,1) in ('0','3'))
-        or (
-            market='BJSE'
-            and (
-                (left(code,3)='920' and listed_date >= date '2024-04-22')
-                or exists (
-                    select 1 from ref.stock_code_migration migration
-                    where migration.old_market='BJSE' and migration.old_code=catalog.code
-                )
-            )
-        ))
+      and listed_date < coalesce(delisted_date,date 'infinity')
 ), open_dates as materialized (
     select trade_date
     from ref.trade_calendar

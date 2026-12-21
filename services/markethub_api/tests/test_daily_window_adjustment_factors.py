@@ -184,6 +184,7 @@ def test_opt_out_cache_key_and_cursor_are_unchanged_by_the_new_contract() -> Non
     """A plain request must keep the fingerprint, and so the cursor, it had."""
     plain = _payload()
     expected = {
+        "market_scope": "SHSE,SZSE",
         "freq": "1d",
         "universe": "codes",
         "codes": ["000001", "600000"],

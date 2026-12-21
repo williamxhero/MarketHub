@@ -140,6 +140,24 @@ def _runtime():
     return get_config_runtime()
 
 
+def _ensure_warmup_capture_storage(capability_id: str) -> str:
+    """Initialize cache and capture policy rows before a warmup request runs."""
+    root_capability_id = get_capability_config_root(capability_id)
+    try:
+        cache_policy = _CACHE_ADMIN.get_policy(root_capability_id)
+    except Exception as exc:
+        raise RuntimeError(f'预热缓存策略存储初始化失败: {root_capability_id}: {exc}') from exc
+    if not isinstance(cache_policy, dict) or str(cache_policy.get('capability_id', '')) != root_capability_id:
+        raise RuntimeError(f'预热缓存策略缺失: {root_capability_id}')
+    try:
+        capture_policy = _capture_admin().get_policy(root_capability_id)
+    except Exception as exc:
+        raise RuntimeError(f'预热采集策略存储初始化失败: {root_capability_id}: {exc}') from exc
+    if not isinstance(capture_policy, dict) or str(capture_policy.get('capability_id', '')) != root_capability_id:
+        raise RuntimeError(f'预热采集策略缺失: {root_capability_id}')
+    return root_capability_id
+
+
 def _capture_admin():
     global _CAPTURE_ADMIN
     if _CAPTURE_ADMIN is None:
@@ -1663,7 +1681,8 @@ def run_warmup_task(task_id: str) -> dict[str, object]:
             (WARMUP_ITEM_STATUS_RUNNING, '', task_id, int(item_row['position'])),
         )
         try:
-            capture_result = run_capture(str(item_row['capability_id']))
+            root_capability_id = _ensure_warmup_capture_storage(str(item_row['capability_id']))
+            capture_result = run_capture(root_capability_id)
             capture_status = str(capture_result.get('status', ''))
             item_status = WARMUP_ITEM_STATUS_SUCCESS if capture_status == 'success' else WARMUP_ITEM_STATUS_SKIPPED if capture_status == 'skipped' else WARMUP_ITEM_STATUS_FAILED
             detail_json = {

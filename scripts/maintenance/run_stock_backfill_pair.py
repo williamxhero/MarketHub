@@ -22,7 +22,6 @@ from uuid import uuid4
 # The wrapper uses isolated Python. Load only the helper installed next to this entry point.
 sys.path.append(str(Path(__file__).resolve().parent))
 from backfill_contracts import (
-    EXCLUDE_BEIJING_SQL,
     EXPECTED_CHECKPOINT_ENV,
     FILE_DISPATCH_FD_ENV,
     FILE_INPUT_ENV,
@@ -32,6 +31,7 @@ from backfill_contracts import (
     FUNDED_SCOPE_RECEIPT_ENV,
     FUNDED_SCOPE_RECEIPT_SHA256_ENV,
     MARKET_SCOPE,
+    ORDINARY_A_SHARE_FILTER,
     WORKER_RUN_ID_ENV,
     active_stock_universe,
     backfill_file_rows,
@@ -606,11 +606,11 @@ def _inspect_facts(
     else:
         cursor.execute(
             sql.SQL(
-                "select market, code, source, {} from {} where trade_date = %s::date and {}"
+                "select market, code, source, {} from {} where trade_date = %s::date and ({})"
             ).format(
                 sql.SQL(", ").join(map(sql.Identifier, fields)),
                 sql.Identifier("fact", table),
-                sql.SQL(EXCLUDE_BEIJING_SQL),
+                sql.SQL(ORDINARY_A_SHARE_FILTER),
             ),
             (trade_date,),
         )
@@ -743,7 +743,7 @@ def _check_input_stage(
         # days. An upsert can supply missing rows but cannot remove extra keys.
         cursor.execute(
             "select market, code from fact.stock_money_flow_daily "
-            f"where trade_date = %s::date and {EXCLUDE_BEIJING_SQL}",
+            f"where trade_date = %s::date and ({ORDINARY_A_SHARE_FILTER})",
             (day,),
         )
         stored = cursor.fetchall()

@@ -9,13 +9,22 @@ from services import daily_coverage_read_model as read_model
 
 def test_coverage_builder_serializes_with_stock_fact_writers() -> None:
     source = __import__("inspect").getsource(read_model._build_current_stock_daily_coverage_once)
-    assert "pg_advisory_xact_lock(hashtext('markethub:stock-fact-publication'))" in source
+    assert "with _stock_fact_publication_lock()" in source
+    lock_source = __import__("inspect").getsource(read_model._stock_fact_publication_lock)
+    assert "pg_advisory_lock(hashtext('markethub:stock-fact-publication'))" in lock_source
 
 
-def test_coverage_universe_requires_auditable_bse_identity() -> None:
-    assert "ref.stock_code_migration migration" in read_model._CREATE_STATE_SQL
-    assert "left(code,3)='920'" in read_model._CREATE_STATE_SQL
-    assert "listed_date >= date '2024-04-22'" in read_model._CREATE_STATE_SQL
+def test_coverage_universe_excludes_non_ordinary_a_share_identities() -> None:
+    assert "ref.stock_code_migration migration" not in read_model._CREATE_STATE_SQL
+    assert "920" not in read_model._CREATE_STATE_SQL
+    assert "^(600|601|603|605|688)[0-9]{3}$" in read_model._CREATE_STATE_SQL
+    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in read_model._CREATE_STATE_SQL
+
+
+def test_coverage_universe_is_limited_to_ordinary_shsz_a_share_ranges() -> None:
+    assert "^(600|601|603|605|688)[0-9]{3}$" in read_model._CREATE_STATE_SQL
+    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in read_model._CREATE_STATE_SQL
+    assert "left(code,1)='6'" not in read_model._CREATE_STATE_SQL
 
 
 def test_daily_read_model_builder_materializes_sparse_gaps_and_day_summaries() -> None:
@@ -28,7 +37,7 @@ def test_daily_read_model_builder_materializes_sparse_gaps_and_day_summaries() -
 
 
 def test_daily_read_model_uses_common_market_fact_horizon() -> None:
-    source = __import__("inspect").getsource(read_model._build_current_stock_daily_coverage_once)
+    source = __import__("inspect").getsource(read_model._build_stock_daily_coverage_locked)
     assert "select max(first) first,max(last) last" in source
     assert "group by market" in source
 

@@ -30,7 +30,7 @@ class _Cursor:
         return next(self.results)
 
     def fetchone(self) -> tuple[bool]:
-        raise AssertionError("a no-row candidate must not run the daily post-check")
+        return (True,)
 
 
 class _Connection:
@@ -54,8 +54,8 @@ def test_candidates_adds_snapshot_shortfall_codes_without_daily_rows(monkeypatch
     monkeypatch.setattr(MODULE, "_snapshot_shortfall_codes", lambda _day: ("000016",))
     cursor = _Cursor(
         [
-            [("SHSE", "600000", "2026-10-23", 0)],
-            [("SZSE", "000016", "2026-10-23")],
+            [("SHSE", "600000", "2026-10-23", 0, "xmin")],
+            [("SZSE", "000016", "2026-10-23", 0)],
         ]
     )
 
@@ -66,7 +66,7 @@ def test_candidates_adds_snapshot_shortfall_codes_without_daily_rows(monkeypatch
     )
 
     assert result == [
-        ("SHSE", "600000", "2026-10-23", 0, "daily_row"),
+        ("SHSE", "600000", "2026-10-23", 0, "daily_row", "xmin"),
         ("SZSE", "000016", "2026-10-23", 0, "snapshot_shortfall_no_daily"),
     ]
     assert "not exists" in cursor.executed[1][0]
@@ -85,6 +85,17 @@ def test_no_row_qualified_candidate_writes_history_only() -> None:
                 "code": "000016",
                 "trade_date": "2026-10-23",
                 "candidate_kind": "snapshot_shortfall_no_daily",
+                "source": MODULE.EASTMONEY_SOURCE,
+                "source_marker": MODULE.EASTMONEY_SOURCE_MARKER,
+                "source_record": {
+                    "代码": "000016",
+                    "所属市场": "深交所",
+                    "SECUCODE": "000016.SZ",
+                    "停牌时间": "2026-10-23 09:30:00",
+                    "停牌截止时间": "2026-10-23 15:00:00",
+                    "停牌期限": "停牌一天",
+                    "预计复牌时间": None,
+                },
             }
         ],
         "mhf-v1-test",
@@ -92,9 +103,9 @@ def test_no_row_qualified_candidate_writes_history_only() -> None:
     )
 
     assert (inserted, updated, ineligible) == (1, 0, 0)
-    assert len(cursor.executed) == 2
+    assert len(cursor.executed) == 3
     assert "pg_advisory_xact_lock" in cursor.executed[0][0]
-    assert "insert into fact.stock_suspension_history" in cursor.executed[1][0]
+    assert "insert into fact.stock_suspension_history" in cursor.executed[2][0]
 
 
 def test_eastmoney_active_filter_excludes_future_start() -> None:
@@ -143,86 +154,54 @@ def test_eastmoney_identity_uses_market_when_secucode_is_null() -> None:
     )
 
 
-def test_snapshot_shortfall_falls_back_to_eastmoney(monkeypatch) -> None:
-    calls: list[str] = []
-
-    def unavailable(_target_date: str) -> tuple[str, ...]:
-        calls.append("tushare")
-        raise RuntimeError("provider unavailable")
-
-    def fallback(_target_date: str) -> tuple[str, ...]:
-        calls.append("eastmoney")
-        return ("688121",)
-
-    monkeypatch.setattr(MODULE, "_snapshot_shortfall_codes_tushare", unavailable)
-    monkeypatch.setattr(MODULE, "_snapshot_shortfall_codes_eastmoney", fallback)
+def test_snapshot_shortfall_uses_scoped_eastmoney_rows(monkeypatch) -> None:
+    source_rows = [{
+        "代码": "688121",
+        "所属市场": "上交所",
+        "SECUCODE": "688121.SH",
+        "停牌时间": "2026-11-09 09:30:00",
+        "停牌截止时间": "2026-11-09 15:00:00",
+        "停牌期限": "停牌一天",
+        "预计复牌时间": None,
+    }]
+    monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: source_rows)
 
     assert MODULE._snapshot_shortfall_codes("2026-11-09") == ("688121",)
-    assert calls == ["tushare", "eastmoney"]
 
 
-def test_source_probe_falls_back_to_eastmoney(monkeypatch) -> None:
+def test_source_probe_uses_scoped_eastmoney_rows(monkeypatch) -> None:
     targets = [("SHSE", "688121", "2026-11-09", 0, "snapshot_shortfall_no_daily")]
-    calls: list[str] = []
-    qualified = [{"source": MODULE.EASTMONEY_SOURCE, "source_marker": MODULE.EASTMONEY_SOURCE_MARKER}]
-
-    def unavailable(_targets):
-        calls.append("tushare")
-        raise RuntimeError("provider unavailable")
-
-    def fallback(_targets):
-        calls.append("eastmoney")
-        return ([{"source": MODULE.EASTMONEY_SOURCE}], qualified, [])
-
-    monkeypatch.setattr(MODULE, "_source_probe_tushare", unavailable)
-    monkeypatch.setattr(MODULE, "_source_probe_eastmoney", fallback)
-
-    raw, result, residual = MODULE.source_probe(targets)
-    assert calls == ["tushare", "eastmoney"]
-    assert result == qualified
-    assert residual == []
-    assert raw[0]["fallback"] == MODULE.EASTMONEY_SOURCE
-
-
-def test_source_probe_falls_back_when_tushare_has_per_target_error(monkeypatch) -> None:
-    targets = [("SHSE", "688121", "2026-11-09", 0, "snapshot_shortfall_no_daily")]
-    calls: list[str] = []
-    received_by_fallback: list[list[MODULE.Candidate]] = []
-    tushare_error = {
-        "market": "SHSE",
-        "code": "688121",
-        "trade_date": "2026-11-09",
-        "candidate_kind": "snapshot_shortfall_no_daily",
-        "reason": "source_error:RuntimeError:no suspend_d access",
+    source_row = {
+        "代码": "688121",
+        "所属市场": "上交所",
+        "SECUCODE": "688121.SH",
+        "停牌时间": "2026-11-09 09:30:00",
+        "停牌截止时间": "2026-11-09 15:00:00",
+        "停牌期限": "停牌一天",
+        "预计复牌时间": None,
     }
-    eastmoney_qualified = [{
+    monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: [source_row])
+
+    raw, qualified, residual = MODULE.source_probe(targets)
+
+    assert raw == [{
+        "source": MODULE.EASTMONEY_SOURCE,
+        "target_date": "2026-11-09",
+        "request": {"date": "20261109"},
+        "market_scope": MODULE.STOCK_FINANCIAL_MARKET_SCOPE,
+        "rows": [source_row],
+    }]
+    assert qualified == [{
         "market": "SHSE",
         "code": "688121",
         "trade_date": "2026-11-09",
         "candidate_kind": "snapshot_shortfall_no_daily",
         "source": MODULE.EASTMONEY_SOURCE,
         "source_marker": MODULE.EASTMONEY_SOURCE_MARKER,
+        "source_code": "688121.SH",
+        "source_record": source_row,
     }]
-
-    def partial_failure(_targets):
-        calls.append("tushare")
-        return ([{"source": MODULE.TUSHARE_SOURCE, "target_count": 1}], [], [tushare_error])
-
-    def fallback(fallback_targets):
-        calls.append("eastmoney")
-        received_by_fallback.append(fallback_targets)
-        return ([{"source": MODULE.EASTMONEY_SOURCE, "target_count": len(fallback_targets)}], eastmoney_qualified, [])
-
-    monkeypatch.setattr(MODULE, "_source_probe_tushare", partial_failure)
-    monkeypatch.setattr(MODULE, "_source_probe_eastmoney", fallback)
-
-    raw, result, residual = MODULE.source_probe(targets)
-    assert calls == ["tushare", "eastmoney"]
-    assert received_by_fallback == [targets]
-    assert result == eastmoney_qualified
     assert residual == []
-    assert raw[0]["fallback"] == MODULE.EASTMONEY_SOURCE
-    assert raw[0]["errors"] == [tushare_error]
 
 
 def test_eastmoney_lineage_is_used_for_history_insert() -> None:
@@ -239,12 +218,21 @@ def test_eastmoney_lineage_is_used_for_history_insert() -> None:
             "candidate_kind": "snapshot_shortfall_no_daily",
             "source": MODULE.EASTMONEY_SOURCE,
             "source_marker": MODULE.EASTMONEY_SOURCE_MARKER,
+            "source_record": {
+                "代码": "688121",
+                "所属市场": "上交所",
+                "SECUCODE": "688121.SH",
+                "停牌时间": "2026-11-09 09:30:00",
+                "停牌截止时间": "2026-11-09 15:00:00",
+                "停牌期限": "停牌一天",
+                "预计复牌时间": None,
+            },
         }],
         "mhf-v1-test",
         "2026-11-09T12:00:00+00:00",
     )
 
-    params = cursor.executed[1][1]
+    params = cursor.executed[2][1]
     assert MODULE.EASTMONEY_SOURCE in params
     assert MODULE.EASTMONEY_SOURCE_MARKER in params
 

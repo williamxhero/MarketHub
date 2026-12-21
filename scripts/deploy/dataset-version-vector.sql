@@ -295,11 +295,7 @@ begin
         return null;
     end;
 
-    if approved_basis is null or exists (
-        select from fact.stock_daily_1d
-        where trade_date = reviewed_day and amount > 0
-          and coalesce(market, '') not in ('SHSE', 'SZSE', 'BJSE', 'BSE', 'BJ')
-    ) then
+    if approved_basis is null then
         return null;
     end if;
 
@@ -310,7 +306,9 @@ begin
     ) order by market collate "C", code collate "C")
     into money_values
     from fact.stock_money_flow_daily
-    where trade_date = reviewed_day and coalesce(market, '') not in ('BJSE', 'BSE', 'BJ');
+    where trade_date = reviewed_day
+      and ((market = 'SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market = 'SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'));
 
     select jsonb_agg(jsonb_build_array(
         market, code, source,
@@ -321,7 +319,9 @@ begin
     ) order by market collate "C", code collate "C")
     into indicator_values
     from fact.stock_market_indicators_daily
-    where trade_date = reviewed_day and coalesce(market, '') not in ('BJSE', 'BSE', 'BJ');
+    where trade_date = reviewed_day
+      and ((market = 'SHSE' and code ~ '^(600|601|603|605|688)[0-9]{3}$')
+        or (market = 'SZSE' and code ~ '^(000|001|002|003|300|301|302)[0-9]{3}$'));
 
     if money_values is null or indicator_values is null then
         return null;

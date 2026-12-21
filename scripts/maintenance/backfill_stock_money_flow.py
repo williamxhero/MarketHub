@@ -215,7 +215,7 @@ def _check_reviewed_turnover(cursor, trade_date: str, markets: dict[str, str], b
     cursor.execute(
         f"""
         select market, code, amount from fact.stock_daily_1d
-        where trade_date = %s::date and coalesce(amount, 0) > 0 and {ORDINARY_A_SHARE_FILTER}
+        where trade_date = %s::date and coalesce(amount, 0) > 0 and ({ORDINARY_A_SHARE_FILTER})
         """,
         (trade_date,),
     )

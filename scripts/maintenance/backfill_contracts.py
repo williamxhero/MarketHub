@@ -23,7 +23,6 @@ STOCK_MARKETS = ("SHSE", "SZSE")
 MARKET_SCOPE = ",".join(STOCK_MARKETS)
 # Existing quotes, receipts and facts can still include Beijing. Keep unknown
 # markets visible so the exact-key checks below reject them rather than hide them.
-EXCLUDE_BEIJING_SQL = "coalesce(market, '') not in ('BJSE', 'BSE', 'BJ')"
 BEIJING_CODE = re.compile(
     r"(?:(?:BJSE|BSE|BJ)\.?)?(?:[48][0-9]{5}|920[0-9]{3})(?:\.(?:BJSE|BSE|BJ))?", re.IGNORECASE,
 )
@@ -438,7 +437,7 @@ def read_exact_stock_money_flow_facts(trade_date: str, markets: Mapping[str, str
         f"""
         select market, code, main_inflow, main_outflow, net_inflow, active_buy_amount, source
         from fact.stock_money_flow_daily
-        where trade_date = %s::date and {EXCLUDE_BEIJING_SQL}
+        where trade_date = %s::date and ({ORDINARY_A_SHARE_FILTER})
         order by market, code
         """,
         (trade_date,),
@@ -513,10 +512,24 @@ def stock_money_flow_fact_digest(
     return sha256(data).hexdigest()
 
 
-# Shanghai depositary receipts are retained in reviewed quote coverage.
-ORDINARY_A_SHARE_FILTER = (
-    f"{EXCLUDE_BEIJING_SQL} and not (market = 'SHSE' and left(code, 3) = '689')"
+# Current financial backfills are limited to ordinary SH/SZ A-share code ranges.
+_ORDINARY_A_SHARE_FILTER_TEMPLATE = """
+    ({market_column} = 'SHSE' and {code_column} ~ '^(600|601|603|605|688)[0-9]{{3}}$')
+    or ({market_column} = 'SZSE' and {code_column} ~ '^(000|001|002|003|300|301|302)[0-9]{{3}}$')
+""".strip()
+ORDINARY_A_SHARE_FILTER = _ORDINARY_A_SHARE_FILTER_TEMPLATE.format(
+    market_column="market", code_column="code",
 )
+REVIEWED_ORDINARY_A_SHARE_FILTER = _ORDINARY_A_SHARE_FILTER_TEMPLATE.format(
+    market_column="key.market", code_column="key.code",
+)
+STORED_ORDINARY_A_SHARE_FILTER = _ORDINARY_A_SHARE_FILTER_TEMPLATE.format(
+    market_column="stored.market", code_column="stored.code",
+)
+ORDINARY_A_SHARE_CODES = {
+    "SHSE": re.compile(r"^(600|601|603|605|688)[0-9]{3}$"),
+    "SZSE": re.compile(r"^(000|001|002|003|300|301|302)[0-9]{3}$"),
+}
 
 
 def active_stock_universe(
@@ -528,7 +541,7 @@ def active_stock_universe(
         ), active as materialized (
             select market::text as market, code::text as code
             from fact.stock_daily_1d join target using (trade_date)
-            where coalesce(amount, 0) > 0 and {EXCLUDE_BEIJING_SQL}
+            where coalesce(amount, 0) > 0 and ({ORDINARY_A_SHARE_FILTER})
         ), reviewed as materialized (
             select expected_priced
             from audit.stock_daily_recovery_scope join target using (trade_date)
@@ -541,10 +554,11 @@ def active_stock_universe(
                     from reviewed
                     cross join lateral jsonb_to_recordset(reviewed.expected_priced)
                         as key(market text, code text)
-                    where {EXCLUDE_BEIJING_SQL})
+                    where {REVIEWED_ORDINARY_A_SHARE_FILTER}
+               )
                ) as matches_reviewed_scope
         from active
-        where not exists (select 1 from reviewed) or {ORDINARY_A_SHARE_FILTER}
+        where not exists (select 1 from reviewed) or ({ORDINARY_A_SHARE_FILTER})
     """
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
@@ -556,12 +570,13 @@ def active_stock_universe(
 
         rows = query_dataframe(statement, (trade_date,)).to_dict("records")
     markets = {str(row["code"]).zfill(6): str(row["market"]) for row in rows}
-    if any(
-        market not in STOCK_MARKETS or not re.fullmatch(r"[0-9]{6}", code)
-        or BEIJING_CODE.fullmatch(code)
-        for code, market in markets.items()
-    ):
-        raise RuntimeError(f"日线股票池含非沪深证券: trade_date={trade_date}")
+    for code, market in markets.items():
+        pattern = ORDINARY_A_SHARE_CODES.get(market)
+        if (
+            pattern is None or not re.fullmatch(r"[0-9]{6}", code)
+            or BEIJING_CODE.fullmatch(code) or not pattern.fullmatch(code)
+        ):
+            raise RuntimeError(f"日线股票池含非沪深普通A股: trade_date={trade_date} market={market} code={code}")
     if len(markets) < MIN_ACTIVE_BACKFILL_STOCKS or len(markets) != len(rows):
         raise RuntimeError(f"日线股票池缺失或代码重复: trade_date={trade_date}")
     if not all(row["matches_reviewed_scope"] for row in rows):
@@ -590,7 +605,7 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
             select (
                 select array[stored.market, stored.code]
                 from {} stored join reviewed using (trade_date)
-                where {} and not exists (
+                where ({}) and not exists (
                     select 1 from expected
                     where expected.market = stored.market and expected.code = stored.code
                 )
@@ -601,7 +616,7 @@ def require_dated_financial_fact_scope(trade_date: str, table: str, *, cursor=No
         ).format(
             sql.SQL(ORDINARY_A_SHARE_FILTER),
             sql.Identifier("fact", table),
-            sql.SQL(EXCLUDE_BEIJING_SQL),
+            sql.SQL(STORED_ORDINARY_A_SHARE_FILTER),
         ).as_string()
     if cursor is not None:
         cursor.execute(statement, (trade_date,))
