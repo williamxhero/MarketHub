@@ -368,8 +368,16 @@ def test_v2_sql_is_read_only_and_deterministically_sorted() -> None:
         assert forbidden not in combined
     assert "order by daily_rows.trade_date, daily_rows.code" in daily_window._PAGE_QUERY
     assert "order by delivered.trade_date, delivered.code" in daily_window._PAGE_QUERY
-    assert "daily_rows.trade_date < universe.delisted_date" in daily_window._PAGE_QUERY
-    assert "date '2021-11-15'" in daily_window._BASE_CTE
+    # The active-universe predicate is generated centrally so every query uses
+    # the same listed/delisted boundary contract.  Keep this assertion tied to
+    # the helper output instead of duplicating its old inline SQL spelling.
+    active_predicate = daily_window._active_catalog_sql("daily_rows.trade_date").lower()
+    assert "catalog.listed_date<=daily_rows.trade_date" in active_predicate
+    assert "catalog.delisted_date is null or daily_rows.trade_date<catalog.delisted_date" in active_predicate
+    assert active_predicate.strip() in daily_window._PAGE_QUERY.lower()
+    # The request dates are bound parameters, so the base CTE must retain
+    # placeholders rather than embedding a fixture date in production SQL.
+    assert "%s::date" in daily_window._BASE_CTE
 
 
 def test_v2_route_is_discoverable_and_returns_items_meta(monkeypatch: pytest.MonkeyPatch) -> None:
