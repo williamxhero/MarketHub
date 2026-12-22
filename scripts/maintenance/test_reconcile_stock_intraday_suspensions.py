@@ -222,3 +222,83 @@ def test_eastmoney_lineage_is_used_for_history_insert() -> None:
 
 def test_dry_run_apply_gate_skips_database_write() -> None:
     assert MODULE.apply_if_requested(None, [{"candidate_kind": "snapshot_shortfall_no_daily"}], "dv", "captured", dry_run=True) == (0, 0, 0)
+
+
+def _sina_record(market: str, code: str, day: str, *, status: str = "03") -> dict[str, object]:
+    symbol = ("sh" if market == "SHSE" else "sz") + code
+    return {
+        "symbol": symbol,
+        "source_url": f"https://hq.sinajs.cn/list={symbol}",
+        "raw_sha256": "a" * 64,
+        "raw_response": f'var hq_str_{symbol}="name,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,{day},09:00:00,{status},";',
+        "status_field_32": status,
+        "quote_date": day,
+        "quote_time": "09:00:00",
+        "parse_status": "ok",
+    }
+
+
+def test_sina_exact_status_requires_target_date_and_status_03() -> None:
+    good = _sina_record("SHSE", "688121", "2026-12-22")
+    assert MODULE._sina_hq_identity_matches(good, "SHSE", "688121", "2026-12-22")
+    assert not MODULE._sina_hq_identity_matches(good, "SHSE", "688121", "2026-12-23")
+    assert not MODULE._sina_hq_identity_matches(
+        _sina_record("SHSE", "688121", "2026-12-22", status="00"),
+        "SHSE", "688121", "2026-12-22",
+    )
+    assert not MODULE._sina_hq_identity_matches(
+        _sina_record("SZSE", "200001", "2026-12-22"),
+        "SZSE", "200001", "2026-12-22",
+    )
+
+
+def test_source_probe_does_not_use_sina_without_explicit_opt_in(monkeypatch) -> None:
+    monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: [])
+    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", lambda *_args: (_ for _ in ()).throw(AssertionError("Sina must be opt-in")))
+    _raw, qualified, residual = MODULE.source_probe(
+        [("SHSE", "688121", "2026-12-22", 0, "snapshot_shortfall_no_daily")]
+    )
+    assert qualified == []
+    assert residual[0]["reason"] == "eastmoney_full_day_suspension_not_confirmed"
+
+
+def test_source_probe_qualifies_exact_sina_fallback(monkeypatch) -> None:
+    target = ("SHSE", "688121", "2026-12-22", 0, "snapshot_shortfall_no_daily")
+    monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: [])
+    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", lambda _day, _targets: [
+        {**_sina_record("SHSE", "688121", "2026-12-22"), "market": "SHSE", "code": "688121"}
+    ])
+    raw, qualified, residual = MODULE.source_probe([target], allow_sina_hq=True)
+    assert any(item["source"] == MODULE.SINA_HQ_SOURCE for item in raw)
+    assert qualified[0]["source"] == MODULE.SINA_HQ_SOURCE
+    assert qualified[0]["source_marker"] == MODULE.SINA_HQ_SOURCE_MARKER
+    assert residual == []
+
+
+def test_source_probe_rejects_sina_old_status_date(monkeypatch) -> None:
+    target = ("SZSE", "002717", "2026-12-22", 0, "snapshot_shortfall_no_daily")
+    monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: [])
+    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", lambda _day, _targets: [
+        {**_sina_record("SZSE", "002717", "2026-12-11"), "market": "SZSE", "code": "002717"}
+    ])
+    _raw, qualified, residual = MODULE.source_probe([target], allow_sina_hq=True)
+    assert qualified == []
+    assert residual[0]["sina_rows"] == 0
+
+
+def test_confirmed_sina_source_and_apply_lineage() -> None:
+    record = _sina_record("SHSE", "688121", "2026-12-22")
+    row = {
+        "market": "SHSE", "code": "688121", "trade_date": "2026-12-22",
+        "candidate_kind": "snapshot_shortfall_no_daily",
+        "source": MODULE.SINA_HQ_SOURCE, "source_marker": MODULE.SINA_HQ_SOURCE_MARKER,
+        "source_record": record,
+    }
+    assert MODULE._confirmed_suspension_source(row)
+    cursor = _Cursor([])
+    cursor.rowcount = 1
+    inserted, updated, ineligible = MODULE.apply_qualified(
+        _Connection(cursor), [row], "dv", "2026-12-22T12:00:00+00:00"
+    )
+    assert (inserted, updated, ineligible) == (1, 0, 0)
+    assert MODULE.SINA_HQ_SOURCE in cursor.executed[2][1]
