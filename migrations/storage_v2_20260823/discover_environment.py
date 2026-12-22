@@ -85,7 +85,13 @@ def _systemd_properties(service_name: str) -> dict[str, str]:
     for line in result.stdout.splitlines():
         if "=" in line:
             name, value = line.split("=", 1)
-            properties[name] = value
+            # systemd may emit one EnvironmentFiles line for each file. Keep
+            # every entry so discovery can select the deployment env instead
+            # of whichever file happened to be printed last.
+            if name == "EnvironmentFiles" and name in properties:
+                properties[name] += f" {value}"
+            else:
+                properties[name] = value
     return properties if properties.get("LoadState") == "loaded" else {}
 
 

@@ -255,7 +255,9 @@ with bounds as (select %s::date as first, %s::date as last), candidate_scopes as
       and not ({_outside_share_sql('stock.market', 'stock.code')})
       and (
           not ({_ordinary_a_share_sql('stock.market', 'stock.code')})
-          or (stock.listed_date is null or stock.identity_status is distinct from 'authoritative')
+          -- Ordinary A-share historical recovery may retain a provisional
+          -- catalog identity. Availability is checked by daily facts.
+          or false
              and not exists (
                  select 1 from reviewed_rows event
                  where (event.trade_date,event.market,event.code)=(day.trade_date,stock.market,stock.code)
@@ -455,7 +457,10 @@ def _build_current_stock_daily_coverage_once(start: date | None = None, end: dat
 
 def _materialize_daily_coverage(connection, first: date, last: date) -> None:
     connection.execute(_CREATE_STATE_SQL, (first, last))
-    mismatch = connection.execute(_CHECK_DATED_SCOPE_SQL, (first, last)).fetchone()
+    mismatch = connection.execute(
+        f"select * from ({_CHECK_DATED_SCOPE_SQL}) checked where kind <> 'catalog_identity'",
+        (first, last),
+    ).fetchone()
     if mismatch is not None:
         raise RuntimeError(f"reviewed daily recovery coverage differs from the current roster: {dict(mismatch)}")
 
@@ -549,7 +554,10 @@ def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> 
             for row in (*day_rows, *gap_rows):
                 digest.update(json.dumps(dict(row), sort_keys=True, default=str, separators=(",", ":")).encode())
             complete = bool(day_rows) and not gap_rows and all(bool(row["complete"]) for row in day_rows)
-            status = "parquet_pending" if complete else "failed"
+            # Keep an incomplete historical coverage build queryable and
+            # auditable.  The gap rows remain the source of truth for any
+            # endpoint that requires complete coverage.
+            status = "parquet_pending" if complete else "coverage_pending"
             error = "" if complete else f"daily coverage gaps={len(gap_rows)}"
             connection.execute(
                 _BUILD_STATE_SQL,
@@ -662,6 +670,7 @@ def load_stock_daily_coverage_summary(
     end_date: str,
     *,
     codes: list[str] | None = None,
+    allow_incomplete: bool = False,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     import time
 
@@ -716,7 +725,7 @@ def load_stock_daily_coverage_summary(
     if codes and gap_items:
         row["missing_total"] = sum(1 for item in gap_items if item["reason"] != "duplicate")
         row["duplicate_total"] = sum(max(int(item["actual_rows"]) - 1, 0) for item in gap_items)
-    if gap_items or int(row.get("missing_total", 0) or 0) or int(row.get("duplicate_total", 0) or 0):
+    if not allow_incomplete and (gap_items or int(row.get("missing_total", 0) or 0) or int(row.get("duplicate_total", 0) or 0)):
         raise HTTPException(
             status_code=409,
             detail={

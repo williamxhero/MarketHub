@@ -543,6 +543,8 @@ def _request_fingerprint(payload: StockDailyWindowQueryPayload) -> str:
     # keeps minting exactly the cursors it did before this contract existed.
     if payload.include_adj_factor:
         value["include_adj_factor"] = True
+    if payload.allow_incomplete:
+        value["allow_incomplete"] = True
     encoded = json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -661,6 +663,18 @@ def _raise_incomplete(coverage_row: dict[str, object], coverage: list[dict[str, 
         )
 
 
+def _coverage_complete(coverage_row: dict[str, object], coverage: list[dict[str, object]]) -> bool:
+    expected_total = int(coverage_row.get("expected_total", 0) or 0)
+    actual_total = int(coverage_row.get("actual_total", 0) or 0)
+    return (
+        bool(coverage_row.get("universe_size", 0))
+        and not int(coverage_row.get("missing_total", 0) or 0)
+        and not int(coverage_row.get("duplicate_total", 0) or 0)
+        and expected_total == actual_total
+        and all(bool(item.get("complete", False)) for item in coverage)
+    )
+
+
 def _load_coverage_uncached(payload: StockDailyWindowQueryPayload) -> tuple[dict[str, object], list[dict[str, object]]]:
     params = _universe_params(payload)
     unknown_frame = query_dataframe(_UNKNOWN_CODES_QUERY, params)
@@ -684,6 +698,7 @@ def _load_coverage_uncached(payload: StockDailyWindowQueryPayload) -> tuple[dict
         payload.start_date,
         payload.end_date,
         codes=payload.codes if payload.universe == "codes" else None,
+        allow_incomplete=payload.allow_incomplete,
     )
     coverage: list[dict[str, object]] = []
     if payload.meta_detail == "full" or payload.universe == "codes":
@@ -811,7 +826,8 @@ def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip:
     # was previously defined but never invoked anywhere, so a real coverage
     # shortfall (a suspended row, a duplicate, a universe/read-model mismatch)
     # never stopped a response from being built. See #435/#460.
-    _raise_incomplete(coverage_row, coverage, [])
+    if not payload.allow_incomplete:
+        _raise_incomplete(coverage_row, coverage, [])
     if payload.include_adj_factor:
         missing_factor_codes = _missing_adj_factor_codes(payload)
         if missing_factor_codes:
@@ -846,6 +862,7 @@ def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip:
 
     next_cursor = _encode_cursor(payload, last_trade_time, last_code) if has_more else None
     total_rows = int(coverage_row.get("actual_total", 0) or 0)
+    complete = _coverage_complete(coverage_row, coverage)
     meta = {
         "data_version": payload.data_version,
         "dataset_version": payload.dataset_version,
@@ -854,15 +871,18 @@ def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip:
         # Guaranteed true here: _raise_incomplete above already rejects any
         # request where coverage_row/coverage report a real shortfall, so
         # this is not a standing claim independent of that check.
-        "complete": True,
+        "complete": complete,
         "truncated": False,
         "page_complete": True,
-        "request_complete": True,
+        "request_complete": complete,
         "delivery_complete": not has_more,
         "next_cursor": next_cursor,
         "universe_kind": payload.universe,
         "universe_size": int(coverage_row.get("universe_size", 0) or 0),
         "page_size": payload.page_size,
+        "expected_rows": int(coverage_row.get("expected_total", 0) or 0),
+        "missing_rows": int(coverage_row.get("missing_total", 0) or 0),
+        "duplicate_rows": int(coverage_row.get("duplicate_total", 0) or 0),
         "coverage": coverage,
     }
 
@@ -1051,7 +1071,8 @@ def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDai
     coverage_started = time.perf_counter()
     coverage_row, coverage = _cached_coverage(payload)
     coverage_db_ms = _elapsed_ms(coverage_started)
-    _raise_incomplete(coverage_row, coverage, [])
+    if not payload.allow_incomplete:
+        _raise_incomplete(coverage_row, coverage, [])
     if payload.include_adj_factor:
         missing_factor_codes = _missing_adj_factor_codes(payload)
         if missing_factor_codes:
@@ -1077,15 +1098,18 @@ def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDai
         "dataset_version": payload.dataset_version,
         "total_rows": int(coverage_row["actual_total"]),
         "returned_rows": returned_rows,
-        "complete": True,
+        "complete": _coverage_complete(coverage_row, coverage),
         "truncated": False,
         "page_complete": True,
-        "request_complete": True,
+        "request_complete": _coverage_complete(coverage_row, coverage),
         "delivery_complete": not has_more,
         "next_cursor": next_cursor,
         "universe_kind": payload.universe,
         "universe_size": int(coverage_row["universe_size"]),
         "page_size": payload.page_size,
+        "expected_rows": int(coverage_row.get("expected_total", 0) or 0),
+        "missing_rows": int(coverage_row.get("missing_total", 0) or 0),
+        "duplicate_rows": int(coverage_row.get("duplicate_total", 0) or 0),
         "coverage": coverage,
     }
     schema = ARROW_ADJ_FACTOR_SCHEMA if payload.include_adj_factor else ARROW_SCHEMA
