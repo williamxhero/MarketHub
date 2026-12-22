@@ -228,10 +228,16 @@ def _sina_hq_identity_matches(row: dict[str, object], market: str, code: str, ta
             and row["source_url"] == f"https://hq.sinajs.cn/list={expected_symbol}")
 
 
-def _scoped_sina_hq_rows(target_date: str, targets: list[Candidate]) -> list[dict[str, object]]:
+def _scoped_sina_hq_rows(
+    target_date: str,
+    targets: list[Candidate],
+    allowed_codes: set[tuple[str, str]] | None = None,
+) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for market, code, day, *_rest in targets:
         if day != target_date or not _reconcile_stock(market, code):
+            continue
+        if allowed_codes is not None and (market, code) not in allowed_codes:
             continue
         record = _sina_hq_record(market, code, target_date)
         if record is not None:
@@ -303,11 +309,59 @@ def _snapshot_shortfall_codes(target_date: str) -> tuple[str, ...]:
     return _eastmoney_active_codes(_scoped_eastmoney_rows(target_date), target_date)
 
 
+def _explicit_sina_hq_candidates(
+    connection: psycopg.Connection,
+    target_date: str,
+    codes: tuple[tuple[str, str], ...],
+) -> list[Candidate]:
+    """Return only explicitly requested active identities absent from daily facts."""
+    if not codes:
+        return []
+    if not target_date:
+        raise ValueError("--target-date is required with --sina-hq-codes")
+    placeholders = ", ".join(["(%s, %s)"] * len(codes))
+    params: list[object] = [target_date, target_date, target_date, target_date]
+    for market, code in codes:
+        params.extend((market, code))
+    params.extend((target_date, target_date, target_date))
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"""select stock.market, btrim(stock.code), %s::date,
+                              greatest(coalesce(coverage.row_count, 0), (
+                                  select count(*) from fact.stock_bar_1m minute
+                                  where minute.market=stock.market and minute.code=stock.code
+                                    and minute.bar_time >= %s::date
+                                    and minute.bar_time < %s::date + interval '1 day'
+                              ))
+                       from ref.stock stock
+                       left join readmodel.stock_bar_1m_daily_coverage coverage
+                         on coverage.market=stock.market and coverage.code=stock.code
+                        and coverage.trade_date=%s::date
+                       where (stock.market, btrim(stock.code)) in ({placeholders})
+                         and {_stock_condition('stock')}
+                         and stock.listed_date <= %s::date
+                         and (stock.delisted_date is null or stock.delisted_date > %s::date)
+                         and stock.identity_status = 'authoritative'
+                         and not exists (
+                             select 1 from fact.stock_daily_1d daily
+                             where daily.market=stock.market and daily.code=stock.code
+                               and daily.trade_date=%s::date
+                         )
+                       order by stock.market, stock.code""",
+            tuple(params),
+        )
+        return [
+            (str(market), str(code), str(day), int(bars), "snapshot_shortfall_no_daily")
+            for market, code, day, bars in cursor.fetchall()
+        ]
+
+
 def candidates(
     connection: psycopg.Connection,
     target_date: str,
     *,
     include_snapshot_shortfall: bool = False,
+    sina_hq_codes: tuple[tuple[str, str], ...] = (),
 ) -> list[Candidate]:
     if include_snapshot_shortfall and not target_date:
         raise ValueError("--target-date is required with --include-snapshot-shortfall")
@@ -375,12 +429,19 @@ def candidates(
                     (str(market), str(code), str(day), int(bars), "snapshot_shortfall_no_daily")
                     for market, code, day, bars in cursor.fetchall()
                 )
+        if sina_hq_codes:
+            explicit = _explicit_sina_hq_candidates(connection, target_date, sina_hq_codes)
+            existing = {(row[0], row[1], row[2]) for row in result}
+            result.extend(row for row in explicit if (row[0], row[1], row[2]) not in existing)
     if len(result) > 100:
         raise RuntimeError(f"suspension candidate count {len(result)} exceeds safety bound 100")
     return result
 
 
-def source_probe(targets: list[Candidate], *, allow_sina_hq: bool = False) -> tuple[list[dict], list[dict], list[dict]]:
+def source_probe(
+    targets: list[Candidate], *, allow_sina_hq: bool = False,
+    sina_hq_codes: tuple[tuple[str, str], ...] = (),
+) -> tuple[list[dict], list[dict], list[dict]]:
     targets = [row for row in targets if _reconcile_stock(row[0], row[1])]
     dates = sorted({str(row[2]) for row in targets})
     raw: list[dict] = []
@@ -397,7 +458,7 @@ def source_probe(targets: list[Candidate], *, allow_sina_hq: bool = False) -> tu
                 active_by_code.setdefault(code, []).append(source_row)
         sina_by_code: dict[str, list[dict[str, object]]] = {}
         if allow_sina_hq:
-            sina_rows = _scoped_sina_hq_rows(target_date, targets)
+            sina_rows = _scoped_sina_hq_rows(target_date, targets, set(sina_hq_codes) or None)
             raw.append({"source": SINA_HQ_SOURCE, "target_date": target_date,
                         "request": {"exact_candidates": sorted({row[1] for row in targets if row[2] == target_date})},
                         "market_scope": STOCK_FINANCIAL_MARKET_SCOPE, "rows": sina_rows})
@@ -575,6 +636,21 @@ def apply_if_requested(connection: psycopg.Connection, qualified: list[dict], da
     return apply_qualified(connection, qualified, data_version, captured_at)
 
 
+def _parse_sina_hq_codes(raw: str) -> tuple[tuple[str, str], ...]:
+    if not raw.strip():
+        return ()
+    result: list[tuple[str, str]] = []
+    for item in raw.split(","):
+        value = item.strip().upper()
+        match = re.fullmatch(r"(SHSE|SZSE)\.([0-9]{6})", value)
+        if not match or not stock_in_scope(match.group(2), match.group(1)):
+            raise ValueError("--sina-hq-codes accepts only SHSE/SZSE ordinary-A identities like SHSE.688121")
+        identity = (match.group(1), match.group(2))
+        if identity not in result:
+            result.append(identity)
+    return tuple(result)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target-date", default="", help="default: latest Shanghai or Shenzhen daily fact date")
@@ -588,12 +664,19 @@ def main() -> int:
         help="opt in to exact-date Sina HQ status=03 evidence for unresolved candidates",
     )
     parser.add_argument(
+        "--sina-hq-codes", default="",
+        help="comma-separated explicit SHSE/SZSE identities to add as daily shortfall candidates",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="probe providers and write evidence artifacts without database writes",
     )
     parser.add_argument("--audit-root", type=Path)
     args = parser.parse_args()
+    sina_hq_codes = _parse_sina_hq_codes(args.sina_hq_codes)
+    if sina_hq_codes and not args.allow_sina_hq:
+        parser.error("--sina-hq-codes requires --allow-sina-hq")
     service_environment()
     if args.audit_root is None:
         args.audit_root = Path(os.environ["MARKETHUB_RUNTIME_ROOT"]) / "audit/stock-intraday-suspension-reconcile"
@@ -623,10 +706,14 @@ def main() -> int:
             connection,
             args.target_date,
             include_snapshot_shortfall=args.include_snapshot_shortfall,
+            sina_hq_codes=sina_hq_codes,
         )
         connection.commit()
-        raw, qualified, residual = (source_probe(targets, allow_sina_hq=args.allow_sina_hq)
-                                     if targets else ([], [], []))
+        raw, qualified, residual = (source_probe(
+                                        targets,
+                                        allow_sina_hq=args.allow_sina_hq,
+                                        sina_hq_codes=sina_hq_codes,
+                                    ) if targets else ([], [], []))
         after_probe = api_json(api, "/api/health")
         require_stable_daily_snapshot(before, after_probe)
         captured_at = datetime.now(timezone.utc).isoformat()
@@ -655,6 +742,7 @@ def main() -> int:
                     "stock_daily_dataset_version": before["dataset_versions"]["stock_daily_1d"],
                     "include_snapshot_shortfall": args.include_snapshot_shortfall,
                     "allow_sina_hq": args.allow_sina_hq,
+                    "sina_hq_codes": [f"{market}.{code}" for market, code in sina_hq_codes],
                     "target_count": len(targets), "qualified_count": len(qualified),
                     "qualified_by_kind": qualified_by_kind,
                     "residual_count": len(residual), "residual": residual,

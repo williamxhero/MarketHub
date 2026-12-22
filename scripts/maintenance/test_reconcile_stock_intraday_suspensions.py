@@ -265,7 +265,7 @@ def test_source_probe_does_not_use_sina_without_explicit_opt_in(monkeypatch) -> 
 def test_source_probe_qualifies_exact_sina_fallback(monkeypatch) -> None:
     target = ("SHSE", "688121", "2026-12-22", 0, "snapshot_shortfall_no_daily")
     monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: [])
-    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", lambda _day, _targets: [
+    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", lambda _day, _targets, _allowed=None: [
         {**_sina_record("SHSE", "688121", "2026-12-22"), "market": "SHSE", "code": "688121"}
     ])
     raw, qualified, residual = MODULE.source_probe([target], allow_sina_hq=True)
@@ -278,12 +278,53 @@ def test_source_probe_qualifies_exact_sina_fallback(monkeypatch) -> None:
 def test_source_probe_rejects_sina_old_status_date(monkeypatch) -> None:
     target = ("SZSE", "002717", "2026-12-22", 0, "snapshot_shortfall_no_daily")
     monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: [])
-    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", lambda _day, _targets: [
+    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", lambda _day, _targets, _allowed=None: [
         {**_sina_record("SZSE", "002717", "2026-12-11"), "market": "SZSE", "code": "002717"}
     ])
     _raw, qualified, residual = MODULE.source_probe([target], allow_sina_hq=True)
     assert qualified == []
     assert residual[0]["sina_rows"] == 0
+
+
+def test_parse_sina_hq_codes_requires_scoped_identity() -> None:
+    assert MODULE._parse_sina_hq_codes("SHSE.688121, SZSE.002717, SHSE.688121") == (
+        ("SHSE", "688121"), ("SZSE", "002717")
+    )
+    for value in ("688121", "BJSE.920001", "SHSE.900001"):
+        try:
+            MODULE._parse_sina_hq_codes(value)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"out-of-scope code accepted: {value}")
+
+
+def test_explicit_sina_candidates_query_only_requested_active_missing_rows() -> None:
+    cursor = _Cursor([[('SHSE', '688121', '2026-12-22', 0)]])
+    result = MODULE._explicit_sina_hq_candidates(
+        _Connection(cursor), "2026-12-22", (("SHSE", "688121"),)
+    )
+    assert result == [("SHSE", "688121", "2026-12-22", 0, "snapshot_shortfall_no_daily")]
+    query, params = cursor.executed[0]
+    assert "(stock.market, btrim(stock.code)) in ((%s, %s))" in query
+    assert params == (
+        "2026-12-22", "2026-12-22", "2026-12-22", "2026-12-22",
+        "SHSE", "688121", "2026-12-22", "2026-12-22", "2026-12-22",
+    )
+
+
+def test_source_probe_sina_queries_only_explicit_codes(monkeypatch) -> None:
+    target = ("SHSE", "688121", "2026-12-22", 0, "snapshot_shortfall_no_daily")
+    monkeypatch.setattr(MODULE, "_scoped_eastmoney_rows", lambda _day: [])
+    seen: list[set[tuple[str, str]] | None] = []
+
+    def _sina(_day, _targets, allowed_codes=None):
+        seen.append(allowed_codes)
+        return []
+
+    monkeypatch.setattr(MODULE, "_scoped_sina_hq_rows", _sina)
+    MODULE.source_probe([target], allow_sina_hq=True, sina_hq_codes=(("SHSE", "688121"),))
+    assert seen == [{("SHSE", "688121")}]
 
 
 def test_confirmed_sina_source_and_apply_lineage() -> None:
