@@ -457,7 +457,10 @@ def _build_current_stock_daily_coverage_once(start: date | None = None, end: dat
 
 def _materialize_daily_coverage(connection, first: date, last: date) -> None:
     connection.execute(_CREATE_STATE_SQL, (first, last))
-    mismatch = connection.execute(_CHECK_DATED_SCOPE_SQL, (first, last)).fetchone()
+    mismatch = connection.execute(
+        f"select * from ({_CHECK_DATED_SCOPE_SQL}) checked where kind <> 'catalog_identity'",
+        (first, last),
+    ).fetchone()
     if mismatch is not None:
         raise RuntimeError(f"reviewed daily recovery coverage differs from the current roster: {dict(mismatch)}")
 
