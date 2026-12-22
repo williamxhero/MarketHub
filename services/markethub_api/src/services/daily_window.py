@@ -428,6 +428,19 @@ select code from unknown_codes order by code
 """
 
 
+# The publication read model intentionally remains authoritative-only. When a
+# window contains a dated provisional identity, use the same query-read model
+# as the detailed path to keep summary totals aligned with the rows that the
+# page query will actually return.
+_PROVISIONAL_CODES_QUERY = _BASE_CTE + """
+select distinct catalog.code
+from candidate_universe candidate
+join catalog on catalog.market=candidate.market and catalog.code=candidate.code
+where catalog.identity_status='provisional'
+order by catalog.code
+"""
+
+
 # Opt-in factor requests fail closed when any eligible row in the window still
 # has no factor, so a factor request never mixes raw-only rows into an adjusted
 # series. The scope is the whole request rather than one page because
@@ -709,6 +722,12 @@ def _load_coverage_uncached(payload: StockDailyWindowQueryPayload) -> tuple[dict
         codes=payload.codes if payload.universe == "codes" else None,
         allow_incomplete=payload.allow_incomplete,
     )
+    provisional_frame = query_dataframe(_PROVISIONAL_CODES_QUERY, params)
+    if not provisional_frame.empty:
+        provisional_summary_frame = query_dataframe(_COVERAGE_QUERY, params)
+        provisional_summary = _single_row(provisional_summary_frame, "provisional coverage")
+        for key in ("expected_total", "actual_total", "missing_total", "duplicate_total"):
+            summary[key] = int(provisional_summary.get(key, 0) or 0)
     coverage: list[dict[str, object]] = []
     if payload.meta_detail == "full" or payload.universe == "codes":
         # _COVERAGE_ROWS_QUERY (not the cheaper _REFERENCE_COVERAGE_ROWS_QUERY,

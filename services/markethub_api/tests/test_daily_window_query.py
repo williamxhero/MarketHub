@@ -302,6 +302,8 @@ def test_codes_universe_coverage_reports_a_genuinely_excluded_row_as_incomplete(
         lowered = query_text.lower()
         if "requested_codes" in lowered and "catalog.code is null" in lowered:
             return pd.DataFrame(columns=["code"])
+        if "identity_status='provisional'" in lowered:
+            return pd.DataFrame(columns=["code"])
         if "row_count=1" in lowered.replace(" ", ""):
             # This is _COVERAGE_ROWS_QUERY -- the one that actually checks
             # whether a real, non-suspended, non-null row exists per day.
