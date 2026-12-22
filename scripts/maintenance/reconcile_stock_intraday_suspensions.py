@@ -214,7 +214,19 @@ def _eastmoney_rows(target_date: str) -> list[dict[str, object]]:
     order = policies[0].source_order
     if len(set(order)) != len(order) or not set(order) <= ids:
         raise RuntimeError("Ambiguous or unknown QuoteMux snapshot source")
-    instances = build_runtime_snapshot(profile).get_contract_source_instances(contract, ())
+    snapshot = build_runtime_snapshot(profile)
+    instances = snapshot.get_contract_source_instances(contract, ())
+    # Some published profiles leave this maintenance-only contract in auto
+    # mode with an empty source_order.  The AKShare instance is still enabled
+    # globally and is the source implemented by this reconciler.  Resolve that
+    # single enabled instance explicitly instead of treating an empty order as
+    # a missing provider.  Multiple enabled AKShare instances remain unsafe and
+    # fail closed.
+    if not instances and not policies[0].source_order:
+        instances = tuple(
+            item for item in snapshot.list_enabled_source_instances()
+            if item.package_id == "akshare"
+        )
     instance = next((item for item in instances if item.package_id == "akshare" and item.enabled), None)
     if instance is None:
         raise RuntimeError("AKShare snapshot source instance unavailable")
