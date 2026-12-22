@@ -67,6 +67,61 @@ def test_data_health_get_reads_latest_snapshot_without_running_checks(monkeypatc
     assert response.json() == snapshot
 
 
+def test_data_health_async_endpoint_returns_and_persists_completed_job(monkeypatch, tmp_path) -> None:
+    import time
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routers.data_health import router
+
+    app = FastAPI()
+    app.include_router(router)
+
+    monkeypatch.setenv("MARKETHUB_DATA_HEALTH_ROOT", str(tmp_path))
+    expected = {"status": "warning", "market_scope": data_health.STOCK_DAILY_SCOPE, "scope_revision": 2}
+    monkeypatch.setattr(data_health, "run_data_health_check", lambda: (data_health._write_latest_payload(expected) or expected))
+
+    with TestClient(app) as client:
+        response = client.post("/api/data-health/run-async")
+        assert response.status_code == 202
+        job_id = response.json()["job_id"]
+        for _ in range(50):
+            job = client.get(f"/api/data-health/jobs/{job_id}").json()
+            if job["status"] == "succeeded":
+                break
+            time.sleep(0.01)
+        assert job["status"] == "succeeded"
+        assert client.get("/api/data-health").json() == expected
+
+
+def test_data_health_async_endpoint_reuses_active_job(monkeypatch) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routers.data_health import router
+
+    app = FastAPI()
+    app.include_router(router)
+
+    started = data_health.threading.Event()
+    release = data_health.threading.Event()
+
+    def blocking_check() -> dict[str, object]:
+        started.set()
+        release.wait(timeout=2)
+        return {"status": "healthy", "market_scope": data_health.STOCK_DAILY_SCOPE, "scope_revision": 2}
+
+    monkeypatch.setattr(data_health, "run_data_health_check", blocking_check)
+    with TestClient(app) as client:
+        first = client.post("/api/data-health/run-async")
+        assert first.status_code == 202
+        assert started.wait(timeout=1)
+        second = client.post("/api/data-health/run-async")
+        assert second.status_code == 202
+        assert second.json()["job_id"] == first.json()["job_id"]
+        assert second.json()["reused"] is True
+        release.set()
+
+
 def _capability(payload: dict[str, object], capability_id: str) -> dict[str, object]:
     capabilities = payload["capabilities"]
     assert isinstance(capabilities, list)
