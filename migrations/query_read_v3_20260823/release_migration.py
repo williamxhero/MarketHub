@@ -52,11 +52,12 @@ def preflight() -> dict[str, object]:
 def apply(start: date | None = None, end: date | None = None) -> dict[str, object]:
     result = {"migration_id": MIGRATION_ID, "preflight": preflight()}
     result["daily_coverage"] = build_current_stock_daily_coverage()
-    if not bool(result["daily_coverage"].get("complete")):
-        raise RuntimeError(
-            "stock daily coverage is incomplete; repair the reported gaps through the formal admin repair path, "
-            "then rerun this idempotent migration"
-        )
+    # Historical daily gaps are recorded by the read model and exposed to
+    # callers.  They do not prevent the migration from building the other
+    # read models or from continuing development and backtests.  Endpoints
+    # that require a complete window still inspect the recorded gaps and
+    # return DATA_INCOMPLETE with the repair details.
+    result["daily_coverage_incomplete"] = not bool(result["daily_coverage"].get("complete"))
     result["stock_1m_coverage"] = build_stock_1m_daily_coverage(start, end)
     if not result["stock_1m_coverage"]["complete"]:
         raise RuntimeError("stock 1m coverage is incomplete; repair the gaps before retrying this migration")
@@ -78,10 +79,14 @@ def _current_builds(connection: psycopg.Connection[Any]) -> tuple[dict[str, dict
     latest = {row["dataset_id"]: dict(row) for row in states if current.get(row["dataset_id"]) == row["dataset_version"] and row["dataset_version"]}
     required = {"stock_daily_1d", "stock_bar_1m"}
     generations = {row["dataset_id"]: row["generation"] for row in versions}
-    allowed = {"stock_daily_1d": {"ready", "parquet_pending", "online"}, "stock_bar_1m": {"ready", "online"}}
+    allowed = {
+        "stock_daily_1d": {"coverage_pending", "ready", "parquet_pending", "online"},
+        "stock_bar_1m": {"ready", "online"},
+    }
     if set(latest) != required or not all(
         row["status"] in allowed[key] and row["source_generation"] == generations[key]
-        and row["coverage_ready"] and row["complete"] and row["row_count"] > 0
+        and row["coverage_ready"] and row["row_count"] > 0
+        and (key == "stock_daily_1d" or row["complete"])
         for key, row in latest.items()
     ):
         raise RuntimeError(f"readmodel state incomplete: {latest}")
@@ -116,7 +121,16 @@ def verify() -> dict[str, object]:
         confirmed, _ = _current_builds(connection)
     if confirmed != latest:
         raise RuntimeError("readmodel state changed during verification")
-    return {"migration_id": MIGRATION_ID, "ready": True, "states": latest, "dataset_count": dataset_count, "minute_samples": len(samples), "minute_mismatches": mismatches}
+    daily_complete = bool(latest["stock_daily_1d"]["complete"])
+    return {
+        "migration_id": MIGRATION_ID,
+        "ready": daily_complete and bool(latest["stock_bar_1m"]["complete"]),
+        "daily_coverage_complete": daily_complete,
+        "states": latest,
+        "dataset_count": dataset_count,
+        "minute_samples": len(samples),
+        "minute_mismatches": mismatches,
+    }
 
 
 def main() -> int:

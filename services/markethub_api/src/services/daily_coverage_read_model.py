@@ -554,7 +554,10 @@ def _build_stock_daily_coverage_locked(start: date | None, end: date | None) -> 
             for row in (*day_rows, *gap_rows):
                 digest.update(json.dumps(dict(row), sort_keys=True, default=str, separators=(",", ":")).encode())
             complete = bool(day_rows) and not gap_rows and all(bool(row["complete"]) for row in day_rows)
-            status = "parquet_pending" if complete else "failed"
+            # Keep an incomplete historical coverage build queryable and
+            # auditable.  The gap rows remain the source of truth for any
+            # endpoint that requires complete coverage.
+            status = "parquet_pending" if complete else "coverage_pending"
             error = "" if complete else f"daily coverage gaps={len(gap_rows)}"
             connection.execute(
                 _BUILD_STATE_SQL,
