@@ -253,6 +253,7 @@ with bounds as (select %s::date as first, %s::date as last), candidate_scopes as
      and (stock.delisted_date is null or day.trade_date<stock.delisted_date)
     where stock.code is distinct from '000000'
       and not ({_outside_share_sql('stock.market', 'stock.code')})
+      and stock.identity_status is distinct from 'provisional'
       and (
           not ({_ordinary_a_share_sql('stock.market', 'stock.code')})
           -- Historical recovery may legitimately retain a provisional catalog
