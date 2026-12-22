@@ -24,7 +24,39 @@ def _configure(monkeypatch) -> list[bool]:
     monkeypatch.setattr(admin_runtime, "_CAPTURE_ADMIN", _CaptureAdmin())
     monkeypatch.setattr(admin_runtime, "run_with_memory_log", lambda _name, _detail, operation: operation())
     monkeypatch.setattr(admin_runtime, "finalize_stock_1m_daily_coverage_state", lambda: calls.append(True))
+    monkeypatch.setattr(admin_runtime, "ensure_current_stock_daily_coverage", lambda: {"complete": True})
     return calls
+
+
+def test_daily_capture_materializes_daily_coverage_read_model(monkeypatch) -> None:
+    _configure(monkeypatch)
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        admin_runtime,
+        "ensure_current_stock_daily_coverage",
+        lambda: calls.append({"complete": True}) or {"complete": True},
+    )
+
+    result = admin_runtime.run_capture("stocks.quotes.daily")
+
+    assert result["read_model_finalization"] == {"stock_daily_coverage": {"complete": True}}
+    assert calls == [{"complete": True}]
+
+
+def test_daily_repair_materializes_daily_coverage_read_model(monkeypatch) -> None:
+    _configure(monkeypatch)
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        admin_runtime,
+        "ensure_current_stock_daily_coverage",
+        lambda: calls.append({"complete": True}) or {"complete": True},
+    )
+
+    result = admin_runtime.run_data_repair("stock_daily_1d", "mhd-v1-test", {"codes": ["000001"]})
+
+    assert result["repair_task_id"] == 7
+    assert result["read_model_finalization"] == {"stock_daily_coverage": {"complete": True}}
+    assert calls == [{"complete": True}]
 
 
 def test_intraday_capture_finalizes_current_coverage_version(monkeypatch) -> None:

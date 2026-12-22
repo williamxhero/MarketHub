@@ -36,6 +36,7 @@ from quotemux.store.default_update_policy import cache_enabled_from_ttl_days as 
 from quotemux.store.postgres import CACHE_NEVER_EXPIRE_TTL_SECONDS, _coverage_mode_for_capability, _key_fields_for_capability, _request_scope_fields_for_capability, _time_field_for_capability
 from quotemux.store.timeout_admin import QuoteMuxTimeoutAdmin
 from services.minute_coverage_read_model import finalize_stock_1m_daily_coverage_state
+from services.daily_coverage_read_model import ensure_current_stock_daily_coverage
 from services.dataset_versions import require_current
 from services.futures_repair_evidence import ManagedBackAdjustedRepairEvidenceRegistry
 from services.futures_1m_completeness import (
@@ -1433,6 +1434,15 @@ def _finalize_capture_read_models(results: tuple[dict[str, object], ...] | list[
         if str(result.get("status", "")) != "success":
             continue
         capability_id = get_capability_config_root(str(result.get("capability_id", "")))
+        if capability_id == "stocks.quotes.daily":
+            # Daily-window is fail-closed on the coverage read model.  A
+            # successful daily capture or repair must therefore materialize
+            # the corresponding coverage state before callers can observe the
+            # new dataset version.
+            result["read_model_finalization"] = {
+                "stock_daily_coverage": ensure_current_stock_daily_coverage(),
+            }
+            continue
         if capability_id == "stocks.quotes.intraday":
             finalize_stock_1m_daily_coverage_state()
             return
