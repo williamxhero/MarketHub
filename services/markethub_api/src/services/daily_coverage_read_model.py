@@ -255,7 +255,10 @@ with bounds as (select %s::date as first, %s::date as last), candidate_scopes as
       and not ({_outside_share_sql('stock.market', 'stock.code')})
       and (
           not ({_ordinary_a_share_sql('stock.market', 'stock.code')})
-          or (stock.listed_date is null or stock.identity_status is distinct from 'authoritative')
+          -- Historical recovery may legitimately retain a provisional catalog
+          -- identity when its listing date is present. Availability of the
+          -- dated fact is recorded separately from current catalog authority.
+          or stock.listed_date is null
              and not exists (
                  select 1 from reviewed_rows event
                  where (event.trade_date,event.market,event.code)=(day.trade_date,stock.market,stock.code)
