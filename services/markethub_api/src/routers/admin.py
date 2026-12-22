@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import anyio.to_thread
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, Request, Response
+import logging
+import threading
+from collections.abc import Callable
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, Field, StrictBool
 
 from services import adj_factor_warmup, admin_runtime, stocks
@@ -9,6 +12,25 @@ from services import adj_factor_warmup, admin_runtime, stocks
 
 router = APIRouter()
 _DUE_OWNER_PATTERN = r"^due-owner\.[A-Za-z0-9]{10}$"
+_LOGGER = logging.getLogger(__name__)
+
+
+def _run_detached(task: Callable[[], object], name: str) -> None:
+    """Run long admin work outside Starlette's request background-task drain.
+
+    FastAPI ``BackgroundTasks`` are deliberately awaited by Uvicorn during
+    shutdown. Capture and warmup jobs can legitimately outlive a release
+    cutover, so keeping them in that request lifecycle can make a service
+    impossible to stop. A daemon worker preserves the accepted-job contract
+    while allowing systemd to stop the API cleanly.
+    """
+    def invoke() -> None:
+        try:
+            task()
+        except Exception:
+            _LOGGER.exception("detached admin task failed: %s", name)
+
+    threading.Thread(target=invoke, name=name, daemon=True).start()
 
 
 @router.get("/api/admin/futures-1m-completeness-rebuilds")
@@ -435,12 +457,11 @@ async def api_admin_get_due_concept_quote_run(
 
 @router.post("/api/admin/capture/run-due-async")
 async def api_admin_run_due_captures_async(
-    background_tasks: BackgroundTasks,
     dry_run: bool = Query(False, description="仅验证异步受理入口，不创建后台 capture；用于健康检查和基准。"),
 ) -> dict[str, object]:
     if dry_run:
         return {"accepted": False, "dry_run": True}
-    background_tasks.add_task(admin_runtime.run_due_captures)
+    _run_detached(admin_runtime.run_due_captures, "markethub-due-captures")
     return {"accepted": True}
 
 
@@ -460,9 +481,10 @@ async def api_admin_warmup_detail(task_id: str) -> dict[str, object]:
 
 
 @router.post('/api/admin/warmups')
-async def api_admin_warmups_create(payload: WarmupTaskCreatePayload, background_tasks: BackgroundTasks) -> dict[str, object]:
+async def api_admin_warmups_create(payload: WarmupTaskCreatePayload) -> dict[str, object]:
     task = admin_runtime.create_warmup_task(tuple(payload.capability_ids))
-    background_tasks.add_task(admin_runtime.run_warmup_task, str(task['task_id']))
+    task_id = str(task['task_id'])
+    _run_detached(lambda: admin_runtime.run_warmup_task(task_id), f"markethub-warmup-{task_id[:8]}")
     return task
 
 
