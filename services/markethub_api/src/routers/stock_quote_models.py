@@ -132,6 +132,10 @@ class StockDailyWindowQueryPayload(BaseModel):
     cursor: str | None = Field(default=None, description="上一页返回的 opaque continuation cursor。")
     meta_detail: Literal["summary", "full"] = Field(default="full", description="full 保留逐代码 coverage；summary 仅返回汇总。")
     include_adj_factor: bool = Field(default=False, description="显式选入每行复权因子；默认 false 保持向后兼容。")
+    allow_incomplete: bool = Field(
+        default=False,
+        description="允许返回已记录缺口的历史数据，并在 meta.complete 和 coverage 中保留缺失信息。默认仍拒绝不完整窗口。",
+    )
 
     @field_validator("codes")
     @classmethod
@@ -186,6 +190,9 @@ class StockDailyWindowMeta(BaseModel):
     universe_kind: Literal["codes", "all_a"]
     universe_size: int
     page_size: int
+    expected_rows: int = 0
+    missing_rows: int = 0
+    duplicate_rows: int = 0
     coverage: list[StockDailyWindowCoverage] = Field(default_factory=list)
 
 

@@ -670,6 +670,7 @@ def load_stock_daily_coverage_summary(
     end_date: str,
     *,
     codes: list[str] | None = None,
+    allow_incomplete: bool = False,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     import time
 
@@ -724,7 +725,7 @@ def load_stock_daily_coverage_summary(
     if codes and gap_items:
         row["missing_total"] = sum(1 for item in gap_items if item["reason"] != "duplicate")
         row["duplicate_total"] = sum(max(int(item["actual_rows"]) - 1, 0) for item in gap_items)
-    if gap_items or int(row.get("missing_total", 0) or 0) or int(row.get("duplicate_total", 0) or 0):
+    if not allow_incomplete and (gap_items or int(row.get("missing_total", 0) or 0) or int(row.get("duplicate_total", 0) or 0)):
         raise HTTPException(
             status_code=409,
             detail={
