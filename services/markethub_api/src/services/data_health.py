@@ -206,6 +206,75 @@ def run_data_health_check() -> dict[str, object]:
     return payload
 
 
+_HEALTH_JOB_LOCK = threading.Lock()
+_HEALTH_JOBS: dict[str, dict[str, object]] = {}
+_HEALTH_ACTIVE_JOB: str | None = None
+
+
+def start_data_health_check() -> dict[str, object]:
+    """Start one health scan without holding an HTTP request open.
+
+    The scan still uses the existing synchronous implementation and writes the
+    same atomic ``latest.json`` snapshot when it finishes. A single active job
+    prevents concurrent full-database scans from competing for connections.
+    """
+    global _HEALTH_ACTIVE_JOB
+    with _HEALTH_JOB_LOCK:
+        if _HEALTH_ACTIVE_JOB is not None:
+            active = _HEALTH_JOBS.get(_HEALTH_ACTIVE_JOB)
+            if active is not None and active.get("status") in {"queued", "running"}:
+                return dict(active) | {"reused": True}
+            _HEALTH_ACTIVE_JOB = None
+        job_id = str(uuid.uuid4())
+        job = {
+            "job_id": job_id,
+            "status": "queued",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": "",
+            "error": "",
+        }
+        _HEALTH_JOBS[job_id] = job
+        _HEALTH_ACTIVE_JOB = job_id
+    thread = threading.Thread(target=_run_data_health_job, args=(job_id,), name=f"data-health-{job_id[:8]}", daemon=True)
+    thread.start()
+    return dict(job)
+
+
+def get_data_health_job(job_id: str) -> dict[str, object] | None:
+    with _HEALTH_JOB_LOCK:
+        job = _HEALTH_JOBS.get(job_id)
+        return dict(job) if job is not None else None
+
+
+def _run_data_health_job(job_id: str) -> None:
+    global _HEALTH_ACTIVE_JOB
+    with _HEALTH_JOB_LOCK:
+        job = _HEALTH_JOBS.get(job_id)
+        if job is None:
+            return
+        job["status"] = "running"
+    try:
+        payload = run_data_health_check()
+    except Exception as exc:  # pragma: no cover - exercised through endpoint failure handling
+        with _HEALTH_JOB_LOCK:
+            job = _HEALTH_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status": "failed", "finished_at": datetime.now().isoformat(timespec="seconds"), "error": str(exc)})
+    else:
+        with _HEALTH_JOB_LOCK:
+            job = _HEALTH_JOBS.get(job_id)
+            if job is not None:
+                job.update({
+                    "status": "succeeded",
+                    "finished_at": datetime.now().isoformat(timespec="seconds"),
+                    "health_status": payload.get("status", "unknown"),
+                })
+    finally:
+        with _HEALTH_JOB_LOCK:
+            if _HEALTH_ACTIVE_JOB == job_id:
+                _HEALTH_ACTIVE_JOB = None
+
+
 def _compute_data_health() -> dict[str, object]:
     profiles = _load_profiles()
     definitions = list_capability_definitions()
