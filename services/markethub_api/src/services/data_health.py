@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing
 import os
+from queue import Empty
 import threading
 import uuid
 from dataclasses import dataclass
@@ -256,7 +258,7 @@ def _run_data_health_job(job_id: str) -> None:
             return
         job["status"] = "running"
     try:
-        payload = run_data_health_check()
+        payload = _run_data_health_check_with_timeout()
     except Exception as exc:  # pragma: no cover - exercised through endpoint failure handling
         with _HEALTH_JOB_LOCK:
             job = _HEALTH_JOBS.get(job_id)
@@ -275,6 +277,60 @@ def _run_data_health_job(job_id: str) -> None:
         with _HEALTH_JOB_LOCK:
             if _HEALTH_ACTIVE_JOB == job_id:
                 _HEALTH_ACTIVE_JOB = None
+
+
+def _data_health_timeout_seconds() -> int:
+    """Return the optional hard timeout for a full health scan.
+
+    The default remains zero so local tests and development retain the direct
+    in-process implementation. Production sets this value to bound a scan
+    that could otherwise keep a database connection and CPU indefinitely.
+    """
+    raw = os.getenv("MHK_DATA_HEALTH_TIMEOUT_SECONDS", "0").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 0
+    return value if value > 0 else 0
+
+
+def _data_health_child_main(result_queue) -> None:
+    try:
+        result_queue.put(("ok", run_data_health_check()))
+    except BaseException as exc:  # pragma: no cover - exercised in child process
+        result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+
+def _run_data_health_check_with_timeout() -> dict[str, object]:
+    timeout_seconds = _data_health_timeout_seconds()
+    if timeout_seconds <= 0:
+        return run_data_health_check()
+
+    context = multiprocessing.get_context("spawn")
+    result_queue = context.Queue(maxsize=1)
+    process = context.Process(target=_data_health_child_main, args=(result_queue,), name="data-health-scan")
+    process.start()
+    process.join(timeout_seconds)
+    if process.is_alive():
+        process.terminate()
+        process.join(10)
+        if process.is_alive():
+            process.kill()
+            process.join(5)
+        raise TimeoutError(f"data-health scan exceeded {timeout_seconds}s")
+    try:
+        try:
+            status, value = result_queue.get(timeout=5)
+        except Empty as exc:
+            raise RuntimeError(f"data-health scan exited with code {process.exitcode}") from exc
+    finally:
+        result_queue.close()
+        result_queue.join_thread()
+    if status == "error":
+        raise RuntimeError(str(value))
+    if not isinstance(value, dict):
+        raise RuntimeError("data-health scan returned an invalid payload")
+    return value
 
 
 def _compute_data_health() -> dict[str, object]:
