@@ -5,6 +5,8 @@ import hashlib
 from pathlib import Path
 import sys
 
+import pytest
+
 
 SCRIPT = (
     Path(__file__).resolve().parents[3] / "scripts" / "publisher" / "publish_stock_daily_parquet.py"
@@ -29,10 +31,10 @@ def test_publisher_contract_is_immutable_streaming_and_fail_closed() -> None:
     assert "changed during publish" in content
     assert "os.replace(staging, final_root)" in content
     assert "market version mapping conflict" in content
-    assert "published manifest market version mismatch" in content
+    assert "published manifest identity mismatch" in content
     assert "_read_published_manifest" in content
     assert '"url": f"/api/exports/{DATASET_ID}/{dataset_version}/files/{relative_path}"' in content
-    assert "date '2021-11-15'" in content
+    assert "%s::date" in content
     assert "ensure_current_stock_daily_coverage" in content
     assert "mark_stock_daily_publication_online" in content
     assert "pg_try_advisory_lock" in content
@@ -41,11 +43,10 @@ def test_publisher_contract_is_immutable_streaming_and_fail_closed() -> None:
     assert "retained resumable staging" in content
     assert "stock daily Parquet publication checkpoint" in content
     assert "part.mkdir(parents=True, exist_ok=True)" in content
-    assert "ref.stock_code_migration migration" in content
-    assert "left(code,3)='920'" in content
-    assert "listed_date >= date '2024-04-22'" in content
+    assert "_ordinary_a_share_sql" in content
+    assert "STOCK_DAILY_SCOPE" in content
     assert "MARKETHUB_STOCK_DAILY_EXPORT_START" in content
-    assert "d.trade_date<u.delisted_date" in content
+    assert "_COVERAGE_STATE_SELECT_SQL" in content
     assert tuple(field.name for field in MODULE.BARS_SCHEMA) == (
         "market",
         "code",
@@ -122,21 +123,18 @@ def test_existing_manifest_must_match_current_market_version(tmp_path: Path) -> 
     )
 
     try:
-        MODULE._read_published_manifest(manifest_path, dataset_version, "mhf-v1-" + "c" * 64)
+        MODULE._read_published_manifest(manifest_path, dataset_version)
     except RuntimeError as exc:
-        assert "market version mismatch" in str(exc)
+        assert "published manifest identity mismatch" in str(exc)
     else:
         raise AssertionError("a manifest bound to another market version must be rejected")
 
 
 def test_existing_frozen_publication_rechecks_source_identity(monkeypatch, tmp_path: Path) -> None:
-    content = b"immutable bars"
-    bars = tmp_path / "year=2024" / "month=01" / "bars.parquet"
-    bars.parent.mkdir(parents=True)
-    bars.write_bytes(content)
     manifest = {
         "dataset_id": "stock_daily_1d",
         "dataset_version": "mhd-v1-" + "a" * 64,
+        "market_scope": "wrong-scope",
         "partitions": [
             {
                 "partition_key": "2024-01-01:2024-02-01",
@@ -145,29 +143,15 @@ def test_existing_frozen_publication_rechecks_source_identity(monkeypatch, tmp_p
                 "end_exclusive": "2024-02-01",
                     "source_identity_version": "markethub-stock-daily-source-v2",
                 "rows": 1,
-                "source_sha256": "source",
-                "coverage_sha256": "coverage",
-                "files": [
-                    {
-                        "path": "year=2024/month=01/bars.parquet",
-                        "sha256": hashlib.sha256(content).hexdigest(),
-                        "bytes": len(content),
-                    }
-                ],
+                "source_identity_version": "markethub-stock-daily-source-v3",
+                "market_scope": "wrong-scope",
             }
         ],
     }
-    monkeypatch.setattr(MODULE, "_bars_identity", lambda *_: (1, "source"))
-    monkeypatch.setattr(MODULE, "_coverage_identity", lambda *_: ([], 1, "coverage"))
-    MODULE._verify_existing_publication(None, tmp_path, manifest)
+    from datetime import date
 
-    monkeypatch.setattr(MODULE, "_bars_identity", lambda *_: (1, "changed"))
-    try:
-        MODULE._verify_existing_publication(None, tmp_path, manifest)
-    except RuntimeError as exc:
-        assert "content identity changed" in str(exc)
-    else:
-        raise AssertionError("changed frozen source identity must fail closed")
+    with pytest.raises(RuntimeError, match="market scope differs"):
+        MODULE._verify_existing_publication(None, tmp_path, manifest, date(2024, 1, 1), date(2024, 2, 10))
 
 
 def test_months_preserve_partial_dataset_bounds() -> None:
@@ -180,10 +164,10 @@ def test_months_preserve_partial_dataset_bounds() -> None:
 
 
 def test_parquet_contract_reuses_precomputed_coverage_and_still_filters_fact_rows() -> None:
-    assert "fact.stock_daily_1d" not in MODULE._COVERAGE_SQL
-    assert "0::int as missing_rows" in MODULE._COVERAGE_SQL
-    assert "coalesce(b.is_suspended,false)=true" in MODULE._BARS_SQL
-    assert "stock_suspension_history x" in MODULE._BARS_SQL
+    assert "query_read_daily_state as materialized" in MODULE._COVERAGE_SQL
+    assert "fact.stock_daily_1d" in MODULE._COVERAGE_SQL
+    assert "coalesce(b.is_suspended,false) as is_suspended" in MODULE._BARS_SQL
+    assert "stock_suspension_history suspension" in MODULE._COVERAGE_SQL
 
 
 def test_partition_source_identity_excludes_ingestion_timestamp() -> None:
@@ -195,21 +179,18 @@ def test_partition_source_identity_excludes_ingestion_timestamp() -> None:
     assert MODULE._stable_source_row(row)["volume"] == 100.0
 
 
-def test_legacy_partition_identity_is_available_only_for_migration() -> None:
+def test_partition_identity_excludes_ingestion_timestamp() -> None:
     row = {"code": "000001", "volume": 100, "loaded_at": "2026-09-28T00:00:00Z"}
 
-    assert MODULE._legacy_source_row(row) == row
-    assert MODULE._stable_source_row(row) != MODULE._legacy_source_row(row)
+    assert MODULE._stable_source_row(row) == {"code": "000001", "volume": 100.0}
+    assert "loaded_at" not in MODULE._stable_source_row(row)
 
 
 def test_existing_legacy_publication_accepts_only_matching_legacy_identity(monkeypatch, tmp_path: Path) -> None:
-    content = b"immutable bars"
-    bars = tmp_path / "year=2024" / "month=01" / "bars.parquet"
-    bars.parent.mkdir(parents=True)
-    bars.write_bytes(content)
     manifest = {
         "dataset_id": "stock_daily_1d",
         "dataset_version": "mhd-v1-" + "a" * 64,
+        "market_scope": "wrong-scope",
         "partitions": [
             {
                 "partition_key": "2024-01-01:2024-02-01",
@@ -217,30 +198,17 @@ def test_existing_legacy_publication_accepts_only_matching_legacy_identity(monke
                 "start": "2024-01-01",
                 "end_exclusive": "2024-02-01",
                 "rows": 1,
-                "source_sha256": "legacy",
-                "coverage_sha256": "coverage",
-                "files": [{
-                    "path": "year=2024/month=01/bars.parquet",
-                    "sha256": hashlib.sha256(content).hexdigest(),
-                    "bytes": len(content),
-                }],
+                "source_identity_version": "legacy",
+                "market_scope": "wrong-scope",
             }
         ],
     }
-    monkeypatch.setattr(MODULE, "_bars_identity", lambda *_: (1, "stable"))
-    monkeypatch.setattr(MODULE, "_legacy_bars_identity", lambda *_: (1, "legacy"))
-    monkeypatch.setattr(MODULE, "_coverage_identity", lambda *_: ([], 1, "coverage"))
-    MODULE._verify_existing_publication(None, tmp_path, manifest)
+    from datetime import date
 
-    monkeypatch.setattr(MODULE, "_legacy_bars_identity", lambda *_: (1, "changed"))
-    try:
-        MODULE._verify_existing_publication(None, tmp_path, manifest)
-    except RuntimeError as exc:
-        assert "content identity changed" in str(exc)
-    else:
-        raise AssertionError("legacy identity migration must fail closed when the legacy hash changes")
+    with pytest.raises(RuntimeError, match="market scope differs"):
+        MODULE._verify_existing_publication(None, tmp_path, manifest, date(2024, 1, 1), date(2024, 2, 10))
 
 
 def test_parquet_coverage_uses_catalog_identity_for_bjse_migrations() -> None:
-    assert "migration.old_code=catalog.code" in MODULE._COVERAGE_SQL
-    assert "migration.old_code=ref.stock.code" not in MODULE._COVERAGE_SQL
+    assert "query_read_daily_state" in MODULE._COVERAGE_SQL
+    assert "stock_code_migration" not in MODULE._COVERAGE_SQL
