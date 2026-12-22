@@ -232,6 +232,28 @@ def test_build_response_itself_rejects_a_genuinely_incomplete_coverage(
     assert error.value.detail["details"]["missing_rows"] == 1
 
 
+def test_explicit_incomplete_mode_returns_gap_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    incomplete = _coverage_row(missing_rows=1)
+    monkeypatch.setattr(
+        daily_window,
+        "_load_coverage_uncached",
+        lambda _payload: (incomplete.iloc[0].to_dict(), json.loads(incomplete.iloc[0]["coverage_json"])),
+    )
+    monkeypatch.setattr(
+        daily_window,
+        "query_dataframe",
+        lambda *_: _page_row("000001", "2021-01-04", has_more=False),
+    )
+
+    response = daily_window.build_response(_payload(allow_incomplete=True), False)
+    body = json.loads(response.content)
+    assert body["meta"]["complete"] is False
+    assert body["meta"]["request_complete"] is False
+    assert body["meta"]["expected_rows"] == 2
+    assert body["meta"]["missing_rows"] == 1
+    assert body["meta"]["coverage"][1]["complete"] is False
+
+
 def test_unknown_code_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     def unknown(_payload: StockDailyWindowQueryPayload):
         raise HTTPException(status_code=409, detail={"code": "DATA_INCOMPLETE", "details": {"unknown_codes": ["999999"]}})
