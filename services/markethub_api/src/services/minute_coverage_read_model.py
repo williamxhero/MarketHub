@@ -15,17 +15,18 @@ from services.dataset_versions import STOCK_1M_DATASET_ID, dataset_version_from_
 
 
 DATASET_ID = STOCK_1M_DATASET_ID
+STOCK_DAILY_ZERO_EPSILON = 1e-12
 CONFIRMED_STOCK_1M_SUSPENSION = """
     daily.is_suspended is true
-    and daily.volume is not distinct from 0
-    and daily.amount is not distinct from 0
+    and abs(coalesce(daily.volume, 0)) < {STOCK_DAILY_ZERO_EPSILON}
+    and abs(coalesce(daily.amount, 0)) < {STOCK_DAILY_ZERO_EPSILON}
     and exists (
         select 1 from fact.stock_suspension_history suspension
         where suspension.market=daily.market and suspension.code=daily.code
           and suspension.status='suspended'
           and daily.trade_date between suspension.suspend_start_date and suspension.suspend_end_date
     )
-"""
+""".format(STOCK_DAILY_ZERO_EPSILON=STOCK_DAILY_ZERO_EPSILON)
 
 
 def _connect() -> psycopg.Connection[Any]:
@@ -116,7 +117,8 @@ def inspect_stock_1m_daily_coverage(
                (select count(*) from fact.stock_daily_1d daily, bounds
                 where {stock_market_condition("daily")}
                   and daily.trade_date between bounds.first and bounds.last and daily.is_suspended
-                  and (daily.volume <> 0 or daily.amount <> 0)) as conflicting_suspensions,
+                  and (abs(coalesce(daily.volume, 0)) >= %s
+                       or abs(coalesce(daily.amount, 0)) >= %s)) as conflicting_suspensions,
                -- A group-count mismatch proves incompleteness without scanning
                -- all bars. Equal counts still require the exact key comparison.
                case when counts.eligible <> %s::bigint then null::bigint else (
@@ -128,7 +130,8 @@ def inspect_stock_1m_daily_coverage(
                ) end as gaps
         from (select count(*) as eligible from expected) counts
         """,
-        (first, last, grid, first, last, summary["groups"], len(grid)),
+        (first, last, grid, first, last, STOCK_DAILY_ZERO_EPSILON, STOCK_DAILY_ZERO_EPSILON,
+         summary["groups"], len(grid)),
     ).fetchone()
     if validation is None:
         raise RuntimeError("stock_bar_1m coverage validation unavailable")
