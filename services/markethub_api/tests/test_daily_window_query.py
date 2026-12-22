@@ -144,6 +144,15 @@ def test_payload_enforces_daily_universe_and_dates() -> None:
         _payload(page_size=100001)
 
 
+def test_daily_window_allows_dated_provisional_ordinary_a_identity() -> None:
+    # Historical recovery may have a valid ordinary-A identity before the
+    # separate authority catalog is refreshed. The window can use that row
+    # while the catalog publication gate remains authoritative-only.
+    assert "identity_status in ('authoritative','provisional')" in daily_window._BASE_CTE
+    assert "stock.listed_date is not null" in daily_window._BASE_CTE
+    assert "identity_status not in ('authoritative','provisional')" in daily_window._UNKNOWN_CODES_QUERY
+
+
 def test_build_response_uses_keyset_cursor_and_gzip_without_changing_json(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(daily_window, "_load_coverage_uncached", lambda _payload: (_coverage_row().iloc[0].to_dict(), json.loads(_coverage_row().iloc[0]["coverage_json"])))
 

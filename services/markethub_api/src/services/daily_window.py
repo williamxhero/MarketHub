@@ -66,9 +66,18 @@ with requested_codes as materialized (
       and trade_date between %s::date and %s::date
 ), catalog as materialized (
     select distinct on (code)
-        stock.market,stock.code,stock.listed_date,stock.delisted_date
+        stock.market,stock.code,stock.listed_date,stock.delisted_date,
+        stock.identity_status
     from ref.stock stock
-    where stock.identity_status='authoritative' and stock.code<>'000000' and {stock_market_condition('stock')}
+    -- A provisional identity with a valid ordinary-A market/code and a
+    -- concrete listing date is usable for historical development and
+    -- backtests. Keep its status visible in the catalog row so a caller can
+    -- distinguish it from an authoritative identity. This avoids turning a
+    -- missing authority document into a hard data-window blocker while the
+    -- authoritative catalog publication gate remains fail-closed elsewhere.
+    where stock.identity_status in ('authoritative','provisional')
+      and stock.code<>'000000' and stock.listed_date is not null
+      and {stock_market_condition('stock')}
     order by code,(delisted_date is null) desc,listed_date desc nulls last,market
 ), candidate_scopes as materialized (
     select scope.* from audit.stock_daily_recovery_scope scope cross join request_scope
@@ -195,7 +204,7 @@ _UNKNOWN_CODES_CTE = f"""
           where (stock.listed_date is null or stock.listed_date<=open_dates.trade_date)
             and (stock.delisted_date is null or open_dates.trade_date<stock.delisted_date)
             and (({stock_market_condition('stock')}) is not true or (
-                (stock.identity_status is distinct from 'authoritative' or stock.listed_date is null)
+                (stock.identity_status not in ('authoritative','provisional') or stock.listed_date is null)
                 and not exists (
                     select 1 from reviewed_actions decision
                     where (decision.trade_date,decision.market,decision.code)=(open_dates.trade_date,stock.market,stock.code)
