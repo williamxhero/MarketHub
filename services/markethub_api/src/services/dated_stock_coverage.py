@@ -205,10 +205,9 @@ def dated_stock_coverage_ctes(*, actions_available: bool = True, halts_available
             union all
             select bar.trade_date,bar.market,bar.code,'fact_identity_unresolved'
             from coverage_bars bar
-            where not exists (
-                select from coverage_roster roster
-                where (roster.trade_date,roster.market,roster.code)=(bar.trade_date,bar.market,bar.code)
-            ) and (
+            full join coverage_roster roster
+              on (roster.trade_date,roster.market,roster.code)=(bar.trade_date,bar.market,bar.code)
+            where roster.code is null and (
                 ({stock_market_condition('bar')}) is not true
                 or not (
                     exists (

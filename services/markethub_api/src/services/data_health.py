@@ -1470,7 +1470,8 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             from target
         ), {coverage},
         daily_stocks as not materialized (
-            select bar.* from fact.stock_daily_1d bar join coverage_roster using (market,code,trade_date)
+            select bar.* from fact.stock_daily_1d bar cross join target
+            where bar.trade_date = target.trade_date and ({stock_market_condition('bar')}) is true
         ), stock_catalog as not materialized (
             select stock.* from ref.stock stock where {stock_market_condition('stock')}
         ), recent_index_bars as (
@@ -1520,18 +1521,11 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             cross join target
             where member.trade_date = target.trade_date and member.eligible
         ), stock_history as (
-            select
-                stock_rows.market,
-                stock_rows.code,
-                stock_rows.trade_date,
-                stock_rows.close,
-                stock_rows.pct_chg,
-                stock_rows.amount,
-                stock_rows.is_st,
-                stock_rows.is_suspended,
-                lag(stock_rows.close) over(partition by stock_rows.market, stock_rows.code order by stock_rows.trade_date) as pre_close
-            from daily_stocks stock_rows
-            join coverage_rows state using (market,code,trade_date)
+            select stock_rows.market,stock_rows.code,stock_rows.trade_date,stock_rows.close,stock_rows.pct_chg,
+                   stock_rows.amount,stock_rows.is_st,stock_rows.is_suspended,
+                   lag(stock_rows.close) over(partition by stock_rows.market,stock_rows.code order by stock_rows.trade_date) as pre_close
+            from coverage_rows state
+            join fact.stock_daily_1d stock_rows using (market,code,trade_date)
             where state.bar_count = 1 and not state.independently_halted
               and stock_rows.is_suspended is distinct from true
         ), current_stock as (
@@ -1584,9 +1578,12 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             join eligible_concepts using (concept_id,trade_date)
             union all
             select 'fact.stock_daily_1d', max(stock_rows.trade_date)
-            from daily_stocks stock_rows
+            from fact.stock_daily_1d stock_rows
             cross join target
-            where stock_rows.trade_date <= target.trade_date
+            where stock_rows.trade_date <= target.trade_date and ({stock_market_condition('stock_rows')}) is true
+              and exists (select from coverage_roster roster
+                          where (roster.market,roster.code,roster.trade_date)
+                              = (stock_rows.market,stock_rows.code,stock_rows.trade_date))
             union all
             select 'fact.board_daily_1d', max(board_rows.trade_date)
             from fact.board_daily_1d board_rows
@@ -1639,6 +1636,9 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
                and not coalesce(stock_rows.is_suspended, false) and stock_rows.amount > 0
                and (stock_rows.volume > 0 and stock_rows.volume < 9223372036854775808
                     and stock_rows.volume = trunc(stock_rows.volume)) is not true
+               and exists (select from coverage_roster roster
+                           where (roster.market,roster.code,roster.trade_date)
+                               = (stock_rows.market,stock_rows.code,stock_rows.trade_date))
             )::int as global_stock_daily_invalid_volume_count,
             (select count(distinct (issue.market,issue.code)) from coverage_identity_issues issue cross join target
                 where issue.trade_date = target.trade_date)::int as global_stock_daily_without_ref_count,

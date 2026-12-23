@@ -19,6 +19,7 @@ def test_identity_issue_union_defers_deduplication_to_count_consumers() -> None:
 
     assert "union all\n            select candidate.trade_date" in coverage_sql
     assert "union all\n            select bar.trade_date" in coverage_sql
+    assert "full join coverage_roster roster" in coverage_sql
     assert "union all\n        select issue.trade_date" in coverage_sql
     assert "count(*)::int from coverage_identity_issues" in breadth_query
 
