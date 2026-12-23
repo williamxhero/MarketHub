@@ -10,7 +10,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from quotemux.common import EXPECTED_INTRADAY_BAR_TIMES
-from quotemux.stock_scope import stock_market_condition
+from quotemux.stock_scope import stock_market_condition, valid_stock_minute
 from services.dataset_versions import STOCK_1M_DATASET_ID, dataset_version_from_state
 
 
@@ -247,9 +247,11 @@ def _rebuild_months(first: date, last: date, state: dict[str, Any]) -> dict[str,
                 "insert into readmodel.stock_bar_1m_daily_coverage(market,code,trade_date,row_count,first_bar_time,last_bar_time,updated_at) "
                 "select market,btrim(code),bar_time::date,count(*)::int,min(bar_time),max(bar_time),clock_timestamp() "
                 "from fact.stock_bar_1m bars "
-                f"where {stock_market_condition('bars')} and bar_time >= %s::date and bar_time < %s::date "
-                "group by market,btrim(code),bar_time::date",
-                (chunk_start, chunk_end),
+                f"where {stock_market_condition('bars')} and {valid_stock_minute('bars')} "
+                "and bar_time >= %s::date and bar_time < %s::date "
+                "group by market,btrim(code),bar_time::date "
+                "having count(distinct bars.bar_time) = %s",
+                (chunk_start, chunk_end, len(EXPECTED_INTRADAY_BAR_TIMES["1m"])),
             ).rowcount
         month_results.append({"start": chunk_start.isoformat(), "end_exclusive": chunk_end.isoformat(), "groups": inserted})
         current = next_month
