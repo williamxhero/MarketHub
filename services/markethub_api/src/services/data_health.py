@@ -197,7 +197,7 @@ def _effective_concept_membership_ctes() -> str:
             select member.*, roster.code is not null as eligible,
                    {_archived_outside_stock('member.market','member.code')} as outside,
                    (({stock_market_condition('member')}) is true and not checks.has_issue
-                    and (checks.has_delisted_action or checks.outside_lifecycle)) as inactive
+                    and (checks.has_delisted_action or checks.outside_lifecycle)) is true as inactive
             from active_members member left join coverage_roster roster using (trade_date,market,code)
             left join member_identity_checks checks using (trade_date,market,code)
         ), concept_membership_issues as (
