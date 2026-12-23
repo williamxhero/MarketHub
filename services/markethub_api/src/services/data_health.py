@@ -327,9 +327,12 @@ def _data_health_timeout_seconds() -> int:
 
 def _data_health_child_main(result_queue) -> None:
     try:
-        result_queue.put(("ok", run_data_health_check()))
+        # The parent joins before reading. Send only the job status so the
+        # feeder can exit even when the persisted snapshot exceeds pipe capacity.
+        payload = run_data_health_check()
+        result_queue.put(("ok", {"status": payload.get("status", "unknown")}))
     except BaseException as exc:  # pragma: no cover - exercised in child process
-        result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+        result_queue.put(("error", f"{type(exc).__name__}: {exc}"[:768]))
 
 
 def _run_data_health_check_with_timeout() -> dict[str, object]:
@@ -340,16 +343,16 @@ def _run_data_health_check_with_timeout() -> dict[str, object]:
     context = multiprocessing.get_context("spawn")
     result_queue = context.Queue(maxsize=1)
     process = context.Process(target=_data_health_child_main, args=(result_queue,), name="data-health-scan")
-    process.start()
-    process.join(timeout_seconds)
-    if process.is_alive():
-        process.terminate()
-        process.join(10)
-        if process.is_alive():
-            process.kill()
-            process.join(5)
-        raise TimeoutError(f"data-health scan exceeded {timeout_seconds}s")
     try:
+        process.start()
+        process.join(timeout_seconds)
+        if process.is_alive():
+            process.terminate()
+            process.join(10)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+            raise TimeoutError(f"data-health scan exceeded {timeout_seconds}s")
         try:
             status, value = result_queue.get(timeout=5)
         except Empty as exc:
@@ -992,18 +995,19 @@ def _recent_dated_coverage(
             member_state as (
                 select trade_date,bool_and(outside or inactive) as known_exclusion
                 from assessed_members group by trade_date
+            ), issue_counts as (
+                select trade_date,count(*) as issue_count from concept_membership_issues group by trade_date
+            ), observed_days as (
+                select distinct member.trade_date from assessed_members member
+                join fact.concept_daily_1d bar using (trade_date,concept_id)
+                where member.eligible
             ), recent_days as (
-                select day.trade_date, issues.count as identity_issues,
-                       exists (
-                           select from fact.concept_daily_1d bar
-                           join assessed_members member using (trade_date,concept_id)
-                           where bar.trade_date = day.trade_date and member.eligible
-                       ) as observed
+                select day.trade_date,coalesce(issues.issue_count,0) as identity_issues,
+                       observed.trade_date is not null as observed
                 from trade_dates day left join member_state state using (trade_date)
-                cross join lateral (
-                    select count(*) from concept_membership_issues issue where issue.trade_date = day.trade_date
-                ) issues
-                where state.known_exclusion is not true or issues.count > 0
+                left join issue_counts issues using (trade_date)
+                left join observed_days observed using (trade_date)
+                where state.known_exclusion is not true or issues.issue_count > 0
             )
         """
     else:
