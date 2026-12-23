@@ -3,6 +3,8 @@
 import sys
 from pathlib import Path
 
+import pandas as pd
+
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVICE_ROOT) not in sys.path:
@@ -269,6 +271,44 @@ def test_duplicate_check_uses_primary_key_index_without_scanning(monkeypatch) ->
 
     assert check.status == "healthy"
     assert check.error_text == ""
+
+
+def test_scoped_single_table_checks_do_not_qualify_columns_with_schema(monkeypatch) -> None:
+    queries: list[str] = []
+
+    def fake_query_dataframe(query: str, *args, **kwargs) -> pd.DataFrame:
+        queries.append(query)
+        return pd.DataFrame([{"has_rows": True}])
+
+    monkeypatch.setattr(data_health, "query_dataframe", fake_query_dataframe)
+
+    assert data_health._has_scoped_rows("ref.stock", {"row_count": 1}) is True
+    assert data_health._has_scoped_rows("fact.stock_daily_1d", {"row_count": 1}) is True
+
+    assert all("ref.stock.market" not in query for query in queries)
+    assert all("fact.stock_daily_1d.market" not in query for query in queries)
+    assert all("market = 'SHSE'" in query for query in queries)
+
+
+def test_duplicate_check_scope_uses_unqualified_columns_for_schema_table(monkeypatch) -> None:
+    queries: list[str] = []
+
+    def fake_query_dataframe(query: str, *args, **kwargs) -> pd.DataFrame:
+        queries.append(query)
+        return pd.DataFrame([{"duplicate_group_count": 0}])
+
+    monkeypatch.setattr(data_health, "query_dataframe", fake_query_dataframe)
+    monkeypatch.setattr(data_health, "OBJECT_PRIMARY_KEY_INDEXES", {})
+    check = data_health._duplicate_check(
+        "ref.stock",
+        {"ref.stock": {"exists": True, "missing_indexes": ["stock_pkey"]}},
+        True,
+    )
+
+    assert check.status == "healthy"
+    assert len(queries) == 1
+    assert "ref.stock.market" not in queries[0]
+    assert "market = 'SHSE'" in queries[0]
 
 
 def test_recent_coverage_uses_provider_earliest_date(monkeypatch) -> None:

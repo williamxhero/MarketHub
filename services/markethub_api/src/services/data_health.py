@@ -1668,11 +1668,21 @@ def _table_columns(object_name: str) -> set[str]:
 
 
 def _stock_scope_clause(object_name: str, alias: str = "") -> str:
-    table = alias or object_name
+    # ``object_name`` is usually a schema-qualified relation such as
+    # ``ref.stock``.  It cannot be used as a column qualifier because that
+    # would produce an invalid three-part name (``ref.stock.market``).
+    # Callers that join multiple relations pass an explicit SQL alias.  The
+    # single-table checks can safely use unqualified columns.
+    # ``stock_market_condition`` expects a qualifier and emits ``alias.col``.
+    # Use a temporary qualifier for single-table checks, then remove it so the
+    # caller's ``from schema.table`` remains valid without a SQL alias.
+    table = alias or "__scope"
     if object_name in {"fact.stock_daily_1d", "fact.stock_bar_1m", "fact.stock_bar_30m", "ref.stock", "ref.stock_name_history"}:
-        return f"and {stock_market_condition(table)}"
+        condition = stock_market_condition(table)
+        return f"and {condition if alias else condition.replace(table + '.', '')}"
     if object_name == "ref.concept_stock_membership":
-        return f"and {stock_market_condition(table, market_column='stock_market', code_column='stock_code')}"
+        condition = stock_market_condition(table, market_column="stock_market", code_column="stock_code")
+        return f"and {condition if alias else condition.replace(table + '.', '')}"
     return ""
 
 
