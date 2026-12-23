@@ -995,18 +995,19 @@ def _recent_dated_coverage(
             member_state as (
                 select trade_date,bool_and(outside or inactive) as known_exclusion
                 from assessed_members group by trade_date
+            ), issue_counts as (
+                select trade_date,count(*) as issue_count from concept_membership_issues group by trade_date
+            ), observed_days as (
+                select distinct member.trade_date from assessed_members member
+                join fact.concept_daily_1d bar using (trade_date,concept_id)
+                where member.eligible
             ), recent_days as (
-                select day.trade_date, issues.count as identity_issues,
-                       exists (
-                           select from fact.concept_daily_1d bar
-                           join assessed_members member using (trade_date,concept_id)
-                           where bar.trade_date = day.trade_date and member.eligible
-                       ) as observed
+                select day.trade_date,coalesce(issues.issue_count,0) as identity_issues,
+                       observed.trade_date is not null as observed
                 from trade_dates day left join member_state state using (trade_date)
-                cross join lateral (
-                    select count(*) from concept_membership_issues issue where issue.trade_date = day.trade_date
-                ) issues
-                where state.known_exclusion is not true or issues.count > 0
+                left join issue_counts issues using (trade_date)
+                left join observed_days observed using (trade_date)
+                where state.known_exclusion is not true or issues.issue_count > 0
             )
         """
     else:
