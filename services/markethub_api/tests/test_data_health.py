@@ -695,6 +695,31 @@ def test_market_data_contract_latest_date_check_ignores_unclosed_partial_rows(mo
     assert "bar.trade_date" in captured_query
 
 
+def test_market_data_contract_limits_current_daily_scan_to_target_day(monkeypatch) -> None:
+    import pandas as pd
+
+    captured_query = ""
+
+    def fake_query_dataframe(query: str, params: object = None):
+        nonlocal captured_query
+        captured_query = query
+        return pd.DataFrame()
+
+    monkeypatch.setattr(data_health, "query_dataframe", fake_query_dataframe)
+    monkeypatch.setattr(data_health, "_recovery_scope_availability", lambda: (True, True))
+
+    data_health._query_market_data_contract_metrics("000001")
+
+    daily_stocks = captured_query.split("daily_stocks as not materialized", 1)[1].split(")", 1)[0]
+    assert "bar.trade_date = target.trade_date" in daily_stocks
+    assert "bar.market = 'SHSE'" in captured_query
+    assert "bar.market = 'SZSE'" in captured_query
+    assert "target.trade_date - 20 as first_day" in captured_query
+    assert "lag(stock_rows.close) over(partition by stock_rows.market,stock_rows.code order by stock_rows.trade_date)" in captured_query
+    assert "from coverage_rows state\r\n            join fact.stock_daily_1d stock_rows using (market,code,trade_date)" in captured_query or "from coverage_rows state\n            join fact.stock_daily_1d stock_rows using (market,code,trade_date)" in captured_query
+    assert "exists (select from coverage_roster roster" in captured_query
+
+
 def test_core_dataset_freshness_reports_each_dataset_against_calendar_target(monkeypatch) -> None:
     import pandas as pd
 

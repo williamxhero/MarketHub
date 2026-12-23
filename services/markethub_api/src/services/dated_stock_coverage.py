@@ -80,7 +80,7 @@ def _independent_halts_cte(available: bool) -> str:
 def dated_stock_coverage_ctes(*, actions_available: bool = True, halts_available: bool = True) -> str:
     """Use one coverage_bounds(first_day, last_day, codes text[]) row."""
     reviewed_issues = """
-        union
+        union all
         select issue.trade_date, null::text, null::text, 'reviewed_scope_conflict'
         from invalid_stock_review_days issue cross join coverage_bounds bounds
         where cardinality(bounds.codes)=0 or exists (
@@ -195,20 +195,19 @@ def dated_stock_coverage_ctes(*, actions_available: bool = True, halts_available
         ), coverage_identity_issues as materialized (
             select day.trade_date, null::text as market, null::text as code, 'calendar_unresolved'::text as kind
             from coverage_days day where day.calendar_conflict
-            union
+            union all
             select candidate.trade_date,candidate.market,candidate.code,'reference_identity_unresolved'
             from coverage_candidates candidate
             where not exists (
                 select from coverage_roster roster
                 where (roster.trade_date,roster.market,roster.code)=(candidate.trade_date,candidate.market,candidate.code)
             )
-            union
+            union all
             select bar.trade_date,bar.market,bar.code,'fact_identity_unresolved'
             from coverage_bars bar
-            where not exists (
-                select from coverage_roster roster
-                where (roster.trade_date,roster.market,roster.code)=(bar.trade_date,bar.market,bar.code)
-            ) and (
+            full join coverage_roster roster
+              on (roster.trade_date,roster.market,roster.code)=(bar.trade_date,bar.market,bar.code)
+            where roster.code is null and (
                 ({stock_market_condition('bar')}) is not true
                 or not (
                     exists (

@@ -159,16 +159,41 @@ def _effective_membership_sql(alias: str, day: str) -> str:
 def _effective_concept_membership_ctes() -> str:
     """Read each effective membership interval before classifying its stock."""
     return f"""
-        active_members as materialized (
+        identity_issue_days as materialized (
+            select trade_date from coverage_identity_issues where code is null group by trade_date
+        ), identity_issue_codes as materialized (
+            select trade_date,code from coverage_identity_issues where code is not null group by trade_date,code
+        ), active_members as materialized (
             select distinct day.trade_date,membership.concept_id,membership.stock_market as market,
                             membership.stock_code as code
             from ref.concept_stock_membership membership
             join trade_dates day on {_effective_membership_sql('membership', 'day.trade_date')}
+        ), active_member_keys as materialized (
+            select distinct trade_date,market,code from active_members
+        ), member_identity_checks as materialized (
+            select member.trade_date,member.market,member.code,
+                   bool_or(issue_day.trade_date is not null or issue_code.trade_date is not null) as has_issue,
+                   bool_or(event.code is not null) as has_delisted_action,
+                   bool_or(stock.code is not null and stock.identity_status='authoritative' and isfinite(stock.listed_date)
+                       and (stock.listed_date>member.trade_date or stock.delisted_date<=member.trade_date)
+                       and not exists (select from ref.stock competing
+                           where competing.code=stock.code and competing.market is distinct from stock.market
+                             and (competing.listed_date is null or competing.listed_date<=member.trade_date)
+                             and (competing.delisted_date is null or competing.delisted_date>member.trade_date))) as outside_lifecycle
+            from active_member_keys member
+            left join identity_issue_days issue_day using (trade_date)
+            left join identity_issue_codes issue_code using (trade_date,code)
+            left join reviewed_stock_actions event on (event.trade_date,event.market,event.code)=(member.trade_date,member.market,member.code)
+                and event.action='delisted'
+            left join coverage_reference stock on (stock.market,stock.code)=(member.market,member.code)
+            group by member.trade_date,member.market,member.code
         ), assessed_members as materialized (
             select member.*, roster.code is not null as eligible,
                    {_archived_outside_stock('member.market','member.code')} as outside,
-                   {_inactive_identity_sql('member')} as inactive
+                   (({stock_market_condition('member')}) is true and not checks.has_issue
+                    and (checks.has_delisted_action or checks.outside_lifecycle)) as inactive
             from active_members member left join coverage_roster roster using (trade_date,market,code)
+            left join member_identity_checks checks using (trade_date,market,code)
         ), concept_membership_issues as (
             select trade_date,concept_id from assessed_members
             where not (eligible or outside or inactive)
@@ -1445,7 +1470,8 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             from target
         ), {coverage},
         daily_stocks as not materialized (
-            select bar.* from fact.stock_daily_1d bar join coverage_roster using (market,code,trade_date)
+            select bar.* from fact.stock_daily_1d bar cross join target
+            where bar.trade_date = target.trade_date and ({stock_market_condition('bar')}) is true
         ), stock_catalog as not materialized (
             select stock.* from ref.stock stock where {stock_market_condition('stock')}
         ), recent_index_bars as (
@@ -1495,18 +1521,11 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             cross join target
             where member.trade_date = target.trade_date and member.eligible
         ), stock_history as (
-            select
-                stock_rows.market,
-                stock_rows.code,
-                stock_rows.trade_date,
-                stock_rows.close,
-                stock_rows.pct_chg,
-                stock_rows.amount,
-                stock_rows.is_st,
-                stock_rows.is_suspended,
-                lag(stock_rows.close) over(partition by stock_rows.market, stock_rows.code order by stock_rows.trade_date) as pre_close
-            from daily_stocks stock_rows
-            join coverage_rows state using (market,code,trade_date)
+            select stock_rows.market,stock_rows.code,stock_rows.trade_date,stock_rows.close,stock_rows.pct_chg,
+                   stock_rows.amount,stock_rows.is_st,stock_rows.is_suspended,
+                   lag(stock_rows.close) over(partition by stock_rows.market,stock_rows.code order by stock_rows.trade_date) as pre_close
+            from coverage_rows state
+            join fact.stock_daily_1d stock_rows using (market,code,trade_date)
             where state.bar_count = 1 and not state.independently_halted
               and stock_rows.is_suspended is distinct from true
         ), current_stock as (
@@ -1559,9 +1578,12 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
             join eligible_concepts using (concept_id,trade_date)
             union all
             select 'fact.stock_daily_1d', max(stock_rows.trade_date)
-            from daily_stocks stock_rows
+            from fact.stock_daily_1d stock_rows
             cross join target
-            where stock_rows.trade_date <= target.trade_date
+            where stock_rows.trade_date <= target.trade_date and ({stock_market_condition('stock_rows')}) is true
+              and exists (select from coverage_roster roster
+                          where (roster.market,roster.code,roster.trade_date)
+                              = (stock_rows.market,stock_rows.code,stock_rows.trade_date))
             union all
             select 'fact.board_daily_1d', max(board_rows.trade_date)
             from fact.board_daily_1d board_rows
@@ -1614,6 +1636,9 @@ def _query_market_data_contract_metrics(index_code: str) -> dict[str, int]:
                and not coalesce(stock_rows.is_suspended, false) and stock_rows.amount > 0
                and (stock_rows.volume > 0 and stock_rows.volume < 9223372036854775808
                     and stock_rows.volume = trunc(stock_rows.volume)) is not true
+               and exists (select from coverage_roster roster
+                           where (roster.market,roster.code,roster.trade_date)
+                               = (stock_rows.market,stock_rows.code,stock_rows.trade_date))
             )::int as global_stock_daily_invalid_volume_count,
             (select count(distinct (issue.market,issue.code)) from coverage_identity_issues issue cross join target
                 where issue.trade_date = target.trade_date)::int as global_stock_daily_without_ref_count,
