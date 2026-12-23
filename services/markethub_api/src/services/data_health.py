@@ -327,9 +327,12 @@ def _data_health_timeout_seconds() -> int:
 
 def _data_health_child_main(result_queue) -> None:
     try:
-        result_queue.put(("ok", run_data_health_check()))
+        # The parent joins before reading. Send only the job status so the
+        # feeder can exit even when the persisted snapshot exceeds pipe capacity.
+        payload = run_data_health_check()
+        result_queue.put(("ok", {"status": payload.get("status", "unknown")}))
     except BaseException as exc:  # pragma: no cover - exercised in child process
-        result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+        result_queue.put(("error", f"{type(exc).__name__}: {exc}"[:768]))
 
 
 def _run_data_health_check_with_timeout() -> dict[str, object]:
@@ -340,16 +343,16 @@ def _run_data_health_check_with_timeout() -> dict[str, object]:
     context = multiprocessing.get_context("spawn")
     result_queue = context.Queue(maxsize=1)
     process = context.Process(target=_data_health_child_main, args=(result_queue,), name="data-health-scan")
-    process.start()
-    process.join(timeout_seconds)
-    if process.is_alive():
-        process.terminate()
-        process.join(10)
-        if process.is_alive():
-            process.kill()
-            process.join(5)
-        raise TimeoutError(f"data-health scan exceeded {timeout_seconds}s")
     try:
+        process.start()
+        process.join(timeout_seconds)
+        if process.is_alive():
+            process.terminate()
+            process.join(10)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+            raise TimeoutError(f"data-health scan exceeded {timeout_seconds}s")
         try:
             status, value = result_queue.get(timeout=5)
         except Empty as exc:
