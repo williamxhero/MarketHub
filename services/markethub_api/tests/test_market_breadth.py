@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from services.dated_stock_coverage import dated_stock_coverage_ctes
+from services import data_health, stocks
 from services.market_breadth import breadth_sql, build_market_breadth
 
 
@@ -9,6 +11,20 @@ def test_universe_requires_positive_listing_qualification() -> None:
     sql = breadth_sql(actions_available=True, halts_available=True).lower()
     assert "listed_date" in sql
     assert "delisted_date" in sql
+
+
+def test_identity_issue_union_defers_deduplication_to_count_consumers() -> None:
+    coverage_sql = dated_stock_coverage_ctes(actions_available=True, halts_available=True).lower()
+    breadth_query = breadth_sql(actions_available=True, halts_available=True).lower()
+
+    assert "union all\n            select candidate.trade_date" in coverage_sql
+    assert "union all\n            select bar.trade_date" in coverage_sql
+    assert "count(distinct (trade_date,market,code,kind))" in breadth_query
+
+    stock_query = stocks._strategy_window_coverage_query(actions_available=True, halts_available=True)
+    assert "count(distinct (trade_date,market,code,kind))" in stock_query.lower()
+    health_source = data_health._recent_dated_coverage.__code__.co_consts
+    assert any("count(distinct (trade_date,market,code,kind))" in str(value).lower() for value in health_source)
 
 
 def test_complete_close_breadth_has_disjoint_universe_accounting() -> None:
