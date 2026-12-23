@@ -262,7 +262,7 @@ def recent_stock_coverage_ctes(*, actions_available: bool = True) -> str:
             where not exists (select from coverage_calendar calendar where calendar.trade_date=day.value::date)
         ), candidate_stock_days as materialized (
             select trade_date from coverage_calendar where is_open
-        ), {review_sql}
+        ), {review_sql},
         coverage_reference as materialized (
             select stock.market,stock.code,stock.listed_date,stock.delisted_date,stock.identity_status
             from ref.stock stock cross join coverage_bounds bounds
