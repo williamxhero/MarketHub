@@ -236,6 +236,15 @@ def recent_stock_coverage_ctes(*, actions_available: bool = True) -> str:
     priced/suspension row contract built by ``dated_stock_coverage_ctes``.
     """
     review_sql = reviewed_stock_actions_sql(actions_available)
+    reviewed_issues = """
+        union all
+        select issue.trade_date, null::text, null::text, 'reviewed_scope_conflict'
+        from invalid_stock_review_days issue cross join coverage_bounds bounds
+        where cardinality(bounds.codes)=0 or exists (
+            select from invalid_stock_review_actions action
+            where action.trade_date=issue.trade_date and (action.code is null or action.code=any(bounds.codes))
+        )
+    """ if actions_available else ""
     return f"""
         coverage_calendar as materialized (
             select calendar.trade_date,
@@ -326,5 +335,6 @@ def recent_stock_coverage_ctes(*, actions_available: bool = True) -> str:
                     )
                 )
             )
+            {reviewed_issues}
         )
     """
