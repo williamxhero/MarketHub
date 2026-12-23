@@ -983,7 +983,7 @@ def _recent_dated_coverage(
         observed = f"""
             recent_days as (
                 select day.trade_date,
-                       (select count(*) from coverage_identity_issues where trade_date = day.trade_date) as identity_issues,
+                       (select count(distinct (trade_date,market,code,kind)) from coverage_identity_issues where trade_date = day.trade_date) as identity_issues,
                        exists (
                            select from {object_name} bar
                            join coverage_roster roster on (roster.market,roster.code)=(bar.market,bar.code)

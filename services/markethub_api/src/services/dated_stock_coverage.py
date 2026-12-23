@@ -195,14 +195,14 @@ def dated_stock_coverage_ctes(*, actions_available: bool = True, halts_available
         ), coverage_identity_issues as materialized (
             select day.trade_date, null::text as market, null::text as code, 'calendar_unresolved'::text as kind
             from coverage_days day where day.calendar_conflict
-            union
+            union all
             select candidate.trade_date,candidate.market,candidate.code,'reference_identity_unresolved'
             from coverage_candidates candidate
             where not exists (
                 select from coverage_roster roster
                 where (roster.trade_date,roster.market,roster.code)=(candidate.trade_date,candidate.market,candidate.code)
             )
-            union
+            union all
             select bar.trade_date,bar.market,bar.code,'fact_identity_unresolved'
             from coverage_bars bar
             where not exists (

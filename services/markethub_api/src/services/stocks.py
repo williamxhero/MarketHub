@@ -76,7 +76,7 @@ def _strategy_window_coverage_query(*, actions_available: bool, halts_available:
             ),'UTF8')),'hex') from strategy_expected_rows where covered_suspension) as suspended_sha256,
             (select count(*)::int from coverage_rows where gap_kind is not null) as missing_count,
             (select count(*)::int from known_codes) as known_count,
-            (select count(*)::int from coverage_identity_issues) as identity_issue_count,
+            (select count(distinct (trade_date,market,code,kind))::int from coverage_identity_issues) as identity_issue_count,
             (select encode(sha256(convert_to(coalesce(
                 string_agg(to_char(trade_date,'YYYY-MM-DD') || code, '' order by trade_date,code collate "C"), ''
             ),'UTF8')),'hex') from strategy_expected_rows) as key_sha256
