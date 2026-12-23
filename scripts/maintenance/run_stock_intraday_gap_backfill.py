@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import psycopg
-from quotemux.stock_scope import stock_in_scope, stock_market_condition
+from quotemux.stock_scope import intraday_daily_eligible, stock_in_scope, stock_market_condition
 
 
 CAPABILITY = "stocks.quotes.intraday"
@@ -163,6 +163,12 @@ def unresolved_gaps() -> list[dict]:
                    from market_data_capture_gaps gap
                    where capability_id = %s and status not in ('resolved', 'ineligible_suspended')
                      and {stock_market_condition('gap')}
+                     and exists (
+                         select 1 from fact.stock_daily_1d daily
+                         where daily.market = gap.market and daily.code = gap.code
+                           and daily.trade_date = gap.trade_date
+                           and {intraday_daily_eligible('daily')}
+                     )
                    order by trade_date desc, market, code""",
                 (CAPABILITY,),
             )
