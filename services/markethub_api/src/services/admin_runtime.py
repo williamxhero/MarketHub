@@ -73,6 +73,7 @@ _CACHE_ADMIN = QuoteMuxCacheAdmin()
 _TIMEOUT_ADMIN = QuoteMuxTimeoutAdmin()
 _CAPTURE_ADMIN: QuoteMuxCaptureAdmin | None = None
 _WARMUP_RUNNER_LOCK = threading.Lock()
+_WARMUP_SCHEMA_LOCK = threading.Lock()
 
 WARMUP_TASK_STATUS_QUEUED = 'queued'
 WARMUP_TASK_STATUS_RUNNING = 'running'
@@ -97,6 +98,7 @@ WARMUP_SCHEMA_SQL = (
 
 _WARMUP_SCHEMA_READY = False
 _WARMUP_SCHEMA_FAILED = False
+_WARMUP_SCHEMA_ERROR = ""
 
 
 def _swagger_operation_href(api_path: str, openapi_schema: dict[str, object] | None) -> str:
@@ -1496,18 +1498,47 @@ def _serialize_datetime(value: object) -> str:
 
 
 def _ensure_warmup_schema() -> bool:
-    global _WARMUP_SCHEMA_FAILED, _WARMUP_SCHEMA_READY
-    if _WARMUP_SCHEMA_READY:
+    global _WARMUP_SCHEMA_ERROR, _WARMUP_SCHEMA_FAILED, _WARMUP_SCHEMA_READY
+    with _WARMUP_SCHEMA_LOCK:
+        if _WARMUP_SCHEMA_READY:
+            return True
+        _WARMUP_SCHEMA_ERROR = ""
+        for index, statement in enumerate(WARMUP_SCHEMA_SQL, start=1):
+            try:
+                succeeded = execute_sql(statement)
+            except Exception as exc:
+                _WARMUP_SCHEMA_FAILED = True
+                _WARMUP_SCHEMA_ERROR = f"DDL {index}/{len(WARMUP_SCHEMA_SQL)} 执行失败: {exc}"
+                return False
+            if not succeeded:
+                _WARMUP_SCHEMA_FAILED = True
+                _WARMUP_SCHEMA_ERROR = f"DDL {index}/{len(WARMUP_SCHEMA_SQL)} 执行失败"
+                return False
+        _WARMUP_SCHEMA_READY = True
+        _WARMUP_SCHEMA_FAILED = False
         return True
-    if _WARMUP_SCHEMA_FAILED:
-        return False
-    for statement in WARMUP_SCHEMA_SQL:
-        if not execute_sql(statement):
-            _WARMUP_SCHEMA_FAILED = True
-            return False
-    _WARMUP_SCHEMA_READY = True
-    _WARMUP_SCHEMA_FAILED = False
-    return True
+
+
+def _warmup_schema_failure_message() -> str:
+    return _WARMUP_SCHEMA_ERROR
+
+
+def _ensure_warmup_capture_storage(capability_id: str) -> str:
+    root_capability_id = get_capability_config_root(capability_id)
+    try:
+        cache_policy = _CACHE_ADMIN.get_policy(root_capability_id)
+    except (KeyError, RuntimeError):
+        cache_policy = None
+    if cache_policy is None:
+        raise RuntimeError(f"预热缓存策略缺失: {root_capability_id}")
+    capture_admin = _capture_admin()
+    try:
+        capture_policy = capture_admin.get_policy(root_capability_id)
+    except (KeyError, RuntimeError):
+        capture_policy = None
+    if capture_policy is None:
+        raise RuntimeError(f"预热采集策略缺失: {root_capability_id}")
+    return root_capability_id
 
 
 def _normalize_warmup_capability_ids(capability_ids: tuple[str, ...]) -> tuple[str, ...]:
@@ -1651,6 +1682,7 @@ def run_warmup_task(task_id: str) -> dict[str, object]:
             (WARMUP_ITEM_STATUS_RUNNING, '', task_id, int(item_row['position'])),
         )
         try:
+            _ensure_warmup_capture_storage(str(item_row['capability_id']))
             capture_result = run_capture(str(item_row['capability_id']))
             capture_status = str(capture_result.get('status', ''))
             item_status = WARMUP_ITEM_STATUS_SUCCESS if capture_status == 'success' else WARMUP_ITEM_STATUS_SKIPPED if capture_status == 'skipped' else WARMUP_ITEM_STATUS_FAILED

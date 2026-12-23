@@ -116,7 +116,7 @@ def _archived_outside_stock(market: str, code: str) -> str:
 def _recovery_scope_availability() -> tuple[bool, bool] | None:
     from services.dated_stock_coverage import COVERAGE_SCHEMA_SQL
 
-    frame = query_dataframe(COVERAGE_SCHEMA_SQL)
+    frame = query_dataframe(COVERAGE_SCHEMA_SQL, None)
     if frame.empty or not bool(frame.iloc[0].get("ready")):
         return None
     row = frame.iloc[0]
