@@ -287,14 +287,9 @@ def recent_stock_coverage_ctes(*, actions_available: bool = True) -> str:
             select reviewed.market,reviewed.code,reviewed.trade_date
             from reviewed_stock_actions reviewed cross join coverage_bounds bounds
             where reviewed.action='listed' and (cardinality(bounds.codes)=0 or reviewed.code=any(bounds.codes))
-        ), coverage_reference_dates as (
-            select stock.market,stock.code,min(stock.listed_date) as listed_date,min(stock.delisted_date) as delisted_date
-            from coverage_reference stock group by stock.market,stock.code
         ), coverage_roster as materialized (
-            select candidate.market,candidate.code,candidate.trade_date,
-                   reference.listed_date,reference.delisted_date
+            select candidate.market,candidate.code,candidate.trade_date
             from coverage_candidates candidate
-            left join coverage_reference_dates reference using (market,code)
             where {stock_market_condition('candidate')} and {dated_stock_day_condition('candidate')}
         ), coverage_bars as materialized (
             select distinct bar.market,bar.code,bar.trade_date
