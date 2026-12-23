@@ -226,3 +226,115 @@ def dated_stock_coverage_ctes(*, actions_available: bool = True, halts_available
             {reviewed_issues}
         )
     """
+
+
+def recent_stock_coverage_ctes(*, actions_available: bool = True) -> str:
+    """Build the reduced roster and identity CTEs used by recent daily checks.
+
+    Recent coverage only needs the ordinary-A roster, unmatched daily fact
+    identities and the calendar. It does not need halt classification or the
+    priced/suspension row contract built by ``dated_stock_coverage_ctes``.
+    """
+    review_sql = reviewed_stock_actions_sql(actions_available)
+    reviewed_issues = """
+        union all
+        select issue.trade_date, null::text, null::text, 'reviewed_scope_conflict'
+        from invalid_stock_review_days issue cross join coverage_bounds bounds
+        where cardinality(bounds.codes)=0 or exists (
+            select from invalid_stock_review_actions action
+            where action.trade_date=issue.trade_date and (action.code is null or action.code=any(bounds.codes))
+        )
+    """ if actions_available else ""
+    return f"""
+        coverage_calendar as materialized (
+            select calendar.trade_date,
+                   count(*)=1 and bool_and(calendar.is_open is true) as is_open,
+                   count(*)<>1 or bool_or(calendar.is_open is null) as calendar_conflict
+            from ref.trade_calendar calendar cross join coverage_bounds bounds
+            where calendar.exchange='SHSE' and calendar.trade_date between bounds.first_day and bounds.last_day
+            group by calendar.trade_date
+        ), coverage_days as materialized (
+            select trade_date,is_open,calendar_conflict from coverage_calendar
+            union all
+            select day.value::date, false, true
+            from coverage_bounds bounds
+            cross join lateral generate_series(bounds.first_day::timestamp,bounds.last_day::timestamp,interval '1 day') day(value)
+            where not exists (select from coverage_calendar calendar where calendar.trade_date=day.value::date)
+        ), candidate_stock_days as materialized (
+            select trade_date from coverage_calendar where is_open
+        ), {review_sql}
+        coverage_reference as materialized (
+            select stock.market,stock.code,stock.listed_date,stock.delisted_date,stock.identity_status
+            from ref.stock stock cross join coverage_bounds bounds
+            where (stock.market='SZSE' and stock.code='000000') is not true
+              and not ({_outside_share_sql('stock.market', 'stock.code')})
+              and (cardinality(bounds.codes)=0 or stock.code=any(bounds.codes))
+        ), coverage_catalog_candidates as materialized (
+            select stock.market,stock.code,day.trade_date
+            from coverage_reference stock cross join candidate_stock_days day
+            where (stock.listed_date is null or not isfinite(stock.listed_date) or stock.listed_date<=day.trade_date)
+              and (stock.delisted_date is null or stock.delisted_date>day.trade_date)
+        ), coverage_candidates as materialized (
+            select candidate.market,candidate.code,candidate.trade_date
+            from coverage_catalog_candidates candidate
+            where not exists (
+                select from reviewed_stock_actions reviewed
+                where (reviewed.trade_date,reviewed.market,reviewed.code)
+                    =(candidate.trade_date,candidate.market,candidate.code)
+                  and reviewed.action='delisted'
+            )
+            union
+            select reviewed.market,reviewed.code,reviewed.trade_date
+            from reviewed_stock_actions reviewed cross join coverage_bounds bounds
+            where reviewed.action='listed' and (cardinality(bounds.codes)=0 or reviewed.code=any(bounds.codes))
+        ), coverage_reference_dates as (
+            select stock.market,stock.code,min(stock.listed_date) as listed_date,min(stock.delisted_date) as delisted_date
+            from coverage_reference stock group by stock.market,stock.code
+        ), coverage_roster as materialized (
+            select candidate.market,candidate.code,candidate.trade_date,
+                   reference.listed_date,reference.delisted_date
+            from coverage_candidates candidate
+            left join coverage_reference_dates reference using (market,code)
+            where {stock_market_condition('candidate')} and {dated_stock_day_condition('candidate')}
+        ), coverage_bars as materialized (
+            select distinct bar.market,bar.code,bar.trade_date
+            from fact.stock_daily_1d bar
+            join candidate_stock_days day using (trade_date)
+            cross join coverage_bounds bounds
+            where (bar.market='SZSE' and bar.code='000000') is not true
+              and not ({_outside_share_sql('bar.market', 'bar.code')})
+              and (cardinality(bounds.codes)=0 or bar.code=any(bounds.codes))
+        ), coverage_identity_issues as materialized (
+            select day.trade_date, null::text as market, null::text as code, 'calendar_unresolved'::text as kind
+            from coverage_days day where day.calendar_conflict
+            union all
+            select candidate.trade_date,candidate.market,candidate.code,'reference_identity_unresolved'
+            from coverage_candidates candidate
+            where not exists (
+                select from coverage_roster roster
+                where (roster.trade_date,roster.market,roster.code)=(candidate.trade_date,candidate.market,candidate.code)
+            )
+            union all
+            select bar.trade_date,bar.market,bar.code,'fact_identity_unresolved'
+            from coverage_bars bar
+            full join coverage_roster roster
+              on (roster.trade_date,roster.market,roster.code)=(bar.trade_date,bar.market,bar.code)
+            where roster.code is null and (
+                ({stock_market_condition('bar')}) is not true
+                or not (
+                    exists (
+                        select from reviewed_stock_actions reviewed
+                        where (reviewed.trade_date,reviewed.market,reviewed.code)=(bar.trade_date,bar.market,bar.code)
+                          and reviewed.action='delisted'
+                    )
+                    or exists (
+                        select from coverage_reference known
+                        where (known.market,known.code)=(bar.market,bar.code)
+                          and known.identity_status='authoritative' and isfinite(known.listed_date)
+                          and (known.listed_date>bar.trade_date or known.delisted_date<=bar.trade_date)
+                    )
+                )
+            )
+            {reviewed_issues}
+        )
+    """

@@ -129,6 +129,12 @@ def _health_coverage_ctes(schemas: tuple[bool, bool]) -> str:
     return dated_stock_coverage_ctes(actions_available=schemas[0], halts_available=schemas[1])
 
 
+def _recent_health_coverage_ctes(schemas: tuple[bool, bool]) -> str:
+    from services.dated_stock_coverage import recent_stock_coverage_ctes
+
+    return recent_stock_coverage_ctes(actions_available=schemas[0])
+
+
 def _inactive_identity_sql(alias: str) -> str:
     return f"""(
         ({stock_market_condition(alias)}) is true
@@ -1022,7 +1028,7 @@ def _recent_dated_coverage(
         with coverage_bounds as (
             select greatest((current_date - interval '90 days')::date, %s::date) as first_day,
                    current_date - 1 as last_day, array[]::text[] as codes
-        ), {_health_coverage_ctes(schemas)},
+        ), {_recent_health_coverage_ctes(schemas)},
         trade_dates as (select trade_date from coverage_days where is_open),
         {observed}
         select count(*) filter (where observed)::int as actual_days, count(*)::int as expected_days,
