@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import psycopg
-from quotemux.stock_scope import stock_in_scope, stock_market_condition
+from quotemux.stock_scope import intraday_daily_eligible, stock_in_scope, stock_market_condition
 
 
 CAPABILITY = "stocks.quotes.intraday"
@@ -163,6 +163,12 @@ def unresolved_gaps() -> list[dict]:
                    from market_data_capture_gaps gap
                    where capability_id = %s and status not in ('resolved', 'ineligible_suspended')
                      and {stock_market_condition('gap')}
+                     and exists (
+                         select 1 from fact.stock_daily_1d daily
+                         where daily.market = gap.market and daily.code = gap.code
+                           and daily.trade_date = gap.trade_date
+                           and {intraday_daily_eligible('daily')}
+                     )
                    order by trade_date desc, market, code""",
                 (CAPABILITY,),
             )
@@ -373,7 +379,7 @@ def main() -> int:
     state["unresolved_at_start"] = len(gaps)
     save_state(state_path, state)
 
-    for _ in range(args.max_batches):
+    for batch_index in range(args.max_batches):
         # A request can consume its full 300-second bound. Stop before entering
         # the next scheduled global-update window, never in the middle of it.
         if datetime.now(timezone.utc) + timedelta(seconds=330) >= stop_at:
@@ -385,6 +391,10 @@ def main() -> int:
         if task_center_busy(args.task_url) or capture_busy(args.api_url):
             state["last_stop_reason"] = "daily_capture_or_task_running"
             break
+        # The daily observation or suspension may have changed during the
+        # previous request. Recheck before every retry or new dispatch.
+        if batch_index > 0:
+            gaps = unresolved_gaps()
         batch = select_batch(gaps, run_attempts, args.batch_size)
         if not batch:
             state["last_stop_reason"] = "all_resolved" if not gaps else "per_run_retry_limit"
