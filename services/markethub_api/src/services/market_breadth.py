@@ -32,7 +32,7 @@ def breadth_sql(*, actions_available: bool, halts_available: bool) -> str:
                count(*) filter (where gap_kind is not null)::int as unpriced_count,
                count(*) filter (where gap_kind='invalid_required_field')::int as invalid_price_count,
                count(*) filter (where gap_kind='duplicate_fact')::int as duplicate_fact_count,
-               (select count(distinct (trade_date,market,code,kind))::int from coverage_identity_issues) as identity_issue_count,
+               (select count(*)::int from coverage_identity_issues) as identity_issue_count,
                (select is_open from coverage_days) as is_open,
                (select calendar_conflict from coverage_days) as calendar_conflict,
                min(loaded_at) filter (where priced) as first_loaded_at,

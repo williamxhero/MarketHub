@@ -80,7 +80,7 @@ def _independent_halts_cte(available: bool) -> str:
 def dated_stock_coverage_ctes(*, actions_available: bool = True, halts_available: bool = True) -> str:
     """Use one coverage_bounds(first_day, last_day, codes text[]) row."""
     reviewed_issues = """
-        union
+        union all
         select issue.trade_date, null::text, null::text, 'reviewed_scope_conflict'
         from invalid_stock_review_days issue cross join coverage_bounds bounds
         where cardinality(bounds.codes)=0 or exists (

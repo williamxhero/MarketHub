@@ -19,12 +19,18 @@ def test_identity_issue_union_defers_deduplication_to_count_consumers() -> None:
 
     assert "union all\n            select candidate.trade_date" in coverage_sql
     assert "union all\n            select bar.trade_date" in coverage_sql
-    assert "count(distinct (trade_date,market,code,kind))" in breadth_query
+    assert "union all\n        select issue.trade_date" in coverage_sql
+    assert "count(*)::int from coverage_identity_issues" in breadth_query
 
     stock_query = stocks._strategy_window_coverage_query(actions_available=True, halts_available=True)
-    assert "count(distinct (trade_date,market,code,kind))" in stock_query.lower()
-    health_source = data_health._recent_dated_coverage.__code__.co_consts
-    assert any("count(distinct (trade_date,market,code,kind))" in str(value).lower() for value in health_source)
+    assert "count(*)::int from coverage_identity_issues" in stock_query.lower()
+    concept_membership = data_health._effective_concept_membership_ctes().lower()
+    assert "identity_issue_codes as materialized" in concept_membership
+    assert "left join identity_issue_codes issue_code using (trade_date,code)" in concept_membership
+    assert any(
+        "count(*) from coverage_identity_issues" in str(value).lower()
+        for value in data_health._recent_dated_coverage.__code__.co_consts
+    )
 
 
 def test_complete_close_breadth_has_disjoint_universe_accounting() -> None:
