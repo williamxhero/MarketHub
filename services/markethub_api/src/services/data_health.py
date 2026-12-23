@@ -129,15 +129,13 @@ def _health_coverage_ctes(schemas: tuple[bool, bool]) -> str:
     return dated_stock_coverage_ctes(actions_available=schemas[0], halts_available=schemas[1])
 
 
-def _inactive_identity_sql(alias: str, *, issue_keys_joined: bool = False) -> str:
-    identity_issue_check = (
-        "identity_issue_day.trade_date is null and identity_issue_code.trade_date is null"
-        if issue_keys_joined
-        else f"not exists (select from coverage_identity_issues issue where issue.trade_date = {alias}.trade_date and (issue.code is null or issue.code = {alias}.code))"
-    )
+def _inactive_identity_sql(alias: str) -> str:
     return f"""(
         ({stock_market_condition(alias)}) is true
-        and {identity_issue_check}
+        and not exists (
+            select from coverage_identity_issues issue
+            where issue.trade_date = {alias}.trade_date and (issue.code is null or issue.code = {alias}.code)
+        )
         and (
             exists (select from reviewed_stock_actions event
                 where (event.trade_date,event.market,event.code)=({alias}.trade_date,{alias}.market,{alias}.code)
