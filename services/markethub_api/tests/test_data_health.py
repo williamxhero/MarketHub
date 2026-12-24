@@ -635,6 +635,8 @@ def test_market_data_contract_uses_canonical_concept_membership_snapshot(monkeyp
     assert "active_members as materialized" in captured_query
     assert "assessed_members" in captured_query
     assert "concept_stock_membership" in captured_query
+    assert "to_date(canonical.start_date, 'YYYYMMDD') <= day.trade_date" in captured_query
+    assert "to_date(canonical.end_date, 'YYYYMMDD') >= day.trade_date" in captured_query
 
 
 def test_market_data_contract_core_fields_do_not_reject_source_confirmed_suspensions(monkeypatch) -> None:

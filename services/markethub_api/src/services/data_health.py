@@ -176,8 +176,8 @@ def _effective_concept_membership_ctes() -> str:
             join trade_dates day on {_effective_membership_sql('membership', 'day.trade_date')}
             join derived.concept_alias_groups canonical
               on canonical.concept_id = membership.concept_id
-             and canonical.start_date <= day.trade_date
-             and (canonical.end_date is null or canonical.end_date >= day.trade_date)
+             and to_date(canonical.start_date, 'YYYYMMDD') <= day.trade_date
+             and (canonical.end_date is null or to_date(canonical.end_date, 'YYYYMMDD') >= day.trade_date)
         ), active_member_keys as materialized (
             select distinct trade_date,market,code from active_members
         ), member_identity_checks as materialized (
