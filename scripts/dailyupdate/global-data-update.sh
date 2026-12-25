@@ -11,7 +11,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     declare -A requested=()
     for key in MARKETHUB_INHERITED_UPDATE_FD MARKETHUB_RUNTIME_ROOT MARKETHUB_DATA_UPDATE_ROOT MARKETHUB_GLOBAL_UPDATE_LOCK_PATH MARKETHUB_DUE_CAPTURE_PENDING_PATH \
         MARKETHUB_CAPTURE_ENDPOINT MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE \
-        MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES MARKETHUB_CHECKPOINT_RESUME_ENDPOINT; do
+        MARKETHUB_ENABLE_FAILED_OWNER_SEAL MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES \
+        MARKETHUB_CHECKPOINT_RESUME_ENDPOINT; do
         if [[ -v "$key" ]]; then requested[$key]="${!key}"; fi
     done
     if [[ -f "$ENV_PATH" ]]; then
@@ -46,6 +47,7 @@ MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES="${MARKETHUB_REQUIRED_CAPTURE_CAPABILITI
 MARKETHUB_REQUIRED_CAPTURE_RETRIES="${MARKETHUB_REQUIRED_CAPTURE_RETRIES:-12}"
 MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS="${MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS:-300}"
 MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE="${MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE:-0}"
+MARKETHUB_ENABLE_FAILED_OWNER_SEAL="${MARKETHUB_ENABLE_FAILED_OWNER_SEAL:-0}"
 receipt_dir=
 RUN_ROOT="${MARKETHUB_DATA_UPDATE_ROOT:-$RUNTIME_ROOT/data-update}"
 LOG_ROOT="${MARKETHUB_LOG_ROOT:-$RUNTIME_ROOT/logs}"
@@ -426,6 +428,26 @@ if mode == "resume":
         raise SystemExit("checkpoint resume response identity mismatch")
     if payload.get("status") not in ("partial", "success"):
         raise SystemExit("checkpoint resume returned invalid status")
+elif mode == "failed":
+    run_id, capability = run_identity(payload)
+    expected_owner = sys.argv[3]
+    expected_id = None if sys.argv[4] == "any" else int(sys.argv[4])
+    detail = payload.get("detail_json")
+    if not isinstance(detail, dict):
+        raise SystemExit("invalid failed terminal detail")
+    counts = tuple(detail.get(key) for key in (
+        "request_total", "request_start_index", "request_next_index", "completed_request_count"
+    ))
+    if ((expected_id is not None and run_id != expected_id) or capability != "concepts.quotes.daily"
+            or payload.get("status") != "failed" or detail.get("mode") != "scheduled"
+            or detail.get("due_capture_owner") != expected_owner
+            or not all(type(value) is int for value in counts)
+            or counts[0] <= 0 or counts[1] != 0 or counts[2] != counts[0] or counts[3] != counts[0]
+            or not isinstance(detail.get("failed_batches"), list) or not detail["failed_batches"]
+            or not isinstance(payload.get("error_message"), str) or payload["error_message"] == ""):
+        raise SystemExit("failed terminal response identity or completeness mismatch")
+    if expected_id is None:
+        print(run_id)
 elif mode == "async" and isinstance(payload, dict):
     if payload.get("accepted") is not True:
         raise SystemExit("到期采集异步请求未被接受")
@@ -484,6 +506,63 @@ recover_due_owner() (
     [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" ]] || return 75
     save_once "$marker" "$receipt_dir/completed-owner" || return 75
     log "capture_event=due_owner_recovered result=$receipt_dir/response.json"
+)
+
+seal_failed_due_owner() (
+    [[ "${MARKETHUB_ENABLE_FAILED_OWNER_SEAL:-0}" == 1 ]] || {
+        log "capture_event=failed_due_owner_seal_rejected reason=feature_disabled"
+        return 64
+    }
+    local marker="${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" archive_lock owner receipt_dir evidence
+    [[ -f "$marker" && ! -L "$marker" ]] || return 75
+    archive_lock="$marker.archive.lock"
+    check_owner_lock "$archive_lock" || return 75
+    exec {archive_lock_fd}>>"$archive_lock" || return 75
+    flock -n "$archive_lock_fd" || return 75
+    check_owner_lock "$archive_lock" && [[ "$archive_lock" -ef "/proc/$BASHPID/fd/$archive_lock_fd" ]] || return 75
+    exec {owner_fd}<"$marker" || return 75
+    local marker_digest
+    marker_digest=$(sha256sum < "$marker") || return 75
+    IFS= read -r owner < "$marker" || return 75
+    [[ "$owner" =~ ^due-owner\.[A-Za-z0-9]{10}$ ]] || return 75
+    receipt_dir="$(dirname -- "$marker")/$owner"
+    [[ ! -L "$receipt_dir" && ! -L "$receipt_dir/owner" && "$receipt_dir/owner" -ef "$marker" &&
+       "$(stat -c %h -- "$marker")" == 2 ]] || return 75
+    printf '%s\n' "$owner" | cmp -s - "$marker" || return 75
+    for evidence in "$receipt_dir/failed-terminal-runs.json" "$receipt_dir/failed-terminal-runs.sha256" \
+        "$receipt_dir/failed-terminal-runs.http-status" "$receipt_dir/failed-terminal.json" \
+        "$receipt_dir/failed-terminal.sha256" "$receipt_dir/failed-terminal.http-status" "$receipt_dir/failed-owner"; do
+        [[ ! -e "$evidence" && ! -L "$evidence" ]] || return 73
+    done
+
+    local attempt terminal_status curl_status=0 run_id
+    attempt=$(mktemp -d -- "$receipt_dir/.failed-owner-attempt.XXXXXXXX") || return 1
+    terminal_status=$(curl --disable --globoff --fail --silent --show-error --connect-timeout 5 --max-time 10 \
+        "$MARKETHUB_BASE_URL/api/admin/due-capture-owners/$owner/failed-terminal" \
+        -o "$attempt/terminal.json" --write-out '%{http_code}') || curl_status=$?
+    printf '%s\n' "$terminal_status" > "$attempt/terminal.http-status"
+    if (( curl_status != 0 )) || [[ "$terminal_status" != 200 ]]; then
+        log "capture_event=failed_due_owner_seal_blocked reason=terminal_unavailable owner=$owner http_status=$terminal_status evidence=$attempt"
+        return 75
+    fi
+    run_id=$(validate_capture_response failed "$attempt/terminal.json" "$owner" any) || {
+        log "capture_event=failed_due_owner_seal_blocked reason=terminal_invalid owner=$owner http_status=$terminal_status evidence=$attempt"
+        return 75
+    }
+    [[ "$run_id" =~ ^[1-9][0-9]{0,18}$ ]] || return 75
+    sha256sum < "$attempt/terminal.json" > "$attempt/terminal.sha256"
+    printf '%s\n' "$terminal_status" > "$attempt/terminal.http-status"
+    [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
+       "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
+    save_once "$attempt/terminal.json" "$receipt_dir/failed-terminal.json" || return 73
+    save_once "$attempt/terminal.sha256" "$receipt_dir/failed-terminal.sha256" || return 73
+    save_once "$attempt/terminal.http-status" "$receipt_dir/failed-terminal.http-status" || return 73
+    rmdir -- "$attempt" || return 73
+    [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
+       "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
+    save_once "$marker" "$receipt_dir/failed-owner" || return 73
+    [[ ! -e "$marker" && ! -L "$marker" && "$receipt_dir/failed-owner" -ef "$receipt_dir/owner" ]] || return 75
+    log "capture_event=failed_due_owner_sealed owner=$owner run_id=$run_id result=$receipt_dir/failed-terminal.json success=false"
 )
 
 main() {
@@ -597,6 +676,19 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
             exit 75
         fi
         resume_capture_checkpoint "$2" "$3" "$4"
+        exit $?
+    fi
+    if [ "${1:-}" = "--seal-failed-due-owner" ]; then
+        [[ "$#" == 1 ]] || exit 64
+        if [[ "${MARKETHUB_ENABLE_FAILED_OWNER_SEAL:-0}" != 1 ]]; then
+            log "capture_event=failed_due_owner_seal_rejected reason=feature_disabled"
+            exit 64
+        fi
+        if ! acquire_update_lock recovery; then
+            log "capture_event=failed_due_owner_seal_blocked reason=global_update_lock_busy"
+            exit 75
+        fi
+        seal_failed_due_owner
         exit $?
     fi
     if [ "${1:-}" = "--recover-due-owner" ]; then

@@ -1431,6 +1431,14 @@ def get_due_concept_quote_run(run_id: int, due_owner: str) -> dict[str, object] 
     return _capture_admin().get_due_concept_quote_run(run_id, due_owner)
 
 
+def get_due_concept_quote_failure(run_id: int, due_owner: str) -> dict[str, object] | None:
+    return _capture_admin().get_due_concept_quote_failure(run_id, due_owner)
+
+
+def get_due_concept_quote_failure_for_owner(due_owner: str) -> dict[str, object] | None:
+    return _capture_admin().get_due_concept_quote_failure_for_owner(due_owner)
+
+
 def _finalize_capture_read_models(results: tuple[dict[str, object], ...] | list[dict[str, object]]) -> None:
     for result in results:
         if str(result.get("status", "")) != "success":

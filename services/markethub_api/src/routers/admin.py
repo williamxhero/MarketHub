@@ -455,6 +455,31 @@ async def api_admin_get_due_concept_quote_run(
     return run
 
 
+@router.get("/api/admin/capture-runs/{run_id}/failed-terminal")
+async def api_admin_get_due_concept_quote_failure(
+    response: Response,
+    run_id: int = Path(..., ge=1, le=2**63 - 1),
+    due_owner: str = Query(..., pattern=_DUE_OWNER_PATTERN),
+) -> dict[str, object]:
+    run = await anyio.to_thread.run_sync(admin_runtime.get_due_concept_quote_failure, run_id, due_owner)
+    if run is None:
+        raise HTTPException(status_code=404, detail="未确认当前待办对应的完整概念行情失败终态")
+    response.headers["Cache-Control"] = "no-store"
+    return run
+
+
+@router.get("/api/admin/due-capture-owners/{due_owner}/failed-terminal")
+async def api_admin_get_due_concept_quote_failure_for_owner(
+    response: Response,
+    due_owner: str = Path(..., pattern=_DUE_OWNER_PATTERN),
+) -> dict[str, object]:
+    run = await anyio.to_thread.run_sync(admin_runtime.get_due_concept_quote_failure_for_owner, due_owner)
+    if run is None:
+        raise HTTPException(status_code=404, detail="未确认当前待办对应的唯一完整概念行情失败终态")
+    response.headers["Cache-Control"] = "no-store"
+    return run
+
+
 @router.post("/api/admin/capture/run-due-async")
 async def api_admin_run_due_captures_async(
     dry_run: bool = Query(False, description="仅验证异步受理入口，不创建后台 capture；用于健康检查和基准。"),
