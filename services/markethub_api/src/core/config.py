@@ -16,6 +16,21 @@ def _get_port() -> int:
         return 8803
 
 
+def _get_uvicorn_shutdown_timeout_seconds() -> int:
+    """Allow scheduled captures to finish when the host restarts the API.
+
+    Planned releases drain capture locks before stopping the service. Host
+    maintenance restarts do not pass through that deploy guard, so this default
+    matches the six-hour global-update task limit instead of cancelling an
+    accepted capture after Uvicorn's short default window.
+    """
+    try:
+        value = int(os.getenv("MHK_UVICORN_SHUTDOWN_TIMEOUT_SECONDS", "21600"))
+    except ValueError:
+        return 21600
+    return max(1, value)
+
+
 HOST = _get_host()
 PORT = _get_port()
 
