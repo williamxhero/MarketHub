@@ -527,12 +527,17 @@ seal_failed_due_owner() (
     [[ "$owner" =~ ^due-owner\.[A-Za-z0-9]{10}$ ]] || return 75
     receipt_dir="$(dirname -- "$marker")/$owner"
     bundle="$receipt_dir/failed-terminal-receipt"
-    [[ ! -L "$receipt_dir" && ! -L "$receipt_dir/owner" && "$receipt_dir/owner" -ef "$marker" &&
-       "$(stat -c %h -- "$marker")" == 2 ]] || return 75
+    [[ ! -L "$receipt_dir" && ! -L "$receipt_dir/owner" && "$receipt_dir/owner" -ef "$marker" ]] || return 75
+    if [[ -e "$receipt_dir/failed-owner" || -L "$receipt_dir/failed-owner" ]]; then
+        [[ ! -L "$receipt_dir/failed-owner" && "$receipt_dir/failed-owner" -ef "$marker" &&
+           "$(stat -c %h -- "$marker")" == 3 ]] || return 75
+    else
+        [[ "$(stat -c %h -- "$marker")" == 2 ]] || return 75
+    fi
     printf '%s\n' "$owner" | cmp -s - "$marker" || return 75
     for evidence in "$receipt_dir/failed-terminal-runs.json" "$receipt_dir/failed-terminal-runs.sha256" \
         "$receipt_dir/failed-terminal-runs.http-status" "$receipt_dir/failed-terminal.json" \
-        "$receipt_dir/failed-terminal.sha256" "$receipt_dir/failed-terminal.http-status" "$receipt_dir/failed-owner"; do
+        "$receipt_dir/failed-terminal.sha256" "$receipt_dir/failed-terminal.http-status"; do
         [[ ! -e "$evidence" && ! -L "$evidence" ]] || return 73
     done
 
@@ -572,11 +577,15 @@ seal_failed_due_owner() (
         return 75
     }
     [[ "$run_id" =~ ^[1-9][0-9]{0,18}$ ]] || return 75
-    [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
-       "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
-    [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
-       "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
-    save_once "$marker" "$receipt_dir/failed-owner" || return 73
+    if [[ ! -e "$receipt_dir/failed-owner" && ! -L "$receipt_dir/failed-owner" ]]; then
+        [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
+           "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
+        save_once "$marker" "$receipt_dir/failed-owner" || return 73
+    else
+        [[ ! -L "$marker" && "$receipt_dir/failed-owner" -ef "$marker" &&
+           "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
+        rm -- "$marker" || return 73
+    fi
     [[ ! -e "$marker" && ! -L "$marker" && "$receipt_dir/failed-owner" -ef "$receipt_dir/owner" ]] || return 75
     log "capture_event=failed_due_owner_sealed owner=$owner run_id=$run_id result=$bundle/terminal.json success=false"
 )
