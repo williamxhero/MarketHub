@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 import anyio.to_thread
 import logging
 import threading
@@ -451,6 +453,38 @@ async def api_admin_get_due_concept_quote_run(
     run = await anyio.to_thread.run_sync(admin_runtime.get_due_concept_quote_run, run_id, due_owner)
     if run is None:
         raise HTTPException(status_code=404, detail="未确认当前待办对应的概念行情成功终态")
+    response.headers["Cache-Control"] = "no-store"
+    return run
+
+
+@router.get("/api/admin/capture-runs/{run_id}/failed-terminal")
+async def api_admin_get_due_concept_quote_failure(
+    response: Response,
+    run_id: int = Path(..., ge=1, le=2**63 - 1),
+    due_owner: str = Query(..., pattern=_DUE_OWNER_PATTERN),
+    planned_time: str = Query(..., min_length=19, max_length=19, pattern=r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$"),
+) -> dict[str, object]:
+    try:
+        parsed_planned_time = datetime.strptime(planned_time, "%Y-%m-%d %H:%M:%S")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="计划时点无效") from exc
+    run = await anyio.to_thread.run_sync(
+        admin_runtime.get_due_concept_quote_failure, run_id, due_owner, parsed_planned_time
+    )
+    if run is None:
+        raise HTTPException(status_code=404, detail="未确认当前待办对应的完整概念行情失败终态")
+    response.headers["Cache-Control"] = "no-store"
+    return run
+
+
+@router.get("/api/admin/due-capture-owners/{due_owner}/failed-terminal")
+async def api_admin_get_due_concept_quote_failure_for_owner(
+    response: Response,
+    due_owner: str = Path(..., pattern=_DUE_OWNER_PATTERN),
+) -> dict[str, object]:
+    run = await anyio.to_thread.run_sync(admin_runtime.get_due_concept_quote_failure_for_owner, due_owner)
+    if run is None:
+        raise HTTPException(status_code=404, detail="未确认当前待办对应的唯一完整概念行情失败终态")
     response.headers["Cache-Control"] = "no-store"
     return run
 
