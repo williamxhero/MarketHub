@@ -7,18 +7,8 @@ from runtime_paths import configure_python_path
 
 configure_python_path()
 
-from core.config import HOST, PORT
+from core.config import HOST, PORT, _get_uvicorn_shutdown_timeout_seconds
 from main import app
-
-
-def _uvicorn_shutdown_timeout_seconds() -> int:
-    """Bound graceful shutdown so a long-running request cannot block deploys forever."""
-    try:
-        value = int(os.getenv("MHK_UVICORN_SHUTDOWN_TIMEOUT_SECONDS", "30"))
-    except ValueError:
-        return 30
-    return max(1, value)
-
 
 if __name__ == "__main__":
     import uvicorn
@@ -29,5 +19,5 @@ if __name__ == "__main__":
         host=HOST,
         port=PORT,
         workers=workers,
-        timeout_graceful_shutdown=_uvicorn_shutdown_timeout_seconds(),
+        timeout_graceful_shutdown=_get_uvicorn_shutdown_timeout_seconds(),
     )
