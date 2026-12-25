@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 import anyio.to_thread
 import logging
 import threading
@@ -460,8 +462,17 @@ async def api_admin_get_due_concept_quote_failure(
     response: Response,
     run_id: int = Path(..., ge=1, le=2**63 - 1),
     due_owner: str = Query(..., pattern=_DUE_OWNER_PATTERN),
+    planned_time: str | None = Query(None, min_length=19, max_length=19, pattern=r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$"),
 ) -> dict[str, object]:
-    run = await anyio.to_thread.run_sync(admin_runtime.get_due_concept_quote_failure, run_id, due_owner)
+    parsed_planned_time = None
+    if planned_time is not None:
+        try:
+            parsed_planned_time = datetime.strptime(planned_time, "%Y-%m-%d %H:%M:%S")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="计划时点无效") from exc
+    run = await anyio.to_thread.run_sync(
+        admin_runtime.get_due_concept_quote_failure, run_id, due_owner, parsed_planned_time
+    )
     if run is None:
         raise HTTPException(status_code=404, detail="未确认当前待办对应的完整概念行情失败终态")
     response.headers["Cache-Control"] = "no-store"

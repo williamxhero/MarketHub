@@ -446,8 +446,11 @@ elif mode == "failed":
             or not isinstance(detail.get("failed_batches"), list) or not detail["failed_batches"]
             or not isinstance(payload.get("error_message"), str) or payload["error_message"] == ""):
         raise SystemExit("failed terminal response identity or completeness mismatch")
-    if expected_id is None:
-        print(run_id)
+    planned_time = payload.get("planned_time")
+    if (not isinstance(planned_time, str)
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", planned_time)):
+        raise SystemExit("failed terminal response has invalid planned time")
+    print(f"{run_id}\t{planned_time}")
 elif mode == "async" and isinstance(payload, dict):
     if payload.get("accepted") is not True:
         raise SystemExit("到期采集异步请求未被接受")
@@ -541,7 +544,7 @@ seal_failed_due_owner() (
         [[ ! -e "$evidence" && ! -L "$evidence" ]] || return 73
     done
 
-    local attempt terminal_status curl_status=0 run_id terminal_file digest_file status_file
+    local attempt terminal_status curl_status=0 run_id planned_time terminal_file digest_file status_file
     if [[ -e "$bundle" || -L "$bundle" ]]; then
         [[ -d "$bundle" && ! -L "$bundle" ]] || return 75
         terminal_file="$bundle/terminal.json"
@@ -558,12 +561,10 @@ seal_failed_due_owner() (
             return 75
         fi
         sha256sum < "$attempt/terminal.json" > "$attempt/terminal.sha256"
-        terminal_status=200
         bundle="$receipt_dir/failed-terminal-receipt"
-        mv -T -- "$attempt" "$bundle" || return 73
-        terminal_file="$bundle/terminal.json"
-        digest_file="$bundle/terminal.sha256"
-        status_file="$bundle/terminal.http-status"
+        terminal_file="$attempt/terminal.json"
+        digest_file="$attempt/terminal.sha256"
+        status_file="$attempt/terminal.http-status"
     fi
     [[ -f "$terminal_file" && ! -L "$terminal_file" && -f "$digest_file" && ! -L "$digest_file" &&
        -f "$status_file" && ! -L "$status_file" && "$(cat -- "$status_file")" == 200 ]] || return 75
@@ -576,17 +577,62 @@ seal_failed_due_owner() (
         log "capture_event=failed_due_owner_seal_blocked reason=terminal_invalid owner=$owner http_status=200 evidence=$bundle"
         return 75
     }
-    [[ "$run_id" =~ ^[1-9][0-9]{0,18}$ ]] || return 75
+    [[ "$run_id" == *$'\t'* ]] || return 75
+    planned_time=${run_id#*$'\t'}
+    run_id=${run_id%%$'\t'*}
+    [[ "$run_id" =~ ^[1-9][0-9]{0,18}$ && "$planned_time" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}$ ]] || return 75
+    local verify_attempt verify_status verify_curl_status=0 verify_run_id verify_digest
+    verify_attempt=$(mktemp -d -- "$receipt_dir/.failed-owner-verify.XXXXXXXX") || return 1
+    verify_status=$(curl --disable --globoff --fail --silent --show-error --connect-timeout 5 --max-time 10 \
+        --get "$MARKETHUB_BASE_URL/api/admin/capture-runs/$run_id/failed-terminal" \
+        --data-urlencode "due_owner=$owner" --data-urlencode "planned_time=$planned_time" \
+        -o "$verify_attempt/terminal.json" --write-out '%{http_code}') || verify_curl_status=$?
+    printf '%s\n' "$verify_status" > "$verify_attempt/terminal.http-status"
+    if (( verify_curl_status != 0 )) || [[ "$verify_status" != 200 ]]; then
+        log "capture_event=failed_due_owner_seal_blocked reason=planned_terminal_unavailable owner=$owner run_id=$run_id http_status=$verify_status evidence=$verify_attempt"
+        return 75
+    fi
+    sha256sum < "$verify_attempt/terminal.json" > "$verify_attempt/terminal.sha256"
+    verify_run_id=$(validate_capture_response failed "$verify_attempt/terminal.json" "$owner" "$run_id") || return 75
+    [[ "$verify_run_id" == "$run_id"$'\t'"$planned_time" ]] || return 75
+    cmp -s -- "$terminal_file" "$verify_attempt/terminal.json" || return 75
+    if [[ -e "$bundle" ]]; then
+        [[ -f "$bundle/terminal.json" && ! -L "$bundle/terminal.json" &&
+           -f "$bundle/terminal.sha256" && ! -L "$bundle/terminal.sha256" &&
+           -f "$bundle/terminal.http-status" && ! -L "$bundle/terminal.http-status" &&
+           "$(cat -- "$bundle/terminal.http-status")" == 200 ]] || return 75
+        verify_digest=$(sha256sum < "$bundle/terminal.json") || return 75
+        verify_digest=${verify_digest%% *}
+        [[ "$verify_digest" == "$actual_digest" && "$bundle/terminal.json" -ef "$terminal_file" ]] || return 75
+    else
+        printf '%s\n' "$run_id" > "$attempt/run-id"
+        printf '%s\n' "$planned_time" > "$attempt/planned-time"
+        mv -T -- "$attempt" "$bundle" || return 73
+        terminal_file="$bundle/terminal.json"
+    fi
+    rm -rf -- "$verify_attempt" || return 75
+    local owner_fd_value marker_links
+    owner_fd_value=$(cat "/proc/$BASHPID/fd/$owner_fd") || return 75
+    marker_links=2
+    [[ ! -e "$receipt_dir/failed-owner" ]] || marker_links=3
+    [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
+       "$receipt_dir/owner" -ef "/proc/$BASHPID/fd/$owner_fd" &&
+       "$owner_fd_value" == "$owner" &&
+       "$(stat -c %h -- "$marker")" == "$marker_links" &&
+       "$(sha256sum < "$marker")" == "$marker_digest" &&
+       "$archive_lock" -ef "/proc/$BASHPID/fd/$archive_lock_fd" ]] || return 75
+    check_owner_lock "$archive_lock" || return 75
     if [[ ! -e "$receipt_dir/failed-owner" && ! -L "$receipt_dir/failed-owner" ]]; then
-        [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
-           "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
         save_once "$marker" "$receipt_dir/failed-owner" || return 73
     else
         [[ ! -L "$marker" && "$receipt_dir/failed-owner" -ef "$marker" &&
-           "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
+           "$(stat -c %h -- "$marker")" == 3 ]] || return 75
         rm -- "$marker" || return 73
     fi
-    [[ ! -e "$marker" && ! -L "$marker" && "$receipt_dir/failed-owner" -ef "$receipt_dir/owner" ]] || return 75
+    [[ ! -e "$marker" && ! -L "$marker" && "$receipt_dir/failed-owner" -ef "$receipt_dir/owner" &&
+       "$(stat -c %h -- "$receipt_dir/owner")" == 2 &&
+       "$archive_lock" -ef "/proc/$BASHPID/fd/$archive_lock_fd" ]] || return 75
+    check_owner_lock "$archive_lock" || return 75
     log "capture_event=failed_due_owner_sealed owner=$owner run_id=$run_id result=$bundle/terminal.json success=false"
 )
 

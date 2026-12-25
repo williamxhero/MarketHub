@@ -1431,8 +1431,10 @@ def get_due_concept_quote_run(run_id: int, due_owner: str) -> dict[str, object] 
     return _capture_admin().get_due_concept_quote_run(run_id, due_owner)
 
 
-def get_due_concept_quote_failure(run_id: int, due_owner: str) -> dict[str, object] | None:
-    return _capture_admin().get_due_concept_quote_failure(run_id, due_owner)
+def get_due_concept_quote_failure(
+    run_id: int, due_owner: str, planned_time: datetime | None = None
+) -> dict[str, object] | None:
+    return _capture_admin().get_due_concept_quote_failure(run_id, due_owner, planned_time)
 
 
 def get_due_concept_quote_failure_for_owner(due_owner: str) -> dict[str, object] | None:
