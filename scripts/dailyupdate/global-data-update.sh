@@ -513,7 +513,7 @@ seal_failed_due_owner() (
         log "capture_event=failed_due_owner_seal_rejected reason=feature_disabled"
         return 64
     }
-    local marker="${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" archive_lock owner receipt_dir evidence
+    local marker="${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" archive_lock owner receipt_dir evidence bundle
     [[ -f "$marker" && ! -L "$marker" ]] || return 75
     archive_lock="$marker.archive.lock"
     check_owner_lock "$archive_lock" || return 75
@@ -526,6 +526,7 @@ seal_failed_due_owner() (
     IFS= read -r owner < "$marker" || return 75
     [[ "$owner" =~ ^due-owner\.[A-Za-z0-9]{10}$ ]] || return 75
     receipt_dir="$(dirname -- "$marker")/$owner"
+    bundle="$receipt_dir/failed-terminal-receipt"
     [[ ! -L "$receipt_dir" && ! -L "$receipt_dir/owner" && "$receipt_dir/owner" -ef "$marker" &&
        "$(stat -c %h -- "$marker")" == 2 ]] || return 75
     printf '%s\n' "$owner" | cmp -s - "$marker" || return 75
@@ -535,34 +536,49 @@ seal_failed_due_owner() (
         [[ ! -e "$evidence" && ! -L "$evidence" ]] || return 73
     done
 
-    local attempt terminal_status curl_status=0 run_id
-    attempt=$(mktemp -d -- "$receipt_dir/.failed-owner-attempt.XXXXXXXX") || return 1
-    terminal_status=$(curl --disable --globoff --fail --silent --show-error --connect-timeout 5 --max-time 10 \
-        "$MARKETHUB_BASE_URL/api/admin/due-capture-owners/$owner/failed-terminal" \
-        -o "$attempt/terminal.json" --write-out '%{http_code}') || curl_status=$?
-    printf '%s\n' "$terminal_status" > "$attempt/terminal.http-status"
-    if (( curl_status != 0 )) || [[ "$terminal_status" != 200 ]]; then
-        log "capture_event=failed_due_owner_seal_blocked reason=terminal_unavailable owner=$owner http_status=$terminal_status evidence=$attempt"
-        return 75
+    local attempt terminal_status curl_status=0 run_id terminal_file digest_file status_file
+    if [[ -e "$bundle" || -L "$bundle" ]]; then
+        [[ -d "$bundle" && ! -L "$bundle" ]] || return 75
+        terminal_file="$bundle/terminal.json"
+        digest_file="$bundle/terminal.sha256"
+        status_file="$bundle/terminal.http-status"
+    else
+        attempt=$(mktemp -d -- "$receipt_dir/.failed-owner-attempt.XXXXXXXX") || return 1
+        terminal_status=$(curl --disable --globoff --fail --silent --show-error --connect-timeout 5 --max-time 10 \
+            "$MARKETHUB_BASE_URL/api/admin/due-capture-owners/$owner/failed-terminal" \
+            -o "$attempt/terminal.json" --write-out '%{http_code}') || curl_status=$?
+        printf '%s\n' "$terminal_status" > "$attempt/terminal.http-status"
+        if (( curl_status != 0 )) || [[ "$terminal_status" != 200 ]]; then
+            log "capture_event=failed_due_owner_seal_blocked reason=terminal_unavailable owner=$owner http_status=$terminal_status evidence=$attempt"
+            return 75
+        fi
+        sha256sum < "$attempt/terminal.json" > "$attempt/terminal.sha256"
+        terminal_status=200
+        bundle="$receipt_dir/failed-terminal-receipt"
+        mv -T -- "$attempt" "$bundle" || return 73
+        terminal_file="$bundle/terminal.json"
+        digest_file="$bundle/terminal.sha256"
+        status_file="$bundle/terminal.http-status"
     fi
-    run_id=$(validate_capture_response failed "$attempt/terminal.json" "$owner" any) || {
-        log "capture_event=failed_due_owner_seal_blocked reason=terminal_invalid owner=$owner http_status=$terminal_status evidence=$attempt"
+    [[ -f "$terminal_file" && ! -L "$terminal_file" && -f "$digest_file" && ! -L "$digest_file" &&
+       -f "$status_file" && ! -L "$status_file" && "$(cat -- "$status_file")" == 200 ]] || return 75
+    local expected_digest actual_digest
+    expected_digest=$(awk 'NR == 1 { print $1 }' "$digest_file") || return 75
+    actual_digest=$(sha256sum < "$terminal_file") || return 75
+    actual_digest=${actual_digest%% *}
+    [[ "$expected_digest" =~ ^[0-9a-f]{64}$ && "$expected_digest" == "$actual_digest" ]] || return 75
+    run_id=$(validate_capture_response failed "$terminal_file" "$owner" any) || {
+        log "capture_event=failed_due_owner_seal_blocked reason=terminal_invalid owner=$owner http_status=200 evidence=$bundle"
         return 75
     }
     [[ "$run_id" =~ ^[1-9][0-9]{0,18}$ ]] || return 75
-    sha256sum < "$attempt/terminal.json" > "$attempt/terminal.sha256"
-    printf '%s\n' "$terminal_status" > "$attempt/terminal.http-status"
     [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
        "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
-    save_once "$attempt/terminal.json" "$receipt_dir/failed-terminal.json" || return 73
-    save_once "$attempt/terminal.sha256" "$receipt_dir/failed-terminal.sha256" || return 73
-    save_once "$attempt/terminal.http-status" "$receipt_dir/failed-terminal.http-status" || return 73
-    rmdir -- "$attempt" || return 73
     [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" &&
        "$(sha256sum < "$marker")" == "$marker_digest" ]] || return 75
     save_once "$marker" "$receipt_dir/failed-owner" || return 73
     [[ ! -e "$marker" && ! -L "$marker" && "$receipt_dir/failed-owner" -ef "$receipt_dir/owner" ]] || return 75
-    log "capture_event=failed_due_owner_sealed owner=$owner run_id=$run_id result=$receipt_dir/failed-terminal.json success=false"
+    log "capture_event=failed_due_owner_sealed owner=$owner run_id=$run_id result=$bundle/terminal.json success=false"
 )
 
 main() {
