@@ -1432,7 +1432,7 @@ def get_due_concept_quote_run(run_id: int, due_owner: str) -> dict[str, object] 
 
 
 def get_due_concept_quote_failure(
-    run_id: int, due_owner: str, planned_time: datetime | None = None
+    run_id: int, due_owner: str, planned_time: datetime
 ) -> dict[str, object] | None:
     return _capture_admin().get_due_concept_quote_failure(run_id, due_owner, planned_time)
 
