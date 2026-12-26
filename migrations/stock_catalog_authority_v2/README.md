@@ -4,7 +4,7 @@
 
 既有审批材料仍可用于兼容历史流程。自动证据清单由程序直接运行结构、哈希、日期、代码范围、生命周期和原件绑定检查。程序不会把清单中的声明当作检查结论，也不会单凭来源字段证明来源真实权威。
 
-自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。通过时输出 `decision=automated-evidence-verified`，并附成员清单、摘要和机器检查结果；缺少原件索引、逐行绑定或其他证据时输出 `decision=no-go` 与 blocker。此结果不代表来源语义已自动验证。历史来源 locator 尚未接入机器重放，因此该项仍未通过。当前结构复核输出仍固定为 `production_admission=false`，因为来源语义回放尚未实现；发布入口会据此拒绝数据库切换。
+自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。通过时输出 `decision=automated-evidence-verified`，并附成员清单、摘要和机器检查结果；缺少原件索引、逐行绑定或其他证据时输出 `decision=no-go` 与 blocker。此结果不代表来源语义已自动验证。历史来源 locator 尚未接入机器重放，因此该项仍未通过。输出另列 `admission_decision=no-go` 和 `admission_blockers`，具体说明来源语义复核尚未实现；结构审核通过不能替代来源语义审核。当前 `production_admission=false`，发布入口会据此拒绝数据库切换。
 
 ```text
 python migrations/stock_catalog_authority_v2/lifecycle_review.py \

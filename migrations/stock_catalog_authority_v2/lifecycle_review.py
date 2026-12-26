@@ -720,6 +720,10 @@ def _automated_report(target: date, manifest_pin: str, manifest: dict, directory
         "blockers": blockers,
         "production_admission": False,
         "source_authority_semantics_verified": False,
+        "admission_decision": "no-go",
+        "admission_blockers": [*blockers, {
+            "reason": "source authority semantics are not verified by the current evidence format",
+        }],
     }
     if not blockers:
         result["membership"] = members
