@@ -1,10 +1,10 @@
 # 替代目录证据离线复核
 
-当前仅复核上海（`SHSE`）和深圳（`SZSE`）的普通 A 股。`markets` 必须且只能包含这两个市场，各自都须提供 `L/P/D` 三个分片。旧三市审批和回执保留归档。用于新任务时，须按沪深范围重新核验原始证据并生成名册，不能直接裁剪旧审批复用。
+当前仅复核上海（`SHSE`）和深圳（`SZSE`）的普通 A 股。`markets` 必须且只能包含这两个市场，各自都须提供 `L/P/D` 三个分片。旧三市审批和回执保留归档。新流程由程序自动复核，不要求独立人工审核人。自动复核会验证结构、哈希、日期、代码范围、生命周期和原件逐行绑定。当前校验器尚未重放历史 locator 指向的源行，结构通过不代表历史来源事实已验证。
 
-既有审批材料仍可用于兼容历史流程。自动证据清单由程序直接运行结构、哈希、日期、代码范围、生命周期和原件绑定检查，不要求独立人员签字。程序不会把清单中的声明当作检查结论，也不会单凭来源字段证明来源真实权威。
+既有审批材料仍可用于兼容历史流程。自动证据清单由程序直接运行结构、哈希、日期、代码范围、生命周期和原件绑定检查。程序不会把清单中的声明当作检查结论，也不会单凭来源字段证明来源真实权威。
 
-自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。通过时输出 `decision=automated-evidence-verified`，并附成员清单、摘要和机器检查结果；缺少原件索引、逐行绑定或其他证据时输出 `decision=no-go` 与 blocker。此结果不证明原件来源真实权威，不能直接用于 rehearsal 写入或数据库切换。`production_admission` 固定为 `false`，直到自动评审能验证来源权威性并完整覆盖正式目录签发条件。
+自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。通过时输出 `decision=automated-evidence-verified`，并附成员清单、摘要和机器检查结果；缺少原件索引、逐行绑定或其他证据时输出 `decision=no-go` 与 blocker。此结果不代表来源语义已自动验证。历史来源 locator 尚未接入机器重放，因此该项仍未通过。当前结构复核输出仍固定为 `production_admission=false`，因为来源语义回放尚未实现；发布入口会据此拒绝数据库切换。
 
 ```text
 python migrations/stock_catalog_authority_v2/lifecycle_review.py \
@@ -158,4 +158,4 @@ python -IB migrations/stock_catalog_authority_v2/publish_live.py \
 
 成功回执给出 `mhc-live-v2-…` 版本、`data_version`、两市日历审批摘要和 `calendar_checked_through`。目录明细、名称历史快照、审批记录、公共版本映射及当前指针同一事务生效。安装后的数据库约束只让已准入的实时 V2 或既有 V1 成为公共目录。使用 `/api/stocks/catalog` 和返回的 `data_version` 固定分页，默认包含 `L/P`，可显式查询 `D`。当前版本再次收到同一审批时读回原验收结果。演练回执记录 `production_admission=false`。
 
-正式切换须另有 `mode=production` 的独立审批和实际部署许可。在获准的服务器本机用 `MARKETHUB_CATALOG_V2_LIVE_DSN` 提供批准库的连接配置，并显式传入 `--apply-production`。连接仅接受本机套接字或数字回环地址，校验会话中的库名。定日复演版和演练审批不可用于正式切换。
+正式切换使用 `mode=production` 的自动校验清单。在获准的服务器本机用 `MARKETHUB_CATALOG_V2_LIVE_DSN` 提供批准库的连接配置，并显式传入 `--apply-production`。连接仅接受本机套接字或数字回环地址，校验会话中的库名。定日复演版和演练审批不可用于正式切换。
