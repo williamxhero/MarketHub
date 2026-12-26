@@ -44,7 +44,7 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py \
 
 用 `replace_issuer` 回放已终止上市的证券代码被同一市场的不同发行人承接。事件记录后继发行人的 `name`、`instrument_type` 和原发行人的 `previous_issuer_delisted_date`。审批绑定的原始材料须分别支持原发行人终止上市和后继发行人承接代码。回放要求代码已为 `D`，且原发行人终止日与已重放记录一致。后继发行人生效时，名册恢复为 `L`，保留代码原上市日和已有的入场日，并以事件生效日记录 `current_issuer_listed_date`。其后可继续应用对新发行人的上市状态事件。同一发行人重新上市继续使用 `relist`。
 
-沪深两市完整覆盖目标日且核对通过时返回 0，输出规范化名册和摘要。缺 P 分片、缺批准、截止点不符、事件时间覆盖中断、跨市场身份冲突或文件摘要不符时返回 20。离线结果的 `production_admission` 为 `false`，正式发布另行执行准入审批。
+沪深两市完整覆盖目标日且核对通过时返回 0，输出规范化名册和摘要。缺 P 分片、缺批准、截止点不符、事件时间覆盖中断、跨市场身份冲突或文件摘要不符时返回 20。离线结果的 `production_admission` 为 `false`，正式发布由 `publish_live.py` 重新执行同一套自动准入检查，不需要人工签字。
 
 ### 2026-11-19 原件与归一明细
 
