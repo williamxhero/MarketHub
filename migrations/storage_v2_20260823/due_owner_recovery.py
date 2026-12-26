@@ -254,7 +254,8 @@ def update_release_env(original: bytes, old: Path, new: Path) -> bytes:
             continue
         require(key not in seen and sep and value == fields[key], "ambiguous or stale release environment")
         seen.add(key)
-        lines[index] = line.replace(old.name.encode(), new.name.encode()) if key == b"MARKETHUB_RELEASE" else line.replace(bytes(old), bytes(new))
+        replacement = new.name.encode() if key == b"MARKETHUB_RELEASE" else value.replace(bytes(old), bytes(new))
+        lines[index] = key + sep + replacement + line[len(key + sep + value):]
     return b"".join(lines)
 
 
