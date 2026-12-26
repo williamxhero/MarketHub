@@ -162,8 +162,22 @@ def _delisting_match(text, locator, code, name, end, header=""):
                 return "table-code-date"
             if "公告刊登日" not in table[:100] and re.search(prefix + effective, table):
                 return "table-code-date"
+    # A transfer agent may give a separate registration code in the same
+    # sentence. Bind the date directly to the original A-share identity.
+    if code.startswith("6") and code in locator and len(label) >= 3 and re.search(
+        rf"A股\(证券简称:{re.escape(label)},证券代码:{code},确权证券代码:4\d{{5}}\)"
+        rf"于{stamp}在上交所摘牌并终止上市", text
+    ):
+        return "registration-notice"
+    # PDF extraction joins the stock code to the next numbered field.
+    # Require both the preceding name and the exact numbered date fields.
+    if code in locator and len(label) >= 3 and re.search(
+        rf"证券简称:{re.escape(label)}3、证券代码:{code}4、终止上市决定日期:"
+        rf"\d{{4}}年\d{{1,2}}月\d{{1,2}}日5、摘牌日期:{stamp}", text
+    ):
+        return "numbered-notice"
     action = r"(?:摘牌|终止(?:其股票在本所|在上海证券交易所挂牌|在上海证券交易所)?上市)"
-    clause = rf"(?:{stamp}(?:起|被|于|在|对|公司|其|股票|上海证券交易所|上交所|予以|於|深交所){{0,8}}{action}|(?:摘牌日期?|终止上市日期|终止上市暨摘牌日)[:为自]*{stamp})"
+    clause = rf"(?:{stamp}(?:起|被|于|在|对|公司|其|股票|上海证券交易所|深圳证券交易所|上交所|予以|於|深交所){{0,8}}{action}|(?:摘牌日期?|终止上市的?日期|终止上市暨摘牌日)[:为自]*{stamp})"
     for match in re.finditer(clause, text):
         context = text[max(0, match.start() - 160) : match.end() + 60]
         if re.search(
