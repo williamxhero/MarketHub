@@ -8,14 +8,29 @@ param(
     [switch]$ConfirmRemoteDatabaseSpace,
     [switch]$QuiesceConflictingDistributions,
     [switch]$InstallOrUpgradePrerequisites,
-    [Parameter(Mandatory = $true)][string]$ExpectedSourceStorageVersion,
-    [Parameter(Mandatory = $true)][string]$TargetStorageVersion
+    [Parameter(Mandatory = $true, ParameterSetName = "Migrate")][string]$ExpectedSourceStorageVersion,
+    [Parameter(Mandatory = $true, ParameterSetName = "Migrate")][string]$TargetStorageVersion,
+    [Parameter(Mandatory = $true, ParameterSetName = "Recovery")][switch]$DueOwnerRecovery,
+    [Parameter(Mandatory = $true, ParameterSetName = "Recovery")][string]$ServiceUser
 )
 
 $ErrorActionPreference = "Stop"
 $packageRoot = Split-Path $MyInvocation.MyCommand.Path -Parent
 $marketHubRoot = (Resolve-Path (Join-Path $packageRoot "..\..")).Path
 $workspaceRoot = Split-Path $marketHubRoot -Parent
+if ($PSCmdlet.ParameterSetName -eq "Recovery") {
+    if (-not $DueOwnerRecovery -or $QuiesceConflictingDistributions -or $InstallOrUpgradePrerequisites -or
+        $ConfirmRemoteDatabaseSpace -or -not $Distribution -or -not $AppRoot -or -not $RuntimeRoot -or
+        -not $EnvPath -or -not $ServiceName -or -not $HealthUrl) {
+        throw "Recovery requires explicit deployment paths and an existing running distribution without migration options"
+    }
+    $running = (wsl.exe --list --running --quiet) -replace "`0", "" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    if ($LASTEXITCODE -ne 0 -or $Distribution -notin $running) { throw "Recovery requires a running WSL distribution" }
+    & (Join-Path $marketHubRoot "scripts/local/deploy_yosef_server.ps1") -DueOwnerRecovery `
+        -RecoveryWslDistribution $Distribution -HostName localhost -RemoteRoot $AppRoot -RemoteRuntimeRoot $RuntimeRoot `
+        -RemoteEnvPath $EnvPath -ServiceName $ServiceName -HealthUrl $HealthUrl -ServiceUser $ServiceUser
+    return
+}
 $manifest = Get-Content -LiteralPath (Join-Path $packageRoot "manifest.json") -Raw | ConvertFrom-Json
 
 if ($ExpectedSourceStorageVersion -ne $manifest.source_storage_version) {

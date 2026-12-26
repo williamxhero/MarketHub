@@ -11,6 +11,7 @@ except ImportError as exc:
 
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -100,6 +101,23 @@ app = FastAPI(
     redoc_url=None,
     openapi_url="/api/openapi.json",
 )
+_DUE_OWNER_RECOVERY_READONLY = os.getenv("MARKETHUB_DUE_OWNER_RECOVERY_READONLY") == "1"
+
+
+@app.middleware("http")
+async def due_owner_recovery_readonly_gate(request: Request, call_next):
+    if _DUE_OWNER_RECOVERY_READONLY:
+        path = request.url.path
+        allowed = (
+            path == "/api/health"
+            or re.fullmatch(r"/api/admin/due-capture-owners/due-owner\.[A-Za-z0-9]{10}/failed-terminal", path)
+            or re.fullmatch(r"/api/admin/capture-runs/[1-9][0-9]*/failed-terminal", path)
+        )
+        if request.method != "GET" or not allowed:
+            return JSONResponse(status_code=503, content={"code": "RECOVERY_READONLY", "message": "恢复只读模式仅开放健康检查和失败终态读回"})
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_get_cors_origins(),
@@ -174,6 +192,9 @@ async def on_startup() -> None:
     # MarketHub 绝大多数接口仍是同步路由，需要给共享线程池留出余量，避免探活和文档入口被一起饿死。
     limiter = anyio.to_thread.current_default_thread_limiter()
     limiter.total_tokens = SYNC_ROUTE_THREAD_TOKENS
+    if _DUE_OWNER_RECOVERY_READONLY:
+        logger.warning("due-owner recovery read-only mode enabled; startup reconciliation and background resume are disabled")
+        return
     reader_packages.ensure_reader_packages_ready()
     try:
         result = await anyio.to_thread.run_sync(reconcile_stale_capture_runs)
