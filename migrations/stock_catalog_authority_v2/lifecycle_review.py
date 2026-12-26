@@ -672,8 +672,110 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     return result
 
 
+def _source_row(original: object, partition: str, locator: str) -> object:
+    """Resolve only partition-local, zero-based JSON paths without coercion."""
+    if not isinstance(original, dict):
+        return None
+    if partition == "transfer":
+        return original.get("transfer") if locator == "/transfer" else None
+    match = re.fullmatch(rf"/{re.escape(partition)}/(0|[1-9][0-9]{{0,8}})", locator)
+    rows = original.get(partition)
+    if not match or not isinstance(rows, list) or int(match[1]) >= len(rows):
+        return None
+    return rows[int(match[1])]
+
+
+def _replay_source_index(directory: Path, receipt_pin: str, index_pin: str) -> list[dict]:
+    """Report source-row equality separately from acquisition and cutoff evidence."""
+    index = _read_pinned(directory / f"{index_pin}.evidence", index_pin, direct_local=True)
+    checks = []
+    for partition, binding in index["bindings"].items():
+        by_pin = {}
+        for number, item in enumerate(binding["rows"]):
+            for ref in item["refs"]:
+                by_pin.setdefault(ref["sha256"], []).append((number, item["row_sha256"], ref["locator"]))
+        matched = set()
+        unresolved = []
+        for pin, pointers in by_pin.items():
+            try:
+                raw = _read_pinned(directory / f"{pin}.raw", pin, direct_local=True)
+            except EvidenceError:
+                # The structural pass has already verified the raw bytes. Binary
+                # originals have no JSON paths and require a source-specific reader.
+                raw = None
+            for number, expected, locator in pointers:
+                row = _source_row(raw, partition, locator)
+                if isinstance(row, dict) and _canonical_sha256(row) == expected:
+                    matched.add(number)
+                else:
+                    unresolved.append({"row": number, "sha256": pin, "locator": locator})
+        checks.append({
+            "receipt_sha256": receipt_pin, "partition": partition,
+            "rows": len(binding["rows"]), "matched_rows": len(matched),
+            "unresolved_references": unresolved, "coverage_originals": binding["coverage"],
+        })
+    return checks
+
+
+def _capture_inventory(directory: Path, target: date) -> dict:
+    """The acquisition job pins its inventory outside the candidate manifest."""
+    value = os.environ.get("MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256")
+    if not value:
+        return {}
+    pin = _digest(value, "acquisition inventory")
+    inventory = _members(_read_pinned(directory / f"{pin}.inventory", pin, direct_local=True), {
+        "format", "scope", "target_trade_date", "captures",
+    }, "acquisition inventory")
+    if (inventory["format"] != "markethub-dated-catalog-captures-v1"
+            or inventory["scope"] != SCOPE or inventory["target_trade_date"] != target.isoformat()):
+        raise EvidenceError("acquisition inventory scope or date differs")
+    captures = inventory["captures"]
+    if not isinstance(captures, dict):
+        raise EvidenceError("invalid acquisition inventory")
+    for raw_pin, source in captures.items():
+        _digest(raw_pin, "acquisition original")
+        _text(source, "acquisition source")
+    return captures
+
+
+def _coverage_gap(directory: Path, check: dict, captures: dict) -> str | None:
+    """Require one complete dated source export, including explicit empty arrays."""
+    partition = check["partition"]
+    originals = check["coverage_originals"]
+    if len(originals) != 1 or originals[0] not in captures:
+        return "missing independently pinned acquisition export"
+    pin = originals[0]
+    receipt_pin = check["receipt_sha256"]
+    receipt = _read_pinned(directory / f"{receipt_pin}.json", receipt_pin, direct_local=True)
+    if captures[pin] != receipt["source"]:
+        return "acquisition source differs"
+    raw = _read_pinned(directory / f"{pin}.raw", pin, direct_local=True)
+    payload = _receipt_payload(receipt)
+    if partition in STATUSES:
+        parts = payload.pop("partitions")
+        if not parts["L"]["rows"]:
+            return "empty listed population"
+        expected = {key: parts[key]["rows"] for key in STATUSES}
+    elif partition == "events":
+        expected = {"events": payload.pop("events")}
+    else:
+        expected = {"transfer": payload}
+    if partition != "transfer":
+        expected["metadata"] = payload
+    expected["format"] = "markethub-dated-source-export-v1"
+    if _canonical_sha256(raw) != _canonical_sha256(expected):
+        return "source export metadata, cutoff or complete population differs"
+    index_pin = receipt["source_evidence_sha256"]
+    index = _read_pinned(directory / f"{index_pin}.evidence", index_pin, direct_local=True)
+    for number, item in enumerate(index["bindings"][partition]["rows"]):
+        locator = "/transfer" if partition == "transfer" else f"/{partition}/{number}"
+        if {"sha256": pin, "locator": locator} not in item["refs"]:
+            return "row is not bound to its position in the acquisition export"
+    return None
+
+
 def _automated_report(target: date, manifest_pin: str, manifest: dict, directory: Path) -> dict:
-    """Run reproducible structural checks without entering any approval or publication path."""
+    """Reconcile the catalog and replay indexed source rows without human attestations."""
     market_inputs = manifest["markets"]
     if not isinstance(market_inputs, dict) or market_inputs.keys() - set(MARKETS):
         raise EvidenceError("automated manifest contains an unsupported market")
@@ -712,14 +814,36 @@ def _automated_report(target: date, manifest_pin: str, manifest: dict, directory
                 blockers.append({"reason": "catalog codes conflict between markets", "codes": duplicates})
     structural_decision = "no-go" if blockers else "automated-evidence-verified"
     admission_blockers = [*blockers]
-    if not blockers:
+    captures = _capture_inventory(directory, target)
+    checks = []
+    for receipt_pin, index_pin in sorted(source_indexes.items()):
+        for check in _replay_source_index(directory, receipt_pin, index_pin):
+            checks.append(check)
+            scope = {"receipt_sha256": receipt_pin, "partition": check["partition"]}
+            if check["unresolved_references"]:
+                admission_blockers.append({
+                    **scope, "stage": "locator",
+                    "reason": f"{check['partition']} has {len(check['unresolved_references'])} unresolved source references",
+                })
+            gap = _coverage_gap(directory, check, captures)
+            check["coverage_verified"] = gap is None
+            if gap:
+                admission_blockers.append({
+                    **scope, "stage": "coverage", "reason": f"{check['partition']}: {gap}",
+                })
+    used = {pin for check in checks for pin in check["coverage_originals"]}
+    if captures.keys() - used:
         admission_blockers.append({
-            "reason": "source authority semantics are not verified by the current evidence format",
+            "stage": "coverage", "reason": "acquisition inventory contains unreviewed exports",
+            "unused": sorted(captures.keys() - used),
         })
+    decision = "no-go" if admission_blockers else "evidence-verified"
     result = {
-        "decision": "no-go" if admission_blockers else structural_decision,
+        "decision": decision,
+        "capture_inventory_sha256": os.environ.get("MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256"),
         "structural_decision": structural_decision,
-        "review_mode": "automated-structural",
+        "review_mode": "automated-structural" if admission_blockers else "automated",
+        "source_row_checks": checks,
         "target_trade_date": target.isoformat(),
         "evidence_manifest_sha256": manifest_pin,
         "approval_sha256": manifest_pin,
@@ -727,8 +851,8 @@ def _automated_report(target: date, manifest_pin: str, manifest: dict, directory
         "markets": market_reports,
         "blockers": blockers,
         "production_admission": False,
-        "source_authority_semantics_verified": False,
-        "admission_decision": "no-go",
+        "source_authority_semantics_verified": not admission_blockers,
+        "admission_decision": decision,
         "admission_blockers": admission_blockers,
     }
     if not blockers:

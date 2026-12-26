@@ -1,10 +1,16 @@
 # 替代目录证据离线复核
 
-当前仅复核上海（`SHSE`）和深圳（`SZSE`）的普通 A 股。`markets` 必须且只能包含这两个市场，各自都须提供 `L/P/D` 三个分片。旧三市审批和回执保留归档。新流程由程序自动复核，不要求独立人工审核人。自动复核会验证结构、哈希、日期、代码范围、生命周期和原件逐行绑定。当前校验器尚未重放历史 locator 指向的源行，结构通过不代表历史来源事实已验证。
+当前仅复核上海（`SHSE`）和深圳（`SZSE`）的普通 A 股。`markets` 必须且只能包含这两个市场，各自都须提供 `L/P/D` 三个分片。旧三市审批和回执保留归档。新流程由程序自动复核，不要求独立人工审核人。自动复核会验证结构、哈希、日期、代码范围、生命周期和原件逐行绑定。程序逐项报告原件中的行内容与归一结果是否一致。
 
 既有审批材料仍可用于兼容历史流程。自动证据清单由程序直接运行结构、哈希、日期、代码范围、生命周期和原件绑定检查。程序不会把清单中的声明当作检查结论，也不会单凭来源字段证明来源真实权威。
 
-自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。结构检查结果写入 `structural_decision`，可输出 `automated-evidence-verified`，并附成员清单、摘要和机器检查结果。总体验收在来源语义未验证时输出 `decision=no-go`、`admission_decision=no-go` 和 `admission_blockers`。历史来源 locator 尚未接入机器重放，因此该项仍未通过。当前 `production_admission=false`，发布入口会以具体 blocker 拒绝数据库切换。
+自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。结构检查结果写入 `structural_decision`，可输出 `automated-evidence-verified`，并附成员清单、摘要和机器检查结果。总体验收会保留未完成的来源覆盖和定位条目，在 `admission_decision` 与 `admission_blockers` 中说明具体缺项。查看 `source_row_checks` 可按回执和分区定位未解析的引用。原件 JSON 数组使用从零开始的 `/L/0`、`/P/0`、`/D/0`、`/events/0`，转板对象使用 `/transfer`。程序对定位到的完整对象重算摘要。采集任务在候选生成前保存原始导出文件 <sha256>.raw，另存 <sha256>.inventory。清单的 format 为 markethub-dated-catalog-captures-v1，包含 scope、target_trade_date 和 captures（原件 SHA-256 到来源名的映射）。由采集作业通过 MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256 传递清单摘要。摘要只能证明与该批采集内容一致，来源可信度取决于采集端。禁止从候选反向生成清单。
+
+同日双市场快照可先运行下列命令自动生成索引、回执和清单。每份 markethub-dated-source-export-v1 原件包含 metadata（快照回执去掉 partitions 和 source_evidence_sha256）和完整 L、P、D 数组。事件导出使用 metadata 和 events，转板使用 transfer，涉及事件或转板的批次使用下方通用复核入口。空数组须由采集原件明确给出，L 不可为空。原件缺失、错源、漏行、日期不符或有未使用导出均不能通过。
+
+```text
+python migrations/stock_catalog_authority_v2/import_snapshots.py --target-trade-date YYYY-MM-DD --evidence-root EVIDENCE_DIRECTORY
+```
 
 ```text
 python migrations/stock_catalog_authority_v2/lifecycle_review.py \
@@ -13,7 +19,7 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py \
   --evidence-root EVIDENCE_DIRECTORY
 ```
 
-输出 `structural_decision=automated-evidence-verified` 表示机器可检查的证据结构和绑定通过；若来源语义尚未机器验证，总体 `decision` 仍为 `no-go` 并给出具体 blocker。入口无需数据库权限或源站凭据。
+结构通过时输出 `structural_decision=automated-evidence-verified`。逐行、时点和采集清单核对也通过才返回 `decision=evidence-verified`，否则返回 `no-go` 和具体缺项。离线程序始终 `production_admission=false`，不写数据库。发布程序需使用相同采集清单重新验证，并检查发布包、成员、交易日历及数据库状态。
 
 ```text
 python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-date YYYY-MM-DD --approval APPROVAL.json --approval-sha256 APPROVED_DIGEST --evidence-root EVIDENCE_DIRECTORY
@@ -53,7 +59,7 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 | `originals` | 原件摘要到其正整数字节数的映射。每份原件在同目录以 `<sha256>.raw` 保存，按实际读取的字节核对。 |
 | `bindings` | 快照按 `L`、`P`、`D` 分列。事件段使用 `events`，转板使用 `transfer`。每项的 `coverage` 列出证实完整性或显式空集的原件摘要，`rows` 按归一回执顺序逐行列出 `row_sha256` 和 `refs`。每条 `refs` 含原件 `sha256` 及可复查的 `locator`，例如页码和行号。转板的单行是去掉来源摘要后的整份转板回执。 |
 
-规范 JSON 使用 ASCII 转义、排序对象键和紧凑分隔符 `(",", ":")`，保留数组顺序。自动复核检查交易所、日期、格式、哈希、覆盖范围和逐行摘要绑定。当前原件索引的 locator 仍是非结构化文字，程序尚不能从历史原件字段重放证券事实，因此该路径不会批准目录发布。现行沪深目录的分页抓取清单和单页应答不能代替目标历史日证据。零行的 P 和事件段仍须有原件支持覆盖结论。
+规范 JSON 使用 ASCII 转义、排序对象键和紧凑分隔符 `(",", ":")`，保留数组顺序。自动复核检查交易所、日期、格式、哈希、覆盖范围和逐行摘要绑定。程序按分区重放 JSON 路径并核对整行摘要。自由文本定位和未支持的文件格式会列入 unresolved_references。现行沪深目录的分页抓取清单和单页应答不能代替目标历史日证据。零行的 P 和事件段仍须有原件支持覆盖结论。
 
 复核结果的 `source_provenance` 记录已核验的归一回执、原件索引和汇总摘要。原生定日预检输出同一份 `catalog_source_provenance_sha256`。正式恢复还验证已审核的生命周期复核器字节，并把该证明摘要与实际写入的行情和目录复核绑定。正式日线发布与金融资格从该绑定读回。
 
@@ -87,7 +93,7 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
     -DatedCatalogOrdinaryFactsReview FACT_REVIEW.json
 ```
 
-预检对照当前三仓生成的归档清单，并用归档中固定的 V2 校验器联合核对沪深证据、已安装回放回执和独立确认的普通股事实回执。普通股事实回执须事先按原始行情文件生成，本命令校验其绑定和定日范围。成功后输出一行 `markethub-dated-stock-catalog-release-review-v1` JSON，含三个 Git 提交、各材料摘要、沪深 `L/P/D` 计数、普通股事实计数及 `production_admission=false`。此模式无需远端参数，在任何传输、远端查询或数据库操作前完成。
+预检对照当前三仓生成的归档清单，并用归档中固定的 V2 校验器联合核对沪深证据、已安装回放回执和程序核验的普通股事实回执。普通股事实回执须事先按原始行情文件生成，本命令校验其绑定和定日范围。成功后输出一行 `markethub-dated-stock-catalog-release-review-v1` JSON，含三个 Git 提交、各材料摘要、沪深 `L/P/D` 计数、普通股事实计数及 `production_admission=false`。此模式无需远端参数，在任何传输、远端查询或数据库操作前完成。
 
 ### 隔离库接收复演
 
@@ -99,7 +105,7 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 离线核对包含定日复演模块的发布审批时，在发布复核命令中加 `--review-dated-rehearsal`。该选项验证全部定日复演成员摘要，不连接数据库，也不写入回执，不能与 `--record-rehearsal` 或 `--stage-dated-rehearsal` 同用。
 
-在已有 MarketHub 目录表的本机隔离库中，可同时传 `--record-rehearsal --stage-dated-rehearsal`。独立发布审批的 `member_sha256` 另外固定同一候选归档内的 `MarketHub/migrations/stock_catalog_authority_v2/dated_rehearsal.sql` 和 `MarketHub/services/markethub_api/src/services/stock_catalog_publication.py`。按原路径提取 `dated_rehearsal.sql`。候选和市场覆盖校验通过后，事务同时保存复演回执和既有目录版本表、明细表中的定日 `mhc-v2-…` 版本。`readmodel.stock_catalog_dated_rehearsal` 关联回执摘要和版本。来源记录为 `exchange_catalog_v2`，同步时间取沪深各自最后一份覆盖证据中较晚的观察时间，`fresh_through` 记录目标日。板块、行业及地区在来源没有供应时留空，现发行人日期等证据继续保存在回执名册。
+在已有 MarketHub 目录表的本机隔离库中，可同时传 `--record-rehearsal --stage-dated-rehearsal`。自动发布复核的 `member_sha256` 另外固定同一候选归档内的 `MarketHub/migrations/stock_catalog_authority_v2/dated_rehearsal.sql` 和 `MarketHub/services/markethub_api/src/services/stock_catalog_publication.py`。按原路径提取 `dated_rehearsal.sql`。候选和市场覆盖校验通过后，事务同时保存复演回执和既有目录版本表、明细表中的定日 `mhc-v2-…` 版本。`readmodel.stock_catalog_dated_rehearsal` 关联回执摘要和版本。来源记录为 `exchange_catalog_v2`，同步时间取沪深各自最后一份覆盖证据中较晚的观察时间，`fresh_through` 记录目标日。板块、行业及地区在来源没有供应时留空，现发行人日期等证据继续保存在回执名册。
 
 返回 `rehearsal.dated_catalog` 的日期、版本、行数和写入状态。内部目录读函数可用该版本读回 `L/P/D`，默认视图按该版本状态过滤已退出上市的证券。事务核验版本来源、实时映射约束及定日数据的不可变触发器。相同审批与数据重试逐项核对已保存内容。复演不会产生公共 API 的当前版本或可用数据版本映射，`production_admission` 为 `false`。
 
@@ -109,9 +115,9 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 ### 2026-11-19 正式恢复的复权基准
 
-在该目标日使用 `recover.py --adjustment-basis-approval` 和 `--adjustment-basis-approval-sha256` 复核正式因子来源。正式写入还须由独立审核方从批准归档运行上面的 V2 联合复核，同时传入 `--review-formal-dated-recovery` 和 `--ordinary-facts-review`。发布审批还需固定归档中的 `MarketHub/migrations/stock_daily_dated_recovery_20261205/adjustment_basis.py`，以及定日复演和普通股事实所需的其它成员。
+在该目标日使用 `recover.py --adjustment-basis-approval` 和 `--adjustment-basis-approval-sha256` 复核正式因子来源。正式写入前，程序从已核验归档运行上面的 V2 联合复核，同时传入 `--review-formal-dated-recovery` 和 `--ordinary-facts-review`。发布审批还需固定归档中的 `MarketHub/migrations/stock_daily_dated_recovery_20261205/adjustment_basis.py`，以及定日复演和普通股事实所需的其它成员。
 
-审核方交付 V2 命令的完整 JSON 输出，并另行提供该文件的 SHA-256。给 `recover.py` 传入 `--catalog-release-review` 和 `--catalog-release-review-sha256`。可先执行只读核验。执行写入时，当日事实、覆盖回执、复权基准及这次目录和发行复核的摘要在同一事务中提交。目标日的本机 `*_rehearsal` 数据库可继续使用留存材料演练；传入正式输入时执行相同的摘要和逐键核对。
+保存 V2 命令的完整 JSON 输出并计算该文件的 SHA-256。给 `recover.py` 传入 `--catalog-release-review` 和 `--catalog-release-review-sha256`。可先执行只读核验。执行写入时，当日事实、覆盖回执、复权基准及这次目录和发行复核的摘要在同一事务中提交。目标日的本机 `*_rehearsal` 数据库可继续使用留存材料演练；传入正式输入时执行相同的摘要和逐键核对。
 
 审批 JSON 使用 `format=markethub-dated-adjustment-basis-approval-v2` 和 `review_mode=automated`，并记录 `target_trade_date=2026-11-19`、`fact_rehearsal_sha256`、`basis`、`raw_objects` 和 `sessions`。`basis` 填写 `id`、`provider`、`release`、`orientation=raw_price_multiplier`、`anchor` 和 `definition_sha256`。程序对照来源原件和归一明细，检查绝对锚点、同一来源版本、证券覆盖、缺交易键及每个因子的归一值。历史 v1 回执仍可读取。
 
@@ -159,3 +165,10 @@ python -IB migrations/stock_catalog_authority_v2/publish_live.py \
 成功回执给出 `mhc-live-v2-…` 版本、`data_version`、两市日历审批摘要和 `calendar_checked_through`。目录明细、名称历史快照、审批记录、公共版本映射及当前指针同一事务生效。安装后的数据库约束只让已准入的实时 V2 或既有 V1 成为公共目录。使用 `/api/stocks/catalog` 和返回的 `data_version` 固定分页，默认包含 `L/P`，可显式查询 `D`。当前版本再次收到同一审批时读回原验收结果。演练回执记录 `production_admission=false`。
 
 正式切换使用 `mode=production` 的自动校验清单。在获准的服务器本机用 `MARKETHUB_CATALOG_V2_LIVE_DSN` 提供批准库的连接配置，并显式传入 `--apply-production`。连接仅接受本机套接字或数字回环地址，校验会话中的库名。定日复演版和演练审批不可用于正式切换。
+
+
+## 历史候选的摘牌日期检查
+
+使用 Python 3.11 或更高版本运行 `review_retrospective.py`。PDF 解析使用 PyMuPDF（本次验证版本 1.27.2.3），缺少该包时对应记录会标明原因。HTML 使用标准库读取。命令参数为 `--manifest`、`--manifest-sha256`、`--target-trade-date` 和 `--evidence-root`。
+
+v4 定位表中每组 D 的第一条引用是摘牌材料。程序读取固定摘要的原件，按页码或正文检索证券身份及摘牌生效日，输出 `delisting_notice_checks` 和 `delisting_notice_counts`。结果区分代码、公告表头、简称、年鉴和大事记匹配。文字匹配只用于候选交叉核对。无法匹配的记录保留来源和原因，最后交易日不代替摘牌日。停牌与暂停上市分开统计。

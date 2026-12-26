@@ -18,6 +18,7 @@ import zlib
 from collections import Counter
 from datetime import date
 from hashlib import file_digest
+from html.parser import HTMLParser
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -56,6 +57,146 @@ def table(root, ref, header):
 
 def name_key(text):
     return "".join(unicodedata.normalize("NFKC", text).split())
+
+
+class _Body(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.hidden = set()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "template"}:
+            self.hidden.add(tag)
+
+    def handle_endtag(self, tag):
+        self.hidden.discard(tag)
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def _notice_text(payload, locator):
+    if payload.startswith(b"%PDF"):
+        match = re.search(
+            r"PDF (?:p\. *|page |第)([0-9]+)(?:-([0-9]+))?(?:页|\s|$)", locator
+        )
+        if not match:
+            return [], "unsupported PDF locator"
+        try:
+            import pymupdf
+        except ImportError:
+            return [], "PyMuPDF unavailable"
+        first, last = int(match[1]), int(match[2] or match[1])
+        try:
+            with pymupdf.open(stream=payload, filetype="pdf") as doc:
+                if not 1 <= first <= last <= doc.page_count or last - first > 2:
+                    return [], "invalid PDF page range"
+                pages = [(n, doc[n - 1].get_text()) for n in range(first, last + 1)]
+                if first > 1 and first <= 3:
+                    pages.append((1, doc[0].get_text()))
+                return pages, None
+        except (RuntimeError, ValueError, pymupdf.FileDataError):
+            return [], "unreadable PDF"
+    if "HTML" not in locator and not locator.startswith("page text /"):
+        return [], "unsupported notice locator"
+    for codec in ("utf-8-sig", "gb18030"):
+        try:
+            html = payload.decode(codec)
+        except UnicodeError:
+            continue
+        parser = _Body()
+        parser.feed(html)
+        parser.close()
+        return [(None, "".join(parser.parts))], None
+    return [], "unknown notice encoding"
+
+
+def _compact(value):
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).replace(
+        "終止", "终止"
+    )
+
+
+def _delisting_match(text, locator, code, name, end, header=""):
+    text, locator = map(_compact, (text, locator))
+    day = date.fromisoformat(end)
+    stamp = (
+        rf"(?<!\d){day.year}(?:年|[-./])0?{day.month}(?:月|[-./])0?{day.day}(?!\d)日?"
+    )
+    label = _compact(name)
+    if set(re.findall(r"(?<!\d)\d{6}(?!\d)", locator)) - {code}:
+        return None
+    if not re.search(stamp, locator):
+        # Exchange annual chronicles omit the year within individual entries.
+        if not text.startswith(f"{day.year}年深圳证券交易所大事记"):
+            return None
+        short = rf"(?<![0-9年]){day.month}月{day.day}日"
+        for entry in text.split("▲"):
+            if (
+                len(label) >= 3
+                and label in entry
+                and label in locator
+                and re.search(short, locator)
+                and re.search(
+                    re.escape(label) + r"(?:股票)?自" + short + "起终止上市", entry
+                )
+                and entry.count("终止上市的决定") == 1
+            ):
+                return "chronicle-name"
+        return None
+    identity = rf"(?<!\d){code}(?!\d)"
+    # Yearbooks join cells during extraction. The first date is the
+    # announcement, the second is the effective date.
+    table = text.partition(f"{day.year}年终止上市的公司")[2]
+    if table and code in locator:
+        effective = rf"{day.year}-0?{day.month}-0?{day.day}(?!\d{{1,5}}(?!\d))"
+        row = code + re.escape(label) + r"\d{4}-\d{1,2}-\d{1,2}" + effective
+        if re.search(row, table) and end in locator:
+            return "table-code-date"
+    action = r"(?:摘牌|终止(?:其股票在本所|在上海证券交易所挂牌|在上海证券交易所)?上市)"
+    clause = rf"(?:{stamp}(?:起|被|于|在|对|公司|其|股票|上海证券交易所|予以|於|深交所){{0,8}}{action}|(?:摘牌日期?|终止上市日期)[:为自]*{stamp})"
+    for match in re.finditer(clause, text):
+        context = text[max(0, match.start() - 160) : match.end() + 60]
+        if re.search(
+            r"预计|拟于|可能|暂缓|取消|推迟|延期|决定日期|决定日|不予",
+            text[max(0, match.start() - 12) : match.end()],
+        ):
+            continue
+        nearby = set(re.findall(r"(?<!\d)\d{6}(?!\d)", context))
+        if nearby - {code}:
+            continue
+        if re.search(identity, context):
+            return "nearby-code"
+        if len(label) >= 3 and label in context and label in locator:
+            return "nearby-name"
+        for heading in (text[:600], _compact(header)[:600]):
+            identifiers = re.findall(
+                r"(?:证券代码|股票代码|證券代碼)[:]?([0-9]{6})(?!\d)", heading
+            )
+            if set(identifiers) == {code} and not re.search(
+                r"(?:证券代码|股票代码|證券代碼)[:]?" + rf"(?!{code})\d{{6}}", text
+            ):
+                return "notice-header"
+    return None
+
+
+def _review_delisting(root, group, code, name, end):
+    # The first binding is the termination notice. Listing corroboration and
+    # last-trade references must never substitute for the effective date.
+    symbol, _, locator, pin, relative = group[0]
+    result = {"symbol": symbol, "sha256": pin, "locator": locator}
+    path = local(root, relative)
+    pages, error = _notice_text(
+        lifecycle._pinned_bytes(path, pin, expected_size=path.stat().st_size), locator
+    )
+    header = pages.pop()[1] if pages and pages[0][0] != 1 and pages[-1][0] == 1 else ""
+    for page, text in pages:
+        method = _delisting_match(text, locator, code, name, end, header)
+        if method:
+            return dict(result, match=method, page=page)
+    return dict(result, gap=error or "issuer and effective date not resolved together")
 
 
 def review(root: Path, manifest: dict, target: date) -> dict:
@@ -160,6 +301,7 @@ def review(root: Path, manifest: dict, target: date) -> dict:
 
     members, differences, ranges = [], [], []
     listed, halted, codes = set(), set(), set()
+    delistings = []
     cursor = 2
     for market, symbol, status, name, start, end, _, trading, first, last in candidates:
         require(
@@ -206,6 +348,7 @@ def review(root: Path, manifest: dict, target: date) -> dict:
                 <= target.isoformat(),
                 f"invalid termination: {symbol}",
             )
+            delistings.append(_review_delisting(archive_root, group, code, name, end))
             continue
         require(
             not end and trading in ("停牌", "有成交"),
@@ -281,6 +424,10 @@ def review(root: Path, manifest: dict, target: date) -> dict:
         "counts": Counter(f"{r['market']}_{r['status']}" for r in members),
         "trading_keys": len(traded),
         "name_differences": differences,
+        "delisting_notice_checks": delistings,
+        "delisting_notice_counts": Counter(
+            r.get("match", "unresolved") for r in delistings
+        ),
         "references": len(refs),
         "original_files": len(originals),
         "source_tables": manifest,
