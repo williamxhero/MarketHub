@@ -181,7 +181,10 @@ SELECT NOT EXISTS (SELECT 1 FROM admin_adj_factor_warmup_tasks WHERE status IN (
 def terminal_reads(base: str, owner: str) -> dict:
     status, owner_row = json_get(base, f"/api/admin/due-capture-owners/{owner}/failed-terminal")
     require(status == 200 and isinstance(owner_row, dict), "owner failed-terminal route did not return 200 JSON")
-    require(owner_row.get("due_capture_owner") == owner and owner_row.get("status") == "failed", "owner terminal mismatch")
+    detail = owner_row.get("detail_json")
+    require(isinstance(detail, dict) and detail.get("due_capture_owner") == owner
+            and detail.get("mode") == "scheduled" and owner_row.get("capability_id") == "concepts.quotes.daily"
+            and owner_row.get("status") == "failed", "owner terminal mismatch")
     run_id = owner_row.get("id")
     planned = owner_row.get("planned_time")
     require(isinstance(run_id, int) and isinstance(planned, str), "owner terminal identity missing")
