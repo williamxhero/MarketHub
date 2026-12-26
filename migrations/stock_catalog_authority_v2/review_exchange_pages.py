@@ -9,6 +9,7 @@ from html import unescape
 from pathlib import Path
 
 import lifecycle_review as lr
+import review_retrospective as retrospective
 from review_retrospective import local, require
 
 
@@ -85,7 +86,108 @@ def normalize(raw, market, status, source, number, target, excluded):
     return row
 
 
-def review(directory, pin, target):
+def compare_membership(prior, rows, target):
+    """Report differences without inferring an effective date from page ordering."""
+    start = lr._day(prior["target_trade_date"], "prior date")
+    require(start < target, "comparison requires an earlier trade date")
+    previous = {(r["market"], r["code"]): r for r in prior["membership"]}
+    current = {(r["market"], r["code"]): r for r in rows}
+    require(
+        len(previous) == len(prior["membership"]) and len(current) == len(rows),
+        "duplicate comparison key",
+    )
+    notices = {n["symbol"]: n for n in prior["delisting_notice_checks"]}
+    changes, conflicts, gaps, name_hints = [], [], [], []
+    counts = Counter()
+    for key in sorted(previous.keys() | current.keys()):
+        old, new = previous.get(key), current.get(key)
+        market, code = key
+        symbol = code + (".SH" if market == "SHSE" else ".SZ")
+        if new is None:
+            gaps.append({"symbol": symbol, "reason": "missing from later pages"})
+            continue
+        if old is None:
+            if new["listed_date"] > start.isoformat() and new["status"] == "L":
+                changes.append(
+                    {
+                        "symbol": symbol,
+                        "event": "listing",
+                        "page_date": new["listed_date"],
+                    }
+                )
+            else:
+                gaps.append({"symbol": symbol, "reason": "unexplained addition"})
+            continue
+        if old["listed_date"] != new["listed_date"]:
+            gaps.append(
+                {
+                    "symbol": symbol,
+                    "reason": "listing date differs",
+                    "prior": old["listed_date"],
+                    "page": new["listed_date"],
+                }
+            )
+            continue
+        if (
+            old["status"] == "L"
+            and new["status"] == "D"
+            and new["delisted_date"] > start.isoformat()
+        ):
+            changes.append(
+                {
+                    "symbol": symbol,
+                    "event": "delisting",
+                    "page_date": new["delisted_date"],
+                    "prior_name": old["name"],
+                }
+            )
+            continue
+        if old["status"] != new["status"]:
+            gaps.append(
+                {"symbol": symbol, "reason": "inconsistent status or event date"}
+            )
+            continue
+        if old["status"] == "D":
+            notice = notices.get(symbol)
+            if not notice or not notice.get("match") or "gap" in notice:
+                gaps.append(
+                    {"symbol": symbol, "reason": "termination evidence unresolved"}
+                )
+                continue
+            if old["delisted_date"] != new["delisted_date"]:
+                conflicts.append(
+                    {
+                        "symbol": symbol,
+                        "notice_date": old["delisted_date"],
+                        "page_date": new["delisted_date"],
+                        "notice": notice,
+                    }
+                )
+                continue
+            if new["name"] is None:
+                name_hints.append(
+                    {
+                        "symbol": symbol,
+                        "prior_name": old["name"],
+                        "notice": notice,
+                        "delisted_date": old["delisted_date"],
+                    }
+                )
+        counts[market + "_" + old["status"]] += 1
+    return {
+        "prior_trade_date": start.isoformat(),
+        "prior_membership_sha256": prior["membership_sha256"],
+        "same_status_and_dates": counts,
+        "changes": changes,
+        "date_conflicts": conflicts,
+        "unresolved": gaps,
+        "historical_name_candidates": name_hints,
+        "prior_trading_keys": prior["trading_keys"],
+        "prior_halts": prior["unpriced_listed_securities"],
+    }
+
+
+def review(directory, pin, target, *, prior=None):
     directory = directory.resolve(strict=True)
     manifest = lr._read_pinned(local(directory, "manifest.json"), pin)
     require(
@@ -157,7 +259,7 @@ def review(directory, pin, target):
         )
         missing.extend(gaps)
         counts[filename] = len(rows)
-    return {
+    report = {
         "decision": "candidate-pages-verified",
         "target_trade_date": target.isoformat(),
         "manifest_sha256": pin,
@@ -176,15 +278,44 @@ def review(directory, pin, target):
         ],
     }
 
+    if prior is not None:
+        report["comparison"] = compare_membership(
+            prior, [r for part in expected.values() for r in part], target
+        )
+    return report
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--target-trade-date", required=True, type=date.fromisoformat)
+    parser.add_argument("--prior-manifest", type=Path)
+    parser.add_argument("--prior-manifest-sha256")
+    parser.add_argument("--prior-root", type=Path)
     args = parser.parse_args()
     try:
-        result = review(args.candidate, args.manifest_sha256, args.target_trade_date)
+        prior = None
+        options = (args.prior_manifest, args.prior_manifest_sha256, args.prior_root)
+        if any(x is not None for x in options):
+            require(
+                all(options),
+                "prior comparison requires manifest, digest and evidence root",
+            )
+            manifest = lr._read_pinned(
+                args.prior_manifest,
+                lr._digest(args.prior_manifest_sha256, "prior manifest"),
+            )
+            prior = retrospective.review(
+                args.prior_root,
+                manifest,
+                lr._day(manifest["target_trade_date"], "prior date"),
+            )
+        result = review(
+            args.candidate, args.manifest_sha256, args.target_trade_date, prior=prior
+        )
+        if prior is not None:
+            result["comparison"]["prior_manifest_sha256"] = args.prior_manifest_sha256
     except (
         ValueError,
         KeyError,
@@ -192,6 +323,11 @@ if __name__ == "__main__":
         OSError,
         IndexError,
         AttributeError,
+        retrospective.BadZipFile,
+        retrospective.csv.Error,
+        retrospective.zlib.error,
+        EOFError,
+        RuntimeError,
     ) as exc:
         print(
             json.dumps(
