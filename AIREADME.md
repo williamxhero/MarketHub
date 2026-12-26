@@ -69,11 +69,11 @@ POST http://<MARKETHUB_HOST>:<MARKETHUB_PORT>/api/admin/capture/run-due-async
 
 ### 2026-11-19 沪深普通股金融补数
 
-已安装的 `run_stock_market_indicators_after_money_flow_backfill.sh` 用同一个批次导入目标日的资金流和市场指标。正式导入要求起止日期均为 `20261119`，并同时提供 `--input-bundle`、`--input-sha256`、`--source-approval`、`--source-approval-sha256` 和 `--source-raw-directory`。独立审核方应将审核文件 SHA-256 与输入交付物分别提供给执行方。目标股池采用 [MarketHub #41 已复核的 5,216 只沪深有价普通股](https://github.com/williamxhero/MarketHub/issues/41#issuecomment-7624290171)，并与已提交的定日行情覆盖回读一致。
+已安装的 `run_stock_market_indicators_after_money_flow_backfill.sh` 用同一个批次导入目标日的资金流和市场指标。正式导入要求起止日期均为 `20261119`，并同时提供 `--input-bundle`、`--input-sha256`、`--source-approval`、`--source-approval-sha256` 和 `--source-raw-directory`。审核清单和输入交付物分别用 SHA-256 固定，程序自动检查两者的一致性，无需独立审核方。目标股池采用 [MarketHub #41 已复核的 5,216 只沪深有价普通股](https://github.com/williamxhero/MarketHub/issues/41#issuecomment-7624290171)，并与已提交的定日行情覆盖回读一致。
 
-审核 JSON 使用 `format=markethub-stock-backfill-source-approval-v2`、`target_trade_date=2026-11-19`、`market_scope=shsz_ordinary_a_v2`、`stock_universe_sha256`、`input_sha256`、`independent_source_review=true`、`reviewed_by` 和 `stages`。阶段键为 `money_flow` 和 `market_indicators`。各阶段保留归一输入中的 `provider` 和 `raw_sha256`，填写 `effective_trade_date`、`source_published_at`、`license_or_entitlement`、`normalization`、`fields`、`raw_objects` 和 `original_index_sha256`。按阶段把原始字段索引存为 `<original_index_sha256>.index.json`。来源发布时间使用带时区的 ISO 时间。Phields 和 Supermind 必须提供发布时间，其他来源未提供时填 `null`。
+审核 JSON 使用 `format=markethub-stock-backfill-source-approval-v3`、`review_mode=automated`、`target_trade_date=2026-11-19`、`market_scope=shsz_ordinary_a_v2`、`stock_universe_sha256`、`input_sha256` 和 `stages`，不需要 `independent_source_review` 或 `reviewed_by`。阶段键为 `money_flow` 和 `market_indicators`。各阶段保留归一输入中的 `provider` 和 `raw_sha256`，填写 `effective_trade_date`、`source_published_at`、`license_or_entitlement`、`normalization`、`fields`、`raw_objects` 和 `original_index_sha256`。按阶段把原始字段索引存为 `<original_index_sha256>.index.json`。来源发布时间使用带时区的 ISO 时间。Phields 和 Supermind 必须提供发布时间，其他来源未提供时填 `null`。
 
-按 `raw_objects` 中每项的 `sha256` 与字节数 `size`，将原件放在证据目录的 `<sha256>.raw`。有多份交付物时一并列出，且清单应包含以 `raw_sha256` 标识的原始数据或交付清单。字段逐项记录 `definition` 与归一后的 `unit`。四项资金流使用 `yuan`，市值使用 `ten_thousand_yuan`，股本使用 `ten_thousand_shares`，换手率和两类股息率使用 `percent`。由独立审核方确认许可、源字段定义、记录完整性和归一规则，入口按指定摘要检验原件与归一文件。
+按 `raw_objects` 中每项的 `sha256` 与字节数 `size`，将原件放在证据目录的 `<sha256>.raw`。有多份交付物时一并列出，且清单应包含以 `raw_sha256` 标识的原始数据或交付清单。字段逐项记录 `definition` 与归一后的 `unit`。四项资金流使用 `yuan`，市值使用 `ten_thousand_yuan`，股本使用 `ten_thousand_shares`，换手率和两类股息率使用 `percent`。程序自动检查来源字段定义、记录完整性、归一规则，以及原件和归一文件的哈希与逐字段数值绑定。来源授权声明按证据记录，程序不把格式或哈希校验描述为法律授权结论。
 
 `--check-input` 仅做只读检查，同时提供审核三项参数可复核完整证据以及当前库的定日行情覆盖。`--inspect` 用原归一文件及摘要回查当前范围批次。旧批准、回执和断点保留供审计，不能作为普通 A 股新批次的批准或续跑依据。
 
