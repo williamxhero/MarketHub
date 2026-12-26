@@ -19,6 +19,8 @@ param(
     [Parameter(ParameterSetName = "Deploy", Position = 12)][ValidateRange(30, 1800)][int]$CaptureDrainTimeoutSeconds = 300,
     [Parameter(ParameterSetName = "Deploy", Position = 13)][ValidateRange(1, 60)][int]$CaptureDrainRetrySeconds = 10,
     [Parameter(ParameterSetName = "Deploy")][switch]$AllowCaptureDrainServiceStop,
+    [Parameter(ParameterSetName = "Deploy")][switch]$DueOwnerRecovery,
+    [Parameter(ParameterSetName = "Deploy")][string]$RecoveryWslDistribution = "",
     [Parameter(ParameterSetName = "Deploy", Position = 14)][string]$StockCatalogAuthorityBundle = "",
     [Parameter(ParameterSetName = "Deploy", Position = 15)][string]$StockCatalogRunKey = "",
     [Parameter(ParameterSetName = "Deploy", Position = 16)][string[]]$StockCatalogKnownDirtyDataVersion = @(),
@@ -46,6 +48,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ($RecoveryWslDistribution -and -not $DueOwnerRecovery) {
+    throw "RecoveryWslDistribution requires explicit -DueOwnerRecovery"
+}
+if ($DueOwnerRecovery) {
+    foreach ($key in @("AllowCaptureDrainServiceStop", "ReusePackageVenvRoot", "PrivilegedMigrationMode",
+            "PrivilegedMigrationEnvPath", "StockCatalogAuthorityBundle", "StockCatalogRunKey",
+            "StockCatalogKnownDirtyDataVersion", "CaptureDrainTimeoutSeconds", "CaptureDrainRetrySeconds")) {
+        if ($PSBoundParameters.ContainsKey($key)) { throw "Recovery does not accept -$key" }
+    }
+}
+
 if (-not [string]::IsNullOrEmpty($StockCatalogAuthorityBundle)) {
     throw "StockCatalogAuthorityBundle is retired. Use independently approved Shanghai/Shenzhen stock catalog V2 evidence."
 }
@@ -62,7 +75,8 @@ function Invoke-NativeCommand {
 function Get-PinnedCommit {
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryPath,
-        [string[]]$GitOptions = @()
+        [string[]]$GitOptions = @(),
+        [string]$PinnedCommit = ""
     )
 
     $status = & git @GitOptions -C $RepositoryPath status --porcelain=v1
@@ -72,6 +86,12 @@ function Get-PinnedCommit {
     $trackedChanges = @($status | Where-Object { $_ -notmatch '^\?\?' })
     if ($trackedChanges.Count -ne 0) {
         throw "部署输入仓库不能有已跟踪的未提交改动: $RepositoryPath"
+    }
+    if ($PinnedCommit) {
+        if ($PinnedCommit -notmatch '^[0-9a-f]{40}$') { throw "Invalid explicit deployment commit: $PinnedCommit" }
+        & git @GitOptions -C $RepositoryPath cat-file -e "$PinnedCommit^{commit}"
+        if ($LASTEXITCODE -ne 0) { throw "Pinned deployment commit is not available locally: $PinnedCommit" }
+        return $PinnedCommit
     }
     $commit = ((& git @GitOptions -C $RepositoryPath rev-parse HEAD) -replace "`0", "").Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') {
@@ -209,6 +229,29 @@ elseif ($PreparedReleaseArchive -or $PreparedReleaseArchiveSha256) {
     $PreparedReleaseArchiveSha256 = $PreparedReleaseArchiveSha256.ToLowerInvariant()
 }
 
+$activeRecoveryPackageCommit = ""
+if ($DueOwnerRecovery) {
+    if ($RemoteRoot -notmatch '^/[A-Za-z0-9._/-]+$') {
+        throw "Recovery requires a canonical application path for active release pin readback"
+    }
+    $activeInputsPath = "$RemoteRoot/current/release-inputs.json"
+    if ($RecoveryWslDistribution) {
+        $activeInputsText = & wsl.exe -d $RecoveryWslDistribution --exec /bin/cat $activeInputsPath
+        if ($LASTEXITCODE -ne 0) { throw "Could not read active WSL release inputs" }
+    }
+    else {
+        $activeInputsCommand = "cat -- '$activeInputsPath'"
+        $activeInputsText = & ssh $HostName $activeInputsCommand
+        if ($LASTEXITCODE -ne 0) { throw "Could not read active remote release inputs" }
+    }
+    try { $activeInputs = ($activeInputsText -join "`n") | ConvertFrom-Json }
+    catch { throw "Active release inputs are not valid JSON" }
+    $activeRecoveryPackageCommit = [string]$activeInputs.quote_mux_packages_commit
+    if ($activeRecoveryPackageCommit -notmatch '^[0-9a-f]{40}$') {
+        throw "Active release does not contain a valid QuoteMux_Packages pin"
+    }
+}
+
 $releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')_$([guid]::NewGuid().ToString('N'))"
 $temporaryRoot = [System.IO.Path]::GetTempPath()
 if ($isDatedReview) {
@@ -218,14 +261,18 @@ elseif ($preparedArchivePath) {
     $temporaryRoot = Split-Path -LiteralPath $preparedArchivePath
 }
 $gitReviewOptions = @()
-if ($isDatedReview) {
+if ($isDatedReview -or $DueOwnerRecovery) {
     # Use actual local commit objects. Git otherwise accepts replacement refs and
     # can fetch missing promisor objects even during a read-only archive operation.
     $gitReviewOptions = @("--no-lazy-fetch", "--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false")
 }
 $marketHubCommit = Get-PinnedCommit $marketHubRoot -GitOptions $gitReviewOptions
 $quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot -GitOptions $gitReviewOptions
-$quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot -GitOptions $gitReviewOptions
+$quoteMuxPackagesCommit = if ($activeRecoveryPackageCommit) {
+    Get-PinnedCommit $quoteMuxPackagesRoot -GitOptions $gitReviewOptions -PinnedCommit $activeRecoveryPackageCommit
+} else {
+    Get-PinnedCommit $quoteMuxPackagesRoot -GitOptions $gitReviewOptions
+}
 $stagingRoot = Join-Path $temporaryRoot "$releaseName-source-$([guid]::NewGuid().ToString('N'))"
 $stagingRoot = (New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop).FullName
 $archiveSnapshotPath = ""
@@ -242,6 +289,11 @@ try {
         @{ Path = $quoteMuxPackagesRoot; Commit = $quoteMuxPackagesCommit; Name = "QuoteMux_Packages" }
     )) {
         $sourceArchive = Join-Path $stagingRoot ("$($source.Name).tar")
+        if ($DueOwnerRecovery) {
+            $links = & git @gitReviewOptions -C $source.Path ls-tree -r $source.Commit |
+                Where-Object { $_ -match '^(120000|160000) ' }
+            if ($LASTEXITCODE -ne 0 -or $links) { throw "Recovery requires link-free Git trees: $($source.Name)" }
+        }
         Invoke-NativeCommand -FilePath "git" -Arguments ($gitReviewOptions + @(
             "-C", $source.Path, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar",
             "--prefix=$($source.Name)/", "--output=$sourceArchive", $source.Commit
@@ -292,6 +344,32 @@ try {
             $referenceArchive, $archiveSnapshotPath
         )
         $archivePath = $archiveSnapshotPath
+    }
+    if ($DueOwnerRecovery) {
+        # Any prepared input has already been compared to the pinned trees.
+        # Bind the three commit IDs into the recovery-only transport archive.
+        $releaseInputs = [ordered]@{
+            market_hub_commit = $marketHubCommit
+            quote_mux_commit = $quoteMuxCommit
+            quote_mux_packages_commit = $quoteMuxPackagesCommit
+        }
+        [System.IO.File]::WriteAllText(
+            (Join-Path $stagingRoot "release-inputs.json"),
+            (ConvertTo-Json -Compress -InputObject $releaseInputs),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        $archivePath = Join-Path $stagingRoot "owner-recovery.tgz"
+        Invoke-NativeCommand -FilePath "tar.exe" -Arguments @(
+            "-czf", $archivePath,
+            "--exclude=.git", "--exclude=.pytest_cache", "--exclude=__pycache__",
+            "--exclude=.venv", "--exclude=.api-venv.*", "--exclude=build", "--exclude=*.egg-info",
+            "--exclude=runtime", "--exclude=.runtime", "--exclude=.tmp", "--exclude=scratch", "--exclude=tests",
+            "-C", $stagingRoot, "MarketHub", "QuoteMux", "QuoteMux_Packages", "release-inputs.json"
+        )
+        $recoveryDigest = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $installer = Join-Path $stagingRoot "MarketHub/migrations/storage_v2_20260823/install_release_linux.sh"
+        $recoveryScript = [System.IO.File]::ReadAllText($installer).Replace("`r", "")
+        if (-not $recoveryScript.Contains('--due-owner-recovery')) { throw "Pinned installer lacks restricted recovery readback mode" }
     }
     if ($stockCatalogBundlePath) {
         $stagedCatalogBundle = Join-Path $stagingRoot "stock-catalog-authority.json"
@@ -427,6 +505,20 @@ if ($isDatedReview) {
 $remoteArchive = ""
 $remoteStockCatalogBundle = ""
 try {
+    if ($RecoveryWslDistribution) {
+        if (-not $ServiceUser -or $archivePath -notmatch '^[A-Za-z]:\\') {
+            throw "WSL recovery requires a service account and a local archive"
+        }
+        $archiveLinux = "/mnt/" + $archivePath.Substring(0, 1).ToLowerInvariant() + $archivePath.Substring(2).Replace("\", "/")
+        $recoveryArguments = @($archiveLinux, $releaseName, $RemoteRoot, $RemoteRuntimeRoot, $RemoteEnvPath,
+            $ServiceName, $HealthUrl, $recoveryDigest, $ServiceUser, $marketHubCommit, $quoteMuxCommit, $quoteMuxPackagesCommit)
+        $wslLauncher = 'script=$(base64 --decode --ignore-garbage) && exec /bin/bash -p -c "$script" _ --due-owner-recovery "$@"'
+        [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($recoveryScript)) |
+            wsl.exe -d $RecoveryWslDistribution -u root --exec /bin/bash -p -c $wslLauncher _ @recoveryArguments
+        if ($LASTEXITCODE -ne 0) { throw "WSL failed-owner readback failed" }
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+        return
+    }
     if ([string]::IsNullOrWhiteSpace($ServiceUser)) {
         $ServiceUser = (& ssh $HostName "id -un") -replace "`0", ""
         $ServiceUser = $ServiceUser.Trim()
@@ -435,6 +527,18 @@ try {
 
     $remoteArchive = "/tmp/$releaseName.tgz"
     Invoke-NativeCommand -FilePath "scp" -Arguments @($archivePath, ($HostName + ':' + $remoteArchive))
+    if ($DueOwnerRecovery) {
+        $recoveryArguments = @($remoteArchive, $releaseName, $RemoteRoot, $RemoteRuntimeRoot, $RemoteEnvPath,
+            $ServiceName, $HealthUrl, $recoveryDigest, $ServiceUser, $marketHubCommit, $quoteMuxCommit, $quoteMuxPackagesCommit)
+        $remoteArguments = $recoveryArguments | ForEach-Object { ConvertTo-ShellArgument $_ }
+        $pipeline = 'script=$(base64 --decode --ignore-garbage) && exec sudo -n bash -p -c "$script" _ --due-owner-recovery ' + ($remoteArguments -join ' ')
+        $launcher = "bash -o pipefail -c '" + $pipeline.Replace("'", "'\''") + "'"
+        [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($recoveryScript)) | ssh $HostName $launcher
+        if ($LASTEXITCODE -ne 0) { throw "Remote failed-owner readback failed" }
+        Clear-RemoteUpload @($remoteArchive)
+        Microsoft.PowerShell.Management\Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+        return
+    }
     if ($stagedCatalogBundle) {
         $remoteStockCatalogBundle = "/tmp/$releaseName-stock-catalog-authority.json"
         Invoke-NativeCommand -FilePath "scp" -Arguments @($stagedCatalogBundle, ($HostName + ':' + $remoteStockCatalogBundle))

@@ -11,8 +11,10 @@ except ImportError as exc:
 
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
+import stat
 
 import anyio.to_thread
 
@@ -100,6 +102,42 @@ app = FastAPI(
     redoc_url=None,
     openapi_url="/api/openapi.json",
 )
+_DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK = os.getenv("MARKETHUB_DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK") == "1"
+_DUE_OWNER_RECOVERY_GATE_FILE = os.getenv("MARKETHUB_DUE_OWNER_RECOVERY_GATE_FILE", "")
+
+
+def _due_owner_recovery_gate_active() -> bool:
+    if not _DUE_OWNER_RECOVERY_GATE_FILE:
+        return False
+    try:
+        Path(_DUE_OWNER_RECOVERY_GATE_FILE).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+@app.middleware("http")
+async def due_owner_recovery_gate(request: Request, call_next):
+    if _due_owner_recovery_gate_active():
+        path = request.url.path
+        allowed = (
+            request.method == "GET"
+            and (
+                path == "/api/health"
+                or re.fullmatch(r"/api/admin/due-capture-owners/due-owner\.[A-Za-z0-9]{10}/failed-terminal", path)
+                or re.fullmatch(r"/api/admin/capture-runs/[1-9][0-9]*/failed-terminal", path)
+            )
+        )
+        if not allowed:
+            return JSONResponse(status_code=503, content={
+                "code": "DUE_OWNER_RECOVERY_GATE",
+                "message": "恢复读回期间暂不接受其他 API 请求",
+            })
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_get_cors_origins(),
@@ -171,9 +209,22 @@ def get_sync_thread_pool_metrics() -> dict[str, int]:
 
 @app.on_event("startup")
 async def on_startup() -> None:
+    if _DUE_OWNER_RECOVERY_GATE_FILE:
+        gate_path = Path(_DUE_OWNER_RECOVERY_GATE_FILE)
+        try:
+            gate_stat = gate_path.lstat()
+            gate_data = gate_path.read_bytes()
+        except OSError as exc:
+            raise RuntimeError("恢复请求门禁文件不可用") from exc
+        expected_gate = b"QR265 due-owner recovery request gate\n"
+        if not stat.S_ISREG(gate_stat.st_mode) or gate_stat.st_uid != 0 or gate_data != expected_gate:
+            raise RuntimeError("恢复请求门禁文件身份无效")
     # MarketHub 绝大多数接口仍是同步路由，需要给共享线程池留出余量，避免探活和文档入口被一起饿死。
     limiter = anyio.to_thread.current_default_thread_limiter()
     limiter.total_tokens = SYNC_ROUTE_THREAD_TOKENS
+    if _DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK:
+        logger.warning("due-owner recovery cutover; startup reconciliation and background resume are disabled")
+        return
     reader_packages.ensure_reader_packages_ready()
     try:
         result = await anyio.to_thread.run_sync(reconcile_stale_capture_runs)
@@ -186,7 +237,8 @@ async def on_startup() -> None:
 
 @app.on_event("shutdown")
 async def on_shutdown() -> None:
-    adj_factor_warmup.stop_tasks()
+    if not _due_owner_recovery_gate_active():
+        adj_factor_warmup.stop_tasks()
     close_pool()
     close_read_pool()
 

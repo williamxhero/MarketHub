@@ -3,6 +3,105 @@ set -Eeuo pipefail
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 export PIP_PROGRESS_BAR=off
 
+# Recovery is a restricted, no-migration API release cutover.
+if [[ ${1-} == --due-owner-recovery ]]; then
+  [[ $# == 13 ]] || exit 64
+  shift
+  recovery_user="$9"
+  [[ "$6" =~ ^[a-zA-Z0-9_@][a-zA-Z0-9_.@-]*$ && "$recovery_user" =~ ^[a-z_][a-z0-9_-]*$ ]] || exit 64
+  [[ -z "${MARKETHUB_OWNER_STATE_PATH:-}${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}${MARKETHUB_DATA_UPDATE_ROOT:-}${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-}${MARKETHUB_STOCK_BAR_MAINTENANCE_LOCK:-}" ]] || exit 75
+  [[ "$(systemctl show --value --property=User "$6.service")" == "$recovery_user" ]] || exit 75
+  systemctl is-active --quiet "$6.service" || exit 75
+  (( EUID == 0 )) || { echo "recovery cutover requires root" >&2; exit 75; }
+  exec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I -S - "$@" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+archive, name, app, runtime, env, service, health, digest, user, *commits = sys.argv[1:]
+app, runtime, env = map(Path, (app, runtime, env))
+
+
+def require(condition, message="owner recovery archive or baseline check failed"):
+    if not condition:
+        print(message, file=sys.stderr)
+        raise SystemExit(75)
+
+
+def identity(st):
+    return st.st_dev, st.st_ino, st.st_nlink, st.st_ctime_ns
+
+
+def baseline():
+    current = app / "current"
+    dest = current.resolve(strict=True)
+    require(current.is_symlink() and dest.parent == app / "releases")
+    require(env.resolve(strict=True) == env)
+    state = env.lstat()
+    require(stat.S_ISREG(state.st_mode) and state.st_nlink == 1 and state.st_size <= 1048576)
+    with open(env, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+        require(identity(os.fstat(stream.fileno())) == identity(state))
+        data = stream.read(1048577)
+        require(len(data) == state.st_size and identity(os.fstat(stream.fileno())) == identity(state) == identity(env.lstat()))
+    return identity(current.lstat()), dest, identity(dest.stat()), identity(state), hashlib.sha256(data).digest(), data
+
+
+require(all(path.is_absolute() and path.resolve(strict=True) == path for path in (app, runtime, env)), "non-canonical deployment path")
+require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid recovery release name")
+require(all(re.fullmatch("[0-9a-f]{40}", item) for item in commits), "invalid recovery source pin")
+inputs = dict(zip(("market_hub_commit", "quote_mux_commit", "quote_mux_packages_commit"), commits))
+before = baseline()
+os.umask(0o077)
+with tempfile.TemporaryDirectory(prefix="markethub-owner-", dir="/tmp") as directory:
+    stage = Path(directory)
+    with open(archive, "rb", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW | os.O_NONBLOCK)) as src, \
+            tempfile.TemporaryFile(dir=stage) as snapshot:
+        require(stat.S_ISREG(os.fstat(src.fileno()).st_mode))
+        measured = hashlib.sha256()
+        for block in iter(lambda: src.read(1024 * 1024), b""):
+            measured.update(block)
+            snapshot.write(block)
+        require(measured.hexdigest() == digest, "recovery archive digest mismatch")
+        snapshot.seek(0)
+        seen = set()
+        with tarfile.open(fileobj=snapshot, mode="r:gz") as package:
+            for member in package:
+                path = PurePosixPath(member.name)
+                require(path.parts and path not in seen and ".." not in path.parts, "unsafe recovery archive path")
+                require(path.parts[0] in ("MarketHub", "QuoteMux", "QuoteMux_Packages")
+                        or (str(path) == "release-inputs.json" and member.isfile()), "unexpected recovery archive root")
+                require(member.isdir() or member.isfile(), "linked recovery archive entry")
+                seen.add(path)
+                target = stage / path
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with package.extractfile(member) as src, target.open("xb") as out:
+                        shutil.copyfileobj(src, out)
+    bridge = stage / "MarketHub/migrations/storage_v2_20260823/due_owner_recovery.py"
+    require(all(p.is_file() for p in (bridge, stage / "QuoteMux/src/quotemux/store/capture.py",
+                                      stage / "QuoteMux_Packages/pyproject.toml")))
+    require(json.loads((stage / "release-inputs.json").read_bytes()) == inputs, "recovery pins differ from archive")
+    require(bridge.is_file(), "recovery bridge missing from archive")
+    require(baseline() == before, "deployment baseline changed during recovery staging")
+    print(json.dumps(dict(recovery=name, archive_sha256=digest, release_inputs=inputs)), flush=True)
+    result = subprocess.run(["/usr/bin/python3", "-I", "-S", "-B", bridge,
+                             str(stage), str(app), str(runtime), str(env), health,
+                             name, service, user, digest, *commits], cwd=stage,
+                            env={"PATH": "/usr/bin:/bin"})
+    raise SystemExit(result.returncode if result.returncode >= 0 else 75)
+PY
+fi
+
 if [[ $# -ne 8 ]]; then
   echo "用法: $0 <archive> <release-name> <app-root> <runtime-root> <env-path> <service-name> <health-url> <archive-sha256>" >&2
   exit 2
