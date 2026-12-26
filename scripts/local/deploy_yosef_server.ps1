@@ -75,7 +75,8 @@ function Invoke-NativeCommand {
 function Get-PinnedCommit {
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryPath,
-        [string[]]$GitOptions = @()
+        [string[]]$GitOptions = @(),
+        [string]$PinnedCommit = ""
     )
 
     $status = & git @GitOptions -C $RepositoryPath status --porcelain=v1
@@ -85,6 +86,12 @@ function Get-PinnedCommit {
     $trackedChanges = @($status | Where-Object { $_ -notmatch '^\?\?' })
     if ($trackedChanges.Count -ne 0) {
         throw "部署输入仓库不能有已跟踪的未提交改动: $RepositoryPath"
+    }
+    if ($PinnedCommit) {
+        if ($PinnedCommit -notmatch '^[0-9a-f]{40}$') { throw "Invalid explicit deployment commit: $PinnedCommit" }
+        & git @GitOptions -C $RepositoryPath cat-file -e "$PinnedCommit^{commit}"
+        if ($LASTEXITCODE -ne 0) { throw "Pinned deployment commit is not available locally: $PinnedCommit" }
+        return $PinnedCommit
     }
     $commit = ((& git @GitOptions -C $RepositoryPath rev-parse HEAD) -replace "`0", "").Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') {
@@ -222,6 +229,29 @@ elseif ($PreparedReleaseArchive -or $PreparedReleaseArchiveSha256) {
     $PreparedReleaseArchiveSha256 = $PreparedReleaseArchiveSha256.ToLowerInvariant()
 }
 
+$activeRecoveryPackageCommit = ""
+if ($DueOwnerRecovery) {
+    if ($RemoteRoot -notmatch '^/[A-Za-z0-9._/-]+$') {
+        throw "Recovery requires a canonical application path for active release pin readback"
+    }
+    $activeInputsPath = "$RemoteRoot/current/release-inputs.json"
+    if ($RecoveryWslDistribution) {
+        $activeInputsText = & wsl.exe -d $RecoveryWslDistribution --exec /bin/cat $activeInputsPath
+        if ($LASTEXITCODE -ne 0) { throw "Could not read active WSL release inputs" }
+    }
+    else {
+        $activeInputsCommand = "cat -- '$activeInputsPath'"
+        $activeInputsText = & ssh $HostName $activeInputsCommand
+        if ($LASTEXITCODE -ne 0) { throw "Could not read active remote release inputs" }
+    }
+    try { $activeInputs = ($activeInputsText -join "`n") | ConvertFrom-Json }
+    catch { throw "Active release inputs are not valid JSON" }
+    $activeRecoveryPackageCommit = [string]$activeInputs.quote_mux_packages_commit
+    if ($activeRecoveryPackageCommit -notmatch '^[0-9a-f]{40}$') {
+        throw "Active release does not contain a valid QuoteMux_Packages pin"
+    }
+}
+
 $releaseName = "deploy_$(Get-Date -Format 'yyyyMMdd_HHmmss')_$([guid]::NewGuid().ToString('N'))"
 $temporaryRoot = [System.IO.Path]::GetTempPath()
 if ($isDatedReview) {
@@ -238,7 +268,11 @@ if ($isDatedReview -or $DueOwnerRecovery) {
 }
 $marketHubCommit = Get-PinnedCommit $marketHubRoot -GitOptions $gitReviewOptions
 $quoteMuxCommit = Get-PinnedCommit $quoteMuxRoot -GitOptions $gitReviewOptions
-$quoteMuxPackagesCommit = Get-PinnedCommit $quoteMuxPackagesRoot -GitOptions $gitReviewOptions
+$quoteMuxPackagesCommit = if ($activeRecoveryPackageCommit) {
+    Get-PinnedCommit $quoteMuxPackagesRoot -GitOptions $gitReviewOptions -PinnedCommit $activeRecoveryPackageCommit
+} else {
+    Get-PinnedCommit $quoteMuxPackagesRoot -GitOptions $gitReviewOptions
+}
 $stagingRoot = Join-Path $temporaryRoot "$releaseName-source-$([guid]::NewGuid().ToString('N'))"
 $stagingRoot = (New-Item -ItemType Directory -Path $stagingRoot -ErrorAction Stop).FullName
 $archiveSnapshotPath = ""

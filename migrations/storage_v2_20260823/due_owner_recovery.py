@@ -10,14 +10,19 @@ import os
 from pathlib import Path, PurePosixPath
 import pwd
 import re
+import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 from urllib.parse import urlencode, urlsplit
+
+_RECOVERY_SOCKET_MARK: int | None = None
 
 
 def require(ok: bool, message: str = "recovery gate refused") -> None:
@@ -59,7 +64,7 @@ def load_settings(env: Path, user: str) -> dict[str, str]:
     )
     script = 'set -a; . "$1" >&2; set +a; shift; for k in "$@"; do printf "%s\\0%s\\0" "$k" "${!k-}"; done'
     result = subprocess.run(
-        ["runuser", "-u", user, "--", "/bin/bash", "--noprofile", "--norc", "-euc", script, "_", str(env), *keys],
+        ["/usr/sbin/runuser", "-u", user, "--", "/bin/bash", "--noprofile", "--norc", "-euc", script, "_", str(env), *keys],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"},
     )
     parts = result.stdout.split(b"\0")
@@ -111,6 +116,12 @@ def json_get(base: str, path: str) -> tuple[int, object]:
             and target.port == 8803 and target.path == "/api/health", "health URL must target local MarketHub API")
     conn = http.client.HTTPConnection("127.0.0.1", 8803, timeout=30)
     try:
+        if _RECOVERY_SOCKET_MARK is not None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            conn.sock = sock
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, _RECOVERY_SOCKET_MARK)
+            sock.settimeout(30)
+            sock.connect(("127.0.0.1", 8803))
         conn.request("GET", path, headers={"Cache-Control": "no-cache"})
         response = conn.getresponse()
         payload = response.read(4 * 1024 * 1024)
@@ -125,31 +136,46 @@ def json_get(base: str, path: str) -> tuple[int, object]:
 
 
 def health(base: str, expected: str | None = None) -> dict:
-    status, payload = json_get(base, "/api/health")
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            status, payload = json_get(base, "/api/health")
+            break
+        except (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
     require(status == 200 and isinstance(payload, dict) and payload.get("status") == "ok", "health failed")
     require(expected is None or payload.get("version") == expected, "health release identity mismatch")
     return payload
 
 
-def drain(settings: dict[str, str]) -> None:
-    import psycopg
-
-    with psycopg.connect(
-        host=settings.get("MARKETHUB_DB_HOST") or "127.0.0.1",
-        port=int(settings.get("MARKETHUB_DB_PORT") or "5432"),
-        dbname=settings.get("MARKETHUB_DB_NAME") or "markethub",
-        user=settings.get("MARKETHUB_DB_USER") or "markethub",
-        password=settings.get("MARKETHUB_DB_PASSWORD") or "",
-        connect_timeout=5,
-        options="-c default_transaction_read_only=on -c statement_timeout=5000",
-    ) as conn:
-        with conn.transaction():
-            require(conn.execute("show transaction_read_only").fetchone() == ("on",),
-                    "capture drain transaction is not read-only")
-            row = conn.execute(
-                "select 1 from capability_capture_runs where status='running' limit 1"
-            ).fetchone()
-            require(row is None, "active captures remain")
+def drain(settings: dict[str, str], check_api_transactions: bool = False) -> None:
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PGHOST": settings.get("MARKETHUB_DB_HOST") or "127.0.0.1",
+        "PGPORT": settings.get("MARKETHUB_DB_PORT") or "5432",
+        "PGDATABASE": settings.get("MARKETHUB_DB_NAME") or "markethub",
+        "PGUSER": settings.get("MARKETHUB_DB_USER") or "markethub",
+        "PGPASSWORD": settings.get("MARKETHUB_DB_PASSWORD") or "",
+        "PGCONNECT_TIMEOUT": "5",
+        "PGOPTIONS": "-c default_transaction_read_only=on -c statement_timeout=5000",
+    }
+    sql = """BEGIN READ ONLY;
+SHOW transaction_read_only;
+SELECT NOT EXISTS (SELECT 1 FROM capability_capture_runs WHERE status='running');
+SELECT NOT EXISTS (SELECT 1 FROM admin_adj_factor_warmup_tasks WHERE status IN ('queued','running'));
+"""
+    if check_api_transactions:
+        sql += """SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename=current_user
+              AND pid<>pg_backend_pid() AND state<>'idle');
+"""
+    result = subprocess.run(
+        ["/usr/bin/psql", "-X", "-qAtw", "-v", "ON_ERROR_STOP=1"], input=sql + "ROLLBACK;\n",
+        env=env, text=True, capture_output=True, timeout=25, check=True, cwd="/",
+    )
+    require(result.stdout.splitlines() == ["on", "t", "t"] + (["t"] if check_api_transactions else []),
+            "active captures, warmup tasks or database transactions remain")
 
 
 def terminal_reads(base: str, owner: str) -> dict:
@@ -228,25 +254,277 @@ def update_unit(original: bytes, app: Path, release: str) -> bytes:
     return "".join(lines).encode("utf-8")
 
 
-def enable_recovery_readonly(original: bytes) -> bytes:
-    lines = original.decode("utf-8").splitlines(keepends=True)
-    service_sections = [i for i, line in enumerate(lines) if line.strip() == "[Service]"]
-    require(len(service_sections) == 1, "service unit must have one Service section")
-    start = service_sections[0] + 1
-    end = next((i for i in range(start, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
-    matches = [i for i in range(start, end) if lines[i].startswith("Environment=MARKETHUB_DUE_OWNER_RECOVERY_READONLY=")]
-    require(len(matches) <= 1, "service unit has duplicate recovery mode settings")
-    if matches:
-        index = matches[0]
-        eol = "\r\n" if lines[index].endswith("\r\n") else "\n" if lines[index].endswith("\n") else ""
-        lines[index] = "Environment=MARKETHUB_DUE_OWNER_RECOVERY_READONLY=1" + eol
-    else:
-        lines.insert(end, "Environment=MARKETHUB_DUE_OWNER_RECOVERY_READONLY=1\n")
-    return "".join(lines).encode("utf-8")
-
-
 def run_systemctl(*args: str) -> None:
     subprocess.run(["systemctl", *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _delete_nft_table(table: str) -> None:
+    require(re.fullmatch(r"qr265_[io]_[0-9a-f]{16}", table), "invalid temporary nft table identity")
+    nft = shutil.which("nft", path="/usr/sbin:/usr/bin")
+    require(nft is not None, "nftables command disappeared during recovery")
+    subprocess.run([nft, "delete", "table", "inet", table], check=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def reset_failed_if_empty(unit_name: str, root: Path = Path("/sys/fs/cgroup")) -> None:
+    pid = subprocess.check_output(
+        ["systemctl", "show", "--property=MainPID", "--value", unit_name], text=True
+    ).strip()
+    require(pid == "0", "failed unit still has a main process")
+    events = root / "system.slice" / unit_name / "cgroup.events"
+    try:
+        require("populated 0" in events.read_text().splitlines(), "failed unit still has processes")
+    except FileNotFoundError:
+        require((root / "system.slice/cgroup.events").is_file() and not events.parent.exists(),
+                "cannot confirm failed unit control group removal")
+    run_systemctl("reset-failed", unit_name)
+
+
+def verify_stopped_threads(unit_name: str) -> None:
+    group = subprocess.check_output(
+        ["systemctl", "show", "--property=ControlGroup", "--value", unit_name], text=True
+    ).strip()
+    require(group == f"/system.slice/{unit_name}", "unexpected API control group")
+    directory = Path("/sys/fs/cgroup") / group[1:]
+    require(not any(p.is_dir() for p in directory.iterdir()), "unexpected API child control group")
+    threads = directory / "cgroup.threads"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        ids = set(threads.read_text().split())
+        if ids and all(Path(f"/proc/{tid}/status").read_text().split("State:", 1)[1].split()[0] == "T"
+                       for tid in ids) and ids == set(threads.read_text().split()):
+            return
+        time.sleep(0.05)
+    raise RuntimeError("API threads did not all stop")
+
+
+def install_ingress_gate() -> str:
+    global _RECOVERY_SOCKET_MARK
+    nft = shutil.which("nft", path="/usr/sbin:/usr/bin")
+    require(nft is not None, "nftables is required for the temporary API ingress gate")
+    ingress_table = f"qr265_i_{secrets.token_hex(8)}"
+    mark = f"0x{(secrets.randbits(31) or 1):08x}"
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, int(mark, 16))
+    finally:
+        probe.close()
+    ingress_rules = (
+        f"add table inet {ingress_table}\n"
+        f"add chain inet {ingress_table} output {{ type filter hook output priority -10; policy accept; }}\n"
+        f"add chain inet {ingress_table} input {{ type filter hook input priority -10; policy accept; }}\n"
+        f"add rule inet {ingress_table} output ip daddr 127.0.0.1 tcp dport 8803 meta mark {mark} ct mark set {mark}\n"
+        f"add rule inet {ingress_table} input tcp dport 8803 ct mark {mark} accept\n"
+        f"add rule inet {ingress_table} input tcp dport 8803 drop\n"
+    )
+    subprocess.run([nft, "-f", "-"], input=ingress_rules, text=True, check=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _RECOVERY_SOCKET_MARK = int(mark, 16)
+    return ingress_table
+
+
+def verify_ingress_gate(table: str) -> None:
+    nft = shutil.which("nft", path="/usr/sbin:/usr/bin")
+    require(nft is not None, "nftables unavailable")
+    observed = subprocess.check_output([nft, "list", "table", "inet", table], text=True)
+    mark = f"0x{_RECOVERY_SOCKET_MARK:08x}"
+    require("dport 8803 drop" in observed and f"ct mark {mark} accept" in observed
+            and f"meta mark {mark} ct mark set {mark}" in observed, "API ingress gate did not read back")
+
+
+def remove_ingress_gate(table: str) -> None:
+    global _RECOVERY_SOCKET_MARK
+    _delete_nft_table(table)
+    _RECOVERY_SOCKET_MARK = None
+
+
+class RecoveryDropin(NamedTuple):
+    path: Path
+    identity: tuple[int, int, int, int]
+    gate_path: Path
+    gate_identity: tuple[int, int, int, int]
+    created_directory: bool
+
+
+def _install_owned_file(path: Path, data: bytes) -> tuple[int, int, int, int]:
+    temporary = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    linked_identity: tuple[int, int] | None = None
+    try:
+        pending = memoryview(data)
+        while pending:
+            pending = pending[os.write(fd, pending):]
+        os.fsync(fd)
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+        st = os.fstat(fd)
+        os.link(temporary, path, follow_symlinks=False)
+        linked_identity = (st.st_dev, st.st_ino)
+        temporary.unlink()
+        dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        st = path.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "recovery file install failed")
+        return identity(st)
+    except Exception:
+        try:
+            current = path.lstat()
+            if linked_identity == (current.st_dev, current.st_ino):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
+def install_recovery_dropin(unit_name: str, root: Path | None = None) -> RecoveryDropin:
+    require(re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", unit_name), "invalid systemd unit name")
+    required_owner = 0 if root is None else os.geteuid()
+    root = root or Path("/run/systemd/system")
+    root_stat = root.lstat()
+    require(stat.S_ISDIR(root_stat.st_mode) and root_stat.st_uid == required_owner
+            and stat.S_IMODE(root_stat.st_mode) & 0o022 == 0, "systemd runtime directory is unsafe")
+    directory = root / f"{unit_name}.d"
+    created_directory = False
+    try:
+        directory_stat = directory.lstat()
+        require(stat.S_ISDIR(directory_stat.st_mode) and directory_stat.st_uid == required_owner
+                and stat.S_IMODE(directory_stat.st_mode) & 0o022 == 0,
+                "systemd runtime drop-in path is unsafe")
+    except FileNotFoundError:
+        directory.mkdir(mode=0o755)
+        directory.chmod(0o755)
+        created_directory = True
+    require(stat.S_IMODE(directory.stat().st_mode) & 0o001, "API cannot traverse gate directory")
+    path = directory / "90-qr265-due-owner-recovery.conf"
+    gate_path = directory / "90-qr265-due-owner-recovery.active"
+    gate_identity: tuple[int, int, int, int] | None = None
+    try:
+        gate_identity = _install_owned_file(gate_path, b"QR265 due-owner recovery request gate\n")
+        data = (
+            b"[Service]\n"
+            b"KillSignal=SIGKILL\n"
+            b"KillMode=control-group\nSuccessExitStatus=SIGKILL\nRestart=no\n"
+            b"Environment=MARKETHUB_DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK=1\n"
+            + f"Environment=MARKETHUB_DUE_OWNER_RECOVERY_GATE_FILE={gate_path}\n".encode("utf-8")
+        )
+        dropin_identity = _install_owned_file(path, data)
+        return RecoveryDropin(path, dropin_identity, gate_path, gate_identity, created_directory)
+    except Exception:
+        try:
+            current = gate_path.lstat()
+            if gate_identity is not None and identity(current) == gate_identity:
+                gate_path.unlink()
+        except FileNotFoundError:
+            pass
+        if created_directory:
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+        raise
+
+
+def _remove_owned_file(path: Path, expected: tuple[int, int, int, int]) -> None:
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return
+    require(stat.S_ISREG(current.st_mode) and identity(current) == expected,
+            "recovery file changed; refusing to remove it")
+    path.unlink()
+
+
+def remove_recovery_dropin_config(value: RecoveryDropin) -> None:
+    _remove_owned_file(value.path, value.identity)
+
+
+def remove_recovery_gate(value: RecoveryDropin) -> None:
+    _remove_owned_file(value.gate_path, value.gate_identity)
+    if value.created_directory:
+        try:
+            value.gate_path.parent.rmdir()
+        except OSError:
+            pass
+
+
+def remove_recovery_dropin(value: RecoveryDropin) -> None:
+    remove_recovery_dropin_config(value)
+    remove_recovery_gate(value)
+
+
+def verify_recovery_stop_policy(unit_name: str) -> None:
+    signal_name = subprocess.check_output(
+        ["systemctl", "show", "--property=KillSignal", "--value", unit_name], text=True
+    ).strip()
+    require(signal_name in ("9", "SIGKILL"), "effective recovery KillSignal is not SIGKILL")
+    kill_mode = subprocess.check_output(
+        ["systemctl", "show", "--property=KillMode", "--value", unit_name], text=True
+    ).strip()
+    success = subprocess.check_output(
+        ["systemctl", "show", "--property=SuccessExitStatus", "--value", unit_name], text=True
+    ).split()
+    require(any(value in success for value in ("KILL", "SIGKILL", "9/KILL")), "SIGKILL is not a successful stop")
+    require(kill_mode == "control-group", "effective recovery KillMode is not control-group")
+    restart = subprocess.check_output(
+        ["systemctl", "show", "--property=Restart", "--value", unit_name], text=True
+    ).strip()
+    require(restart == "no", "recovery Restart policy is not disabled")
+
+
+def verify_recovery_unit_environment(unit_name: str, gate_file: Path) -> None:
+    unset = subprocess.check_output(
+        ["systemctl", "show", "--property=UnsetEnvironment", "--value", unit_name], text=True
+    )
+    prefix = "MARKETHUB_DUE_OWNER_RECOVERY_"
+    require(prefix not in unset, "systemd unsets recovery environment")
+    files = subprocess.check_output(
+        ["systemctl", "show", "--property=EnvironmentFiles", "--value", unit_name], text=True
+    )
+    for line in files.splitlines():
+        match = re.fullmatch(r"(/[A-Za-z0-9_./-]+) \(ignore_errors=(?:yes|no)\)", line)
+        require(match is not None, "unsupported systemd EnvironmentFile")
+        require(prefix.encode() not in exact_file(Path(match[1]))[1], "EnvironmentFile overrides recovery")
+    raw = subprocess.check_output(
+        ["systemctl", "show", "--property=Environment", "--value", unit_name], text=True
+    ).strip()
+    entries = raw.split()
+    for key, value in (
+        ("MARKETHUB_DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK", "1"),
+        ("MARKETHUB_DUE_OWNER_RECOVERY_GATE_FILE", str(gate_file)),
+    ):
+        matches = [item for item in entries if item.startswith(f"{key}=")]
+        require(matches == [f"{key}={value}"], f"effective recovery environment is missing or ambiguous: {key}")
+
+
+def verify_recovery_unit_environment_removed(unit_name: str) -> None:
+    raw = subprocess.check_output(
+        ["systemctl", "show", "--property=Environment", "--value", unit_name], text=True
+    ).strip()
+    entries = raw.split()
+    require(not any(item.startswith("MARKETHUB_DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK=")
+                    or item.startswith("MARKETHUB_DUE_OWNER_RECOVERY_GATE_FILE=") for item in entries),
+            "temporary recovery environment remains in the effective unit")
+
+
+def verify_recovery_process(unit_name: str, gate_file: Path) -> None:
+    pid_text = subprocess.check_output(
+        ["systemctl", "show", "--property=MainPID", "--value", unit_name], text=True
+    ).strip()
+    require(pid_text.isdigit() and int(pid_text) > 1, "recovery API process has no main PID")
+    entries = Path(f"/proc/{pid_text}/environ").read_bytes().split(b"\0")
+    require(b"MARKETHUB_DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK=1" in entries,
+            "recovery API process did not receive startup-work restriction")
+    require(f"MARKETHUB_DUE_OWNER_RECOVERY_GATE_FILE={gate_file}".encode() in entries,
+            "recovery API process did not receive the temporary request gate")
 
 
 def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, service: str,
@@ -268,13 +546,16 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
     admin = stage / "MarketHub/services/markethub_api/src/routers/admin.py"
     require(admin.is_file() and b"failed-terminal" in admin.read_bytes(), "pinned API routes are missing")
     main = stage / "MarketHub/services/markethub_api/src/main.py"
-    require(main.is_file() and b"MARKETHUB_DUE_OWNER_RECOVERY_READONLY" in main.read_bytes(),
+    require(main.is_file()
+            and b"MARKETHUB_DUE_OWNER_RECOVERY_SKIP_STARTUP_WORK" in main.read_bytes()
+            and b"MARKETHUB_DUE_OWNER_RECOVERY_GATE_FILE" in main.read_bytes(),
             "pinned API lacks the restricted startup and request mode")
 
     settings = load_settings(env, user)
     marker = marker_snapshot(runtime, settings)
     locks = lock_paths(runtime, settings)
     unit_name = service if service.endswith(".service") else f"{service}.service"
+    require(re.fullmatch(r"[A-Za-z0-9_.@-]+\.service", unit_name), "invalid systemd unit name")
     unit_path = Path(subprocess.check_output(["systemctl", "show", "--property=FragmentPath", "--value", unit_name], text=True).strip())
     require(unit_path.is_absolute() and unit_path.is_file(), "systemd unit file unavailable")
     baseline = snapshot_release(app, env, unit_path)
@@ -297,14 +578,26 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
         for path, (fd, original_id) in zip(locks, held):
             require(identity(os.fstat(fd)) == original_id and identity(path.lstat()) == original_id,
                     "cutover lock changed during recovery")
+        env_id, env_bytes = exact_file(env)
+        require(env_id == baseline["env_id"] and hashlib.sha256(env_bytes).hexdigest() == baseline["env_hash"],
+                "deployment environment changed")
+        if switched:
+            require((app / "current").resolve(strict=True) == candidate, "candidate link changed")
+            require(json.loads(exact_file(candidate / "release-inputs.json")[1]) == commits, "candidate pins changed")
+            require(exact_file(unit_path)[1] == (expected_unit if unit_changed else baseline["unit"]),
+                    "service unit changed")
         if check_release:
             verify_snapshot(app, env, unit_path, baseline)
 
     candidate = app / "releases" / release
     switched = False
     service_stopped = False
+    service_frozen = False
     unit_changed = False
     pending_link: tuple[Path, tuple[int, int, int, int]] | None = None
+    recovery_dropin: RecoveryDropin | None = None
+    ingress_gate: str | None = None
+    ingress_releasable = False
     try:
         verify_all()
         health(health_url, previous_release)
@@ -329,12 +622,25 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
         health(health_url, previous_release)
         drain(settings)
         verify_all()
-        service_stopped = True
-        run_systemctl("stop", unit_name)
-        require(subprocess.check_output(["systemctl", "is-active", unit_name], text=True).strip() == "inactive",
-                "service stop was not confirmed")
+        recovery_dropin = install_recovery_dropin(unit_name)
+        run_systemctl("daemon-reload")
+        verify_recovery_stop_policy(unit_name)
+        verify_recovery_unit_environment(unit_name, recovery_dropin.gate_path)
+        ingress_gate = install_ingress_gate()
+        service_frozen = True
+        run_systemctl("kill", "--signal=SIGSTOP", "--kill-who=all", unit_name)
+        verify_stopped_threads(unit_name)
+        verify_ingress_gate(ingress_gate)
+        drain(settings, check_api_transactions=True)
         verify_all()
-        drain(settings)
+        run_systemctl("stop", unit_name)
+        stopped_state = subprocess.check_output(["systemctl", "show", "--property=ActiveState", "--value", unit_name], text=True).strip()
+        if stopped_state == "inactive":
+            service_stopped = True
+            service_frozen = False
+        require(service_stopped, "service stop was not confirmed")
+        verify_all()
+        drain(settings, check_api_transactions=True)
         current = app / "current"
         link_tmp = app / "current.next"
         require(not link_tmp.exists() and not link_tmp.is_symlink(), "current.next already exists")
@@ -347,26 +653,68 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
         verify_all(check_release=False)
         unit_ref = unit_path.stat()
         unit_changed = True
-        recovery_unit = enable_recovery_readonly(expected_unit)
-        atomic_write(unit_path, recovery_unit, unit_ref)
+        atomic_write(unit_path, expected_unit, unit_ref)
         verify_all(check_release=False)
         run_systemctl("daemon-reload")
+        verify_recovery_stop_policy(unit_name)
+        verify_recovery_unit_environment(unit_name, recovery_dropin.gate_path)
+        verify_all(check_release=False)
         run_systemctl("start", unit_name)
+        verify_recovery_process(unit_name, recovery_dropin.gate_path)
         health(health_url, release)
         service_stopped = False
         row = terminal_reads(health_url, marker[0])
         verify_all(check_release=False)
+        remove_recovery_dropin_config(recovery_dropin)
+        run_systemctl("daemon-reload")
+        verify_recovery_unit_environment_removed(unit_name)
+        verify_all(check_release=False)
+        remove_ingress_gate(ingress_gate)
+        ingress_gate = None
+        remove_recovery_gate(recovery_dropin)
+        recovery_dropin = None
         print(json.dumps({"status": "recovered_routes_active", "release": release,
                           "previous_release": previous_release, "owner": marker[0],
                           "run_id": row["id"], "planned_time": row["planned_time"],
                           "marker_sha256": marker[1][1], "archive_sha256": archive_digest,
                           "release_inputs": commits}, sort_keys=True), flush=True)
     except Exception:
-        if switched or unit_changed or service_stopped:
+        if service_frozen and not service_stopped:
             try:
-                current_service_state = subprocess.check_output(["systemctl", "is-active", unit_name], text=True).strip()
-                if current_service_state == "active":
+                if subprocess.check_output(["systemctl", "show", "--property=ActiveState", "--value", unit_name], text=True).strip() in ("inactive", "failed"):
+                    service_stopped = True
+                    service_frozen = False
+            except Exception:
+                pass
+        if not service_stopped and not switched and not unit_changed and recovery_dropin is not None:
+            try:
+                remove_recovery_dropin(recovery_dropin)
+                recovery_dropin = None
+                run_systemctl("daemon-reload")
+                verify_all()
+                if service_frozen:
+                    run_systemctl("kill", "--signal=SIGCONT", "--kill-who=all", unit_name)
+                    service_frozen = False
+                health(health_url, previous_release)
+                ingress_releasable = True
+            except Exception as rollback_error:
+                ingress_releasable = False
+                print(f"recovery resume incomplete: {type(rollback_error).__name__}", file=sys.stderr, flush=True)
+                raise RuntimeError("recovery failed and old service could not be resumed")
+        elif switched or unit_changed or service_stopped or recovery_dropin is not None:
+            try:
+                current_service_state = subprocess.check_output(["systemctl", "show", "--property=ActiveState", "--value", unit_name], text=True).strip()
+                if current_service_state != "inactive":
                     run_systemctl("stop", unit_name)
+                    state = subprocess.check_output(
+                        ["systemctl", "show", "--property=ActiveState", "--value", unit_name], text=True
+                    ).strip()
+                    if state == "failed":
+                        reset_failed_if_empty(unit_name)
+                        state = subprocess.check_output(
+                            ["systemctl", "show", "--property=ActiveState", "--value", unit_name], text=True
+                        ).strip()
+                    require(state == "inactive", "rollback stop not confirmed")
                 service_stopped = True
                 current = app / "current"
                 if switched:
@@ -379,16 +727,25 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
                 if unit_changed:
                     atomic_write(unit_path, baseline["unit"], unit_path.stat())
                     unit_changed = False
+                if recovery_dropin is not None:
+                    remove_recovery_dropin(recovery_dropin)
+                    recovery_dropin = None
                 run_systemctl("daemon-reload")
                 verify_all(check_release=False)
                 run_systemctl("start", unit_name)
                 service_stopped = False
                 health(health_url, previous_release)
+                ingress_releasable = True
             except Exception as rollback_error:
+                ingress_releasable = False
                 print(f"recovery rollback incomplete: {type(rollback_error).__name__}", file=sys.stderr, flush=True)
                 raise RuntimeError("recovery failed and rollback could not be proven")
         raise
     finally:
+        if not ingress_releasable:
+            for table in (ingress_gate,):
+                if table is not None:
+                    print(f"temporary nft gate retained: {table}", file=sys.stderr, flush=True)
         if pending_link is not None:
             path, expected_id = pending_link
             try:
@@ -396,6 +753,12 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
                     path.unlink()
             except OSError:
                 pass
+        if ingress_gate is not None and ingress_releasable:
+            try:
+                remove_ingress_gate(ingress_gate)
+            except Exception as gate_error:
+                print(f"temporary API ingress gate remains active: {ingress_gate}: {type(gate_error).__name__}",
+                      file=sys.stderr, flush=True)
         for fd, _ in reversed(held):
             try:
                 os.close(fd)
@@ -406,6 +769,10 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
 
 
 def main(argv: list[str]) -> int:
+    def deadline(_signum, _frame):
+        raise TimeoutError("owner recovery deadline exceeded")
+
+    signal.signal(signal.SIGALRM, deadline)
     signal.alarm(900)
     stage, app, runtime, env = map(Path, argv[:4])
     health_url, release, service, user, digest = argv[4:9]

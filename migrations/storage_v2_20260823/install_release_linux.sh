@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import pwd
 import re
 import shutil
 import stat
@@ -29,11 +28,11 @@ import tempfile
 
 archive, name, app, runtime, env, service, health, digest, user, *commits = sys.argv[1:]
 app, runtime, env = map(Path, (app, runtime, env))
-account = pwd.getpwuid(os.geteuid())
 
 
-def require(condition):
+def require(condition, message="owner recovery archive or baseline check failed"):
     if not condition:
+        print(message, file=sys.stderr)
         raise SystemExit(75)
 
 
@@ -55,10 +54,9 @@ def baseline():
     return identity(current.lstat()), dest, identity(dest.stat()), identity(state), hashlib.sha256(data).digest(), data
 
 
-require(account.pw_uid != 0 and account.pw_name == user)
-require(all(path.is_absolute() and path.resolve(strict=True) == path for path in (app, runtime, env)))
-require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name))
-require(all(re.fullmatch("[0-9a-f]{40}", item) for item in commits))
+require(all(path.is_absolute() and path.resolve(strict=True) == path for path in (app, runtime, env)), "non-canonical deployment path")
+require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name), "invalid recovery release name")
+require(all(re.fullmatch("[0-9a-f]{40}", item) for item in commits), "invalid recovery source pin")
 inputs = dict(zip(("market_hub_commit", "quote_mux_commit", "quote_mux_packages_commit"), commits))
 before = baseline()
 os.umask(0o077)
@@ -71,16 +69,16 @@ with tempfile.TemporaryDirectory(prefix="markethub-owner-", dir="/tmp") as direc
         for block in iter(lambda: src.read(1024 * 1024), b""):
             measured.update(block)
             snapshot.write(block)
-        require(measured.hexdigest() == digest)
+        require(measured.hexdigest() == digest, "recovery archive digest mismatch")
         snapshot.seek(0)
         seen = set()
         with tarfile.open(fileobj=snapshot, mode="r:gz") as package:
             for member in package:
                 path = PurePosixPath(member.name)
-                require(path.parts and path not in seen and ".." not in path.parts)
+                require(path.parts and path not in seen and ".." not in path.parts, "unsafe recovery archive path")
                 require(path.parts[0] in ("MarketHub", "QuoteMux", "QuoteMux_Packages")
-                        or (str(path) == "release-inputs.json" and member.isfile()))
-                require(member.isdir() or member.isfile())
+                        or (str(path) == "release-inputs.json" and member.isfile()), "unexpected recovery archive root")
+                require(member.isdir() or member.isfile(), "linked recovery archive entry")
                 seen.add(path)
                 target = stage / path
                 if member.isdir():
@@ -92,11 +90,11 @@ with tempfile.TemporaryDirectory(prefix="markethub-owner-", dir="/tmp") as direc
     bridge = stage / "MarketHub/migrations/storage_v2_20260823/due_owner_recovery.py"
     require(all(p.is_file() for p in (bridge, stage / "QuoteMux/src/quotemux/store/capture.py",
                                       stage / "QuoteMux_Packages/pyproject.toml")))
-    require(json.loads((stage / "release-inputs.json").read_bytes()) == inputs)
-    require(bridge.is_file())
-    require(baseline() == before)
+    require(json.loads((stage / "release-inputs.json").read_bytes()) == inputs, "recovery pins differ from archive")
+    require(bridge.is_file(), "recovery bridge missing from archive")
+    require(baseline() == before, "deployment baseline changed during recovery staging")
     print(json.dumps(dict(recovery=name, archive_sha256=digest, release_inputs=inputs)), flush=True)
-    result = subprocess.run(["/usr/bin/python3", "-I", "-S", bridge,
+    result = subprocess.run(["/usr/bin/python3", "-I", "-S", "-B", bridge,
                              str(stage), str(app), str(runtime), str(env), health,
                              name, service, user, digest, *commits], cwd=stage,
                             env={"PATH": "/usr/bin:/bin"})
