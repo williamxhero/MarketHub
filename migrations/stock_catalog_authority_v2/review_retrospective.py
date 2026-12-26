@@ -147,16 +147,23 @@ def _delisting_match(text, locator, code, name, end, header=""):
                 return "chronicle-name"
         return None
     identity = rf"(?<!\d){code}(?!\d)"
-    # Yearbooks join cells during extraction. The first date is the
-    # announcement, the second is the effective date.
+    # Extracted yearbook cells run together. Require the exact row identity,
+    # effective-date column and the next row or section boundary.
     table = text.partition(f"{day.year}年终止上市的公司")[2]
-    if table and code in locator:
-        effective = rf"{day.year}-0?{day.month}-0?{day.day}(?!\d{{1,5}}(?!\d))"
-        row = code + re.escape(label) + r"\d{4}-\d{1,2}-\d{1,2}" + effective
-        if re.search(row, table) and end in locator:
+    if table and code in locator and end in locator:
+        boundary = rf"(?=$|[^0-9]|{day.year}年|[0-9]{{0,3}}[69][0-9]{{5}}(?![0-9]))"
+        effective = rf"{day.year}-0?{day.month}-0?{day.day}{boundary}"
+        chinese = rf"{day.year}年0?{day.month}月0?{day.day}日"
+        prefix = code + re.escape(label)
+        if re.search(prefix + r"\d{4}-\d{1,2}-\d{1,2}" + effective, table):
             return "table-code-date"
+        if "终止上市实施起始日" in table[:100]:
+            if re.search(prefix + r"\d{4}年\d{1,2}月\d{1,2}日" + chinese, table):
+                return "table-code-date"
+            if "公告刊登日" not in table[:100] and re.search(prefix + effective, table):
+                return "table-code-date"
     action = r"(?:摘牌|终止(?:其股票在本所|在上海证券交易所挂牌|在上海证券交易所)?上市)"
-    clause = rf"(?:{stamp}(?:起|被|于|在|对|公司|其|股票|上海证券交易所|予以|於|深交所){{0,8}}{action}|(?:摘牌日期?|终止上市日期)[:为自]*{stamp})"
+    clause = rf"(?:{stamp}(?:起|被|于|在|对|公司|其|股票|上海证券交易所|上交所|予以|於|深交所){{0,8}}{action}|(?:摘牌日期?|终止上市日期|终止上市暨摘牌日)[:为自]*{stamp})"
     for match in re.finditer(clause, text):
         context = text[max(0, match.start() - 160) : match.end() + 60]
         if re.search(
