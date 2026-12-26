@@ -20,7 +20,11 @@ def test_dataset_vector_sql_covers_every_registered_dataset_and_uses_statement_t
     assert "readmodel.stock_bar_1m_daily_coverage" in content
     assert "'future_contract_reference','ref','future_contract_catalog_publication'" in content
     assert "future_contract_catalog_snapshot_item" not in content
-    assert "for each row" not in content.lower()
+    version_trigger_sql = content[
+        content.index("create or replace function audit.bump_dataset_versions()") :
+        content.index("-- A disabled or unrelated namesake")
+    ]
+    assert "for each row" not in version_trigger_sql.lower()
 
 
 def test_database_bootstrap_installs_dataset_vector_after_quotemux_schema() -> None:

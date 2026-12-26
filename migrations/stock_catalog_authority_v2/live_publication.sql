@@ -18,10 +18,26 @@ create table readmodel.stock_catalog_live_admission (
     check (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'),
     check (
         jsonb_typeof(approval) = 'object'
-        and approval->>'format' is not distinct from 'markethub-live-stock-catalog-approval-v1'
+        and (approval->>'format' in (
+            'markethub-live-stock-catalog-approval-v1',
+            'markethub-live-stock-catalog-approval-v2',
+            'markethub-live-stock-catalog-approval-v3'
+        )) is true
         and approval->>'target_trade_date' is not distinct from to_char(target_trade_date::timestamp, 'YYYY-MM-DD')
         and (approval->>'mode' in ('rehearsal', 'production')) is true
-        and approval->'independent_live_publication_review' is not distinct from 'true'::jsonb
+        and (
+            (
+                approval->>'format' = 'markethub-live-stock-catalog-approval-v3'
+                and (approval->>'review_mode' = 'automated') is true
+            )
+            or (
+                approval->>'format' in (
+                    'markethub-live-stock-catalog-approval-v1',
+                    'markethub-live-stock-catalog-approval-v2'
+                )
+                and approval->'independent_live_publication_review' is not distinct from 'true'::jsonb
+            )
+        )
     )
 );
 

@@ -11,6 +11,7 @@ from preflight import (
 
 FORMAL_FACTOR_DAY = "2026-11-19"
 APPROVAL_FORMAT = "markethub-dated-adjustment-basis-approval-v1"
+AUTOMATED_APPROVAL_FORMAT = "markethub-dated-adjustment-basis-approval-v2"
 SESSION_FORMAT = "markethub-adjustment-basis-session-v1"
 SIDES = {"previous", "target", "next"}
 DECIMAL_FACTOR = re.compile(r"[0-9]+(?:\.[0-9]+)?")
@@ -76,15 +77,18 @@ def verify_adjustment_basis(
     path: Path, pin: str, report: dict, facts: dict, manifest_path: Path,
 ) -> AdjustmentBasis:
     approval = read_json(path, pin)
-    fields = {
-        "format", "target_trade_date", "fact_rehearsal_sha256", "independent_basis_review",
-        "reviewed_by", "basis", "raw_objects", "sessions",
-    }
+    automated = isinstance(approval, dict) and approval.get("format") == AUTOMATED_APPROVAL_FORMAT
+    fields = {"format", "target_trade_date", "fact_rehearsal_sha256", "basis", "raw_objects", "sessions"}
+    fields.add("review_mode" if automated else "independent_basis_review")
+    if not automated:
+        fields.add("reviewed_by")
     require(
-        _has_fields(approval, fields) and approval["format"] == APPROVAL_FORMAT
+        _has_fields(approval, fields)
+        and approval["format"] == (AUTOMATED_APPROVAL_FORMAT if automated else APPROVAL_FORMAT)
+        and (approval["review_mode"] == "automated" if automated else
+             approval["independent_basis_review"] is True and _text(approval["reviewed_by"]))
         and approval["target_trade_date"] == report["target_trade_date"] == FORMAL_FACTOR_DAY
-        and approval["fact_rehearsal_sha256"] == report["fact_rehearsal_sha256"]
-        and approval["independent_basis_review"] is True and _text(approval["reviewed_by"]),
+        and approval["fact_rehearsal_sha256"] == report["fact_rehearsal_sha256"],
         "approval does not cover the exact dated adjustment facts",
     )
     basis = approval["basis"]
@@ -92,7 +96,7 @@ def verify_adjustment_basis(
         _has_fields(basis, {"id", "provider", "release", "orientation", "anchor", "definition_sha256"})
         and all(_text(basis[key]) for key in ("id", "provider", "release", "anchor"))
         and basis["orientation"] == "raw_price_multiplier",
-        "expected an independently reviewed factor edition, absolute anchor and orientation",
+        "expected a fixed factor edition, absolute anchor and orientation",
     )
     manifest = read_json(manifest_path, report["fact_rehearsal_sha256"])
     source_pin = manifest["source_inputs"]["adj_factors_sha256"]

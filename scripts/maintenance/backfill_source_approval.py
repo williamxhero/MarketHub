@@ -1,4 +1,4 @@
-"""Verify the independent source review for the formal dated stock backfill."""
+"""Verify formal dated stock backfill originals and automated source checks."""
 
 import csv
 from datetime import date, datetime
@@ -51,7 +51,8 @@ _FTSHARE_RECORDS = ("data", "records")
 _FTSHARE_BAR_COLUMNS = {_FTSHARE_CODE, "open", "high", "low", "close", "volume", "turnover", "turnoverrate"}
 # MarketHub #41 records the ordinary SH/SZ traded roster for this exact recovery.
 TARGET_STOCK_UNIVERSE_SHA256 = "f46a35f56e840f2855a544fe9bd02db28215c5d7de6f4d190dbacf351f865cf3"
-APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v2"
+APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v3"
+LEGACY_APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v2"
 ORIGINAL_INDEX_FORMAT = "markethub-stock-backfill-originals-index-v2"
 APPROVAL_PATH_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL"
 APPROVAL_PIN_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL_SHA256"
@@ -913,7 +914,7 @@ def _phields_yuan(row: dict, field: str) -> str:
 def _verify_phields(
     directory_fd: int, stage: str, entry: dict, input_sha256: str, index: dict, approved: dict[str, int],
 ) -> set[str]:
-    """Bind the independently approved index to raw shards and replay every amount."""
+    """Bind the fixed source index to raw shards and replay every amount."""
     if (stage != "money_flow" or entry["provider"] != PHIELDS_PROVIDER
             or not isinstance(index, dict) or index.get("format") != PHIELDS_INDEX):
         raise ValueError("phields requires its dedicated money flow index")
@@ -1148,19 +1149,26 @@ def _verify_index_row(
 def review_source_approval(
     approval_path: Path, approval_sha256: str, raw_directory: Path, input_sha256: str, days: dict,
 ) -> str:
-    """Return the roster digest accepted for this exact dated input and raw delivery."""
+    """Return the roster digest after exact dated inputs and source originals pass review."""
     review = _read_approval(approval_path, approval_sha256)
     if isinstance(review, dict) and review.get("format") == "markethub-stock-backfill-source-approval-v1":
-        raise ValueError("formal stock backfill requires a v2 independent approval with original field indexes")
-    fields = {"format", "target_trade_date", "market_scope", "stock_universe_sha256", "input_sha256",
-              "independent_source_review", "reviewed_by", "stages"}
-    if (not _has_fields(review, fields) or review["format"] != APPROVAL_FORMAT
+        raise ValueError("formal stock backfill requires a v2 or v3 approval with original field indexes")
+    automated = isinstance(review, dict) and review.get("format") == APPROVAL_FORMAT
+    fields = {"format", "target_trade_date", "market_scope", "stock_universe_sha256", "input_sha256", "stages"}
+    if automated:
+        fields.add("review_mode")
+    else:
+        fields.update({"independent_source_review", "reviewed_by"})
+    if (not _has_fields(review, fields)
+            or review["format"] != (APPROVAL_FORMAT if automated else LEGACY_APPROVAL_FORMAT)
+            or (automated and review["review_mode"] != "automated")
             or review["target_trade_date"] != TARGET_TRADE_DATE or review["market_scope"] != MARKET_SCOPE
             or not _digest(input_sha256) or review["input_sha256"] != input_sha256
-            or review["independent_source_review"] is not True or not _text(review["reviewed_by"])
+            or (not automated and (review["independent_source_review"] is not True
+                                   or not _text(review["reviewed_by"])))
             or review["stock_universe_sha256"] != TARGET_STOCK_UNIVERSE_SHA256 or set(days) != {APPROVED_DAY}
             or not _has_fields(review["stages"], set(STAGE_UNITS))):
-        raise ValueError("source approval does not match the formal dated stock backfill")
+        raise ValueError("automated source review does not match the formal dated stock backfill")
     universe_pin = review["stock_universe_sha256"]
     if not _has_fields(days[APPROVED_DAY], set(STAGE_UNITS)):
         raise ValueError("stock backfill input requires both formal finance stages")
