@@ -697,18 +697,28 @@ def _replay_source_index(directory: Path, receipt_pin: str, index_pin: str) -> l
         matched = set()
         unresolved = []
         for pin, pointers in by_pin.items():
+            parse_error = None
             try:
                 raw = _read_pinned(directory / f"{pin}.raw", pin, direct_local=True)
-            except EvidenceError:
+            except EvidenceError as exc:
                 # The structural pass has already verified the raw bytes. Binary
                 # originals have no JSON paths and require a source-specific reader.
                 raw = None
+                parse_error = str(exc)
             for number, expected, locator in pointers:
                 row = _source_row(raw, partition, locator)
                 if isinstance(row, dict) and _canonical_sha256(row) == expected:
                     matched.add(number)
                 else:
-                    unresolved.append({"row": number, "sha256": pin, "locator": locator})
+                    if parse_error is not None:
+                        reason = "original is not valid JSON or uses an unsupported binary format"
+                    elif row is None:
+                        reason = "JSON partition locator did not resolve to an object"
+                    else:
+                        reason = "located JSON row digest differs from the normalized row"
+                    unresolved.append({
+                        "row": number, "sha256": pin, "locator": locator, "reason": reason,
+                    })
         checks.append({
             "receipt_sha256": receipt_pin, "partition": partition,
             "rows": len(binding["rows"]), "matched_rows": len(matched),
@@ -821,9 +831,11 @@ def _automated_report(target: date, manifest_pin: str, manifest: dict, directory
             checks.append(check)
             scope = {"receipt_sha256": receipt_pin, "partition": check["partition"]}
             if check["unresolved_references"]:
+                reasons = sorted({item["reason"] for item in check["unresolved_references"]})
                 admission_blockers.append({
                     **scope, "stage": "locator",
                     "reason": f"{check['partition']} has {len(check['unresolved_references'])} unresolved source references",
+                    "details": reasons,
                 })
             gap = _coverage_gap(directory, check, captures)
             check["coverage_verified"] = gap is None
