@@ -722,6 +722,7 @@ def _automated_report(target: date, manifest_pin: str, manifest: dict, directory
         "review_mode": "automated-structural",
         "target_trade_date": target.isoformat(),
         "evidence_manifest_sha256": manifest_pin,
+        "approval_sha256": manifest_pin,
         "cutoff": CUTOFF_ID,
         "markets": market_reports,
         "blockers": blockers,
@@ -1093,17 +1094,10 @@ def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
         raise EvidenceError("dated catalog schema does not enforce the approved immutability guards")
 
 
-def _verify_live_catalog_schema(
-    cursor, dated_ddl: str, live_ddl: str, audit_ddl: str, *, calendar_approval: bool = False,
-) -> None:
-    """Verify the existing schema before publishing another live catalog."""
-    _verify_dated_catalog_schema(cursor, dated_ddl)
-    _lock_standalone_catalog_relations(cursor, "readmodel.stock_catalog_live_admission")
+def _live_admission_checks() -> tuple[dict, dict]:
     approval_format = (
         "(((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v1'::text, "
         "'markethub-live-stock-catalog-approval-v2'::text, 'markethub-live-stock-catalog-approval-v3'::text])) IS TRUE)"
-        if calendar_approval else
-        "(NOT ((approval ->> 'format'::text) IS DISTINCT FROM 'markethub-live-stock-catalog-approval-v1'::text))"
     )
     expected = {
         ("stock_catalog_version", "stock_catalog_version_live_admitted_check"):
@@ -1121,15 +1115,13 @@ def _verify_live_catalog_schema(
             "(NOT ((approval ->> 'target_trade_date'::text) IS DISTINCT FROM "
             "to_char((target_trade_date)::timestamp without time zone, 'YYYY-MM-DD'::text))) AND "
             "(((approval ->> 'mode'::text) = ANY (ARRAY['rehearsal'::text, 'production'::text])) IS TRUE) AND "
-            "((((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v3'::text) AND "
-            "((approval ->> 'review_mode'::text) = 'automated'::text)) OR "
+            "((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v3'::text) AND "
+            "(((approval ->> 'review_mode'::text) = 'automated'::text) IS TRUE)) OR "
             "(((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v1'::text, "
             "'markethub-live-stock-catalog-approval-v2'::text])) AND "
             "(NOT ((approval -> 'independent_live_publication_review'::text) IS DISTINCT FROM 'true'::jsonb))))))",
     }
-    if not _catalog_schema_checks(cursor, expected):
-        raise EvidenceError("live catalog schema does not enforce the approved data constraints")
-    if calendar_approval and not _catalog_schema_checks(cursor, {
+    calendar = {
         ("stock_catalog_live_admission", "stock_catalog_live_admission_calendar_check"):
             "CHECK (((((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v2'::text, "
             "'markethub-live-stock-catalog-approval-v3'::text])) IS TRUE) AND "
@@ -1139,8 +1131,21 @@ def _verify_live_catalog_schema(
             "(((approval #>> '{calendar_approval_sha256,SZSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
             "((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) IS DISTINCT FROM "
             "(approval #>> '{calendar_approval_sha256,SZSE,0}'::text[])))) NOT VALID",
-    }, validated=False):
-        raise EvidenceError("live catalog schema does not require independent approvals for new admissions")
+    }
+    return expected, calendar
+
+
+def _verify_live_catalog_schema(
+    cursor, dated_ddl: str, live_ddl: str, audit_ddl: str, *, calendar_approval: bool = False,
+) -> None:
+    """Verify the existing schema before publishing another live catalog."""
+    _verify_dated_catalog_schema(cursor, dated_ddl)
+    _lock_standalone_catalog_relations(cursor, "readmodel.stock_catalog_live_admission")
+    expected, calendar = _live_admission_checks()
+    if not _catalog_schema_checks(cursor, expected):
+        raise EvidenceError("live catalog schema does not enforce the approved data constraints")
+    if calendar_approval and not _catalog_schema_checks(cursor, calendar, validated=False):
+        raise EvidenceError("live catalog schema does not enforce calendar evidence for new admissions")
 
     admission_fields = cursor.execute(
         """

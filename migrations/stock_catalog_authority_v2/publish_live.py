@@ -499,15 +499,12 @@ def _install_schema(connection, lifecycle, members, tuple_row) -> None:
         ):
             lifecycle._verify_dated_catalog_schema(cursor, dated)
             cursor.execute(live)
-        upgraded = cursor.execute("""
-            select exists (
-                select 1 from pg_catalog.pg_constraint
-                where conrelid = pg_catalog.to_regclass('readmodel.stock_catalog_live_admission')
-                  and conname = 'stock_catalog_live_admission_calendar_check'
-            )
-        """).fetchone()[0]
-        if not upgraded:
             lifecycle._verify_live_catalog_schema(cursor, dated, live, rehearsal)
+        expected, calendar_checks = lifecycle._live_admission_checks()
+        if not (
+            lifecycle._catalog_schema_checks(cursor, expected)
+            and lifecycle._catalog_schema_checks(cursor, calendar_checks, validated=False)
+        ):
             cursor.execute(calendar)
         lifecycle._verify_live_catalog_schema(
             cursor, dated, live, rehearsal, calendar_approval=True

@@ -28,7 +28,7 @@ create table readmodel.stock_catalog_live_admission (
         and (
             (
                 approval->>'format' = 'markethub-live-stock-catalog-approval-v3'
-                and approval->>'review_mode' = 'automated'
+                and (approval->>'review_mode' = 'automated') is true
             )
             or (
                 approval->>'format' in (
