@@ -1,4 +1,4 @@
-"""Reconcile dated A-share evidence with manual attestations or automated checks."""
+"""Automatically reconcile dated A-share evidence and verify release bindings."""
 
 from __future__ import annotations
 
@@ -613,9 +613,9 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     }, "approval")
     if approval["format"] != APPROVAL_FORMAT or approval["scope"] != SCOPE or approval["cutoff"] != CUTOFF_ID:
         raise EvidenceError("approval format, scope or cutoff differs")
-    review = _members(approval["review"], REVIEW_FIELDS, "independent review attestations")
+    review = _members(approval["review"], REVIEW_FIELDS, "legacy review attestations")
     if not all(value is True for value in review.values()):
-        raise EvidenceError("independent review attestations must all be affirmative")
+        raise EvidenceError("legacy review attestations must all be affirmative")
     transfer_pins = [_digest(value, "approved transfer") for value in _list(
         approval["transfers_sha256"], "approved transfers",
     )]
@@ -630,7 +630,7 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     source_indexes = {} if target == FORMAL_DATED_RECOVERY_DAY else None
     for market in MARKETS:
         if market not in markets:
-            blockers.append({"market": market, "reason": "independently approved evidence is missing"})
+            blockers.append({"market": market, "reason": "approved evidence is missing"})
             continue
         try:
             receipt, rows = _reconcile_market(markets[market], directory, market, target, source_indexes=source_indexes)
@@ -743,7 +743,7 @@ def _coverage_gap(directory: Path, check: dict, captures: dict) -> str | None:
     partition = check["partition"]
     originals = check["coverage_originals"]
     if len(originals) != 1 or originals[0] not in captures:
-        return "missing independently pinned acquisition export"
+        return "missing pinned acquisition export"
     pin = originals[0]
     receipt_pin = check["receipt_sha256"]
     receipt = _read_pinned(directory / f"{receipt_pin}.json", receipt_pin, direct_local=True)
@@ -980,7 +980,7 @@ def _review_release(
     if any(value is None for value in supplied):
         raise EvidenceError("release review requires the archive, release receipt, runtime replay and pinned release approval")
 
-    pin = _digest(args.release_approval_sha256, "independently retained release approval")
+    pin = _digest(args.release_approval_sha256, "release approval")
     approval_doc = _read_pinned(args.release_approval, pin)
     fields = {
         "format", "target_trade_date", "archive_sha256", "release_inputs", "release_receipt_sha256",
@@ -1580,7 +1580,7 @@ def _require_local_catalog_dsn(dsn: str, *, approved_database: str | None = None
     if approved_database is not None and database != approved_database:
         raise EvidenceError("catalog database name differs from live publication approval")
     if not rehearsal and (approved_database is None or database.endswith("_rehearsal")):
-        raise EvidenceError("actual publication requires an independently approved service database")
+        raise EvidenceError("production publication requires a manifest-named database outside rehearsal")
 
     def local_host(value: str, *, address: bool = False) -> bool:
         if not value or "," in value or "[" in value or "]" in value:
@@ -1658,7 +1658,7 @@ def main() -> int:
     parser.add_argument("--approval-sha256")
     parser.add_argument(
         "--automated-evidence-manifest", type=Path,
-        help="run structural and provenance checks without human attestations; never grants production admission",
+        help="run automated structural and provenance checks; never grants production admission",
     )
     parser.add_argument("--evidence-root", required=True, type=Path)
     release = parser.add_argument_group("optional release review", "Supply all five arguments to bind the catalog to a release.")
@@ -1678,7 +1678,7 @@ def main() -> int:
     try:
         target = _day(args.target_trade_date, "target trade date")
         if bool(args.automated_evidence_manifest) == bool(args.approval or args.approval_sha256):
-            raise EvidenceError("supply either an automated evidence manifest or both independent approval arguments")
+            raise EvidenceError("supply either an automated evidence manifest or both legacy approval arguments")
         if args.automated_evidence_manifest:
             manifest_path = args.automated_evidence_manifest
             try:
@@ -1718,7 +1718,7 @@ def main() -> int:
             pin = sha256(manifest_bytes).hexdigest()
         else:
             if args.approval is None or args.approval_sha256 is None:
-                raise EvidenceError("independent approval path and SHA-256 are both required")
+                raise EvidenceError("legacy approval path and SHA-256 are both required")
             approval = _read_pinned(args.approval, _digest(args.approval_sha256, "approval"))
             pin = args.approval_sha256
         if args.stage_dated_rehearsal and not args.record_rehearsal:
