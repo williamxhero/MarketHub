@@ -238,6 +238,26 @@ def atomic_write(path: Path, data: bytes, ref: os.stat_result) -> None:
             pass
 
 
+def update_release_env(original: bytes, old: Path, new: Path) -> bytes:
+    fields = {
+        b"MARKETHUB_RELEASE": old.name.encode(),
+        b"MARKETHUB_CODE_ROOT": bytes(old),
+        b"QUOTEMUX_PACKAGE_REPO_SPEC": bytes(old / "QuoteMux_Packages"),
+        b"PYTHONPATH": b":".join(bytes(old / part) for part in (
+            "MarketHub/services/markethub_api", "QuoteMux/src", "MarketHub/services/markethub_api/src")),
+    }
+    seen = set()
+    lines = original.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        key, sep, value = line.rstrip(b"\r\n").partition(b"=")
+        if key not in fields:
+            continue
+        require(key not in seen and sep and value == fields[key], "ambiguous or stale release environment")
+        seen.add(key)
+        lines[index] = line.replace(old.name.encode(), new.name.encode()) if key == b"MARKETHUB_RELEASE" else line.replace(bytes(old), bytes(new))
+    return b"".join(lines)
+
+
 def update_unit(original: bytes, app: Path, release: str) -> bytes:
     text = original.decode("utf-8")
     replacements = {
@@ -565,6 +585,11 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
     require(not (app / "releases" / release).exists(), "target release already exists")
     expected_unit = update_unit(baseline["unit"], app, release)
 
+    env_identity, original_env = exact_file(env)
+    require(env_identity == baseline["env_id"] and hashlib.sha256(original_env).hexdigest() == baseline["env_hash"],
+            "environment changed before recovery")
+    next_env = update_release_env(original_env, Path(baseline["target"]), app / "releases" / release)
+    expected_env = original_env
     held = []
     for path in locks:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -579,7 +604,7 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
             require(identity(os.fstat(fd)) == original_id and identity(path.lstat()) == original_id,
                     "cutover lock changed during recovery")
         env_id, env_bytes = exact_file(env)
-        require(env_id == baseline["env_id"] and hashlib.sha256(env_bytes).hexdigest() == baseline["env_hash"],
+        require(env_id == env_identity and env_bytes == expected_env,
                 "deployment environment changed")
         if switched:
             require((app / "current").resolve(strict=True) == candidate, "candidate link changed")
@@ -655,6 +680,12 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
         unit_changed = True
         atomic_write(unit_path, expected_unit, unit_ref)
         verify_all(check_release=False)
+        if next_env != original_env:
+            expected_env = next_env
+            atomic_write(env, next_env, env.stat())
+            env_identity, observed = exact_file(env)
+            require(observed == next_env, "release environment write mismatch")
+            verify_all(check_release=False)
         run_systemctl("daemon-reload")
         verify_recovery_stop_policy(unit_name)
         verify_recovery_unit_environment(unit_name, recovery_dropin.gate_path)
@@ -724,6 +755,13 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
                     os.symlink(baseline["target"], temp_link)
                     os.replace(temp_link, current)
                     switched = False
+                if expected_env != original_env:
+                    observed_id, observed = exact_file(env)
+                    if observed == next_env:
+                        atomic_write(env, original_env, env.stat())
+                        env_identity, observed = exact_file(env)
+                    require(observed == original_env, "refusing to overwrite changed environment")
+                    expected_env = original_env
                 if unit_changed:
                     atomic_write(unit_path, baseline["unit"], unit_path.stat())
                     unit_changed = False
