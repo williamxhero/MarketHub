@@ -1487,6 +1487,46 @@ def _source_observed_at(result: dict, directory: Path) -> datetime:
     )
 
 
+def _review_bound_release(args: argparse.Namespace, target: date, pin: str, result: dict) -> None:
+    """Report archive and roster checks even when the catalog cannot be staged."""
+    try:
+        release = _review_release(args, target, pin)
+        if release is None:
+            if args.record_rehearsal:
+                raise EvidenceError("catalog rehearsal requires a verified release")
+            return
+        if args.automated_evidence_manifest:
+            result["release_checks"] = {"archive_verified": True, "archive_sha256": release["archive_sha256"]}
+        ordinary = None
+        if args.ordinary_facts_review is not None:
+            if "membership" not in result:
+                raise EvidenceError("ordinary facts require a structurally verified catalog membership")
+            ordinary = _review_ordinary_facts(
+                args.ordinary_facts_review, release["ordinary_facts_review_sha256"], target, result["membership"],
+            )
+            if args.automated_evidence_manifest:
+                result["release_checks"]["ordinary_facts_verified"] = True
+        if result["decision"] != "evidence-verified":
+            return
+        if args.automated_evidence_manifest and result.get("source_authority_semantics_verified") is not True:
+            raise EvidenceError("catalog source replay is incomplete")
+        result["release"] = release
+        if ordinary is not None:
+            result["ordinary_facts_review"] = ordinary
+        if args.review_formal_dated_recovery:
+            result["formal_dated_recovery_reviewed"] = True
+        if args.record_rehearsal:
+            observed_at = _source_observed_at(result, args.evidence_root) if args.stage_dated_rehearsal else None
+            result["rehearsal"] = _record_catalog_rehearsal(result, dated_observed_at=observed_at)
+    except (EvidenceError, OSError) as exc:
+        if not args.automated_evidence_manifest:
+            raise
+        result["decision"] = result["admission_decision"] = "no-go"
+        result.pop("formal_dated_recovery_reviewed", None)
+        result["admission_blockers"].append({"stage": "release", "reason": str(exc)})
+        result.setdefault("release_checks", {"archive_verified": False})["error"] = str(exc)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-trade-date", required=True)
@@ -1565,31 +1605,12 @@ def main() -> int:
             raise EvidenceError("offline dated review cannot be combined with rehearsal recording")
         if args.review_formal_dated_recovery and target != FORMAL_DATED_RECOVERY_DAY:
             raise EvidenceError(f"formal dated recovery review requires target {FORMAL_DATED_RECOVERY_DAY}")
-        if args.automated_evidence_manifest and any((args.release_archive, args.release_receipt, args.runtime_replay,
-                                                     args.release_approval, args.release_approval_sha256,
-                                                     args.ordinary_facts_review, args.review_dated_rehearsal,
-                                                     args.review_formal_dated_recovery, args.record_rehearsal,
-                                                     args.stage_dated_rehearsal)):
-            raise EvidenceError("automated catalog evidence review cannot approve a release or record a rehearsal")
-        release_review = None if args.automated_evidence_manifest else _review_release(args, target, pin)
-        if args.record_rehearsal and release_review is None:
-            raise EvidenceError("catalog rehearsal requires a verified release")
         result = (
             _automated_report(target, pin, manifest, args.evidence_root)
             if args.automated_evidence_manifest
             else _report(target, pin, approval, args.evidence_root)
         )
-        if release_review is not None and result["decision"] == "evidence-verified":
-            result["release"] = release_review
-            if args.ordinary_facts_review is not None:
-                result["ordinary_facts_review"] = _review_ordinary_facts(
-                    args.ordinary_facts_review, release_review["ordinary_facts_review_sha256"], target, result["membership"],
-                )
-            if args.review_formal_dated_recovery:
-                result["formal_dated_recovery_reviewed"] = True
-            if args.record_rehearsal:
-                observed_at = _source_observed_at(result, args.evidence_root) if args.stage_dated_rehearsal else None
-                result["rehearsal"] = _record_catalog_rehearsal(result, dated_observed_at=observed_at)
+        _review_bound_release(args, target, pin, result)
     except (EvidenceError, OSError) as exc:
         result = {
             "decision": "no-go", "target_trade_date": args.target_trade_date,
