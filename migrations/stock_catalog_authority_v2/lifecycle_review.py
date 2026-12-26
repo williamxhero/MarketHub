@@ -710,8 +710,15 @@ def _automated_report(target: date, manifest_pin: str, manifest: dict, directory
             duplicates = sorted(code for code, count in counts.items() if count > 1)
             if duplicates:
                 blockers.append({"reason": "catalog codes conflict between markets", "codes": duplicates})
+    structural_decision = "no-go" if blockers else "automated-evidence-verified"
+    admission_blockers = [*blockers]
+    if not blockers:
+        admission_blockers.append({
+            "reason": "source authority semantics are not verified by the current evidence format",
+        })
     result = {
-        "decision": "no-go" if blockers else "automated-evidence-verified",
+        "decision": "no-go" if admission_blockers else structural_decision,
+        "structural_decision": structural_decision,
         "review_mode": "automated-structural",
         "target_trade_date": target.isoformat(),
         "evidence_manifest_sha256": manifest_pin,
@@ -721,9 +728,7 @@ def _automated_report(target: date, manifest_pin: str, manifest: dict, directory
         "production_admission": False,
         "source_authority_semantics_verified": False,
         "admission_decision": "no-go",
-        "admission_blockers": [*blockers, {
-            "reason": "source authority semantics are not verified by the current evidence format",
-        }],
+        "admission_blockers": admission_blockers,
     }
     if not blockers:
         result["membership"] = members

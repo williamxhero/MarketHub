@@ -234,9 +234,13 @@ def _inspect(args, lifecycle):
     else:
         review = lifecycle._report(target, catalog_pin, catalog_evidence, args.evidence_root)
     if review["decision"] not in {"evidence-verified", "automated-evidence-verified"}:
-        reasons = [blocker["reason"] for blocker in review["blockers"]]
+        reasons = [
+            blocker["reason"]
+            for blocker in review.get("admission_blockers", review["blockers"])
+        ]
         raise LivePublicationError(
-            "the Shanghai and Shenzhen catalog review failed: " + " | ".join(reasons)
+            "the Shanghai and Shenzhen catalog review failed: "
+            + (" | ".join(reasons) if reasons else "no machine-verifiable admission")
         )
     if review.get("source_authority_semantics_verified") is False:
         raise LivePublicationError(
