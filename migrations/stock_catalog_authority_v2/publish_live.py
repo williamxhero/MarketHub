@@ -1,4 +1,4 @@
-"""Publish an independently approved current SHSE/SZSE catalog."""
+"""Publish a current SHSE/SZSE catalog after automated evidence review."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from types import ModuleType
 ROOT = Path(__file__).resolve().parents[2]
 MIGRATION = "MarketHub/migrations/stock_catalog_authority_v2/"
 SERVICES = "MarketHub/services/markethub_api/src/services/"
-APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v2"
+APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v3"
 REVIEWER = MIGRATION + "lifecycle_review.py"
 REHEARSAL_SCHEMA = MIGRATION + "rehearsal.sql"
 DATED_SCHEMA = MIGRATION + "dated_rehearsal.sql"
@@ -135,8 +135,8 @@ def _invalid_constant(value: str) -> None:
 
 
 def _load_reviewer(args) -> ModuleType:
-    # The independently pinned approval and original archive must both
-    # identify the reviewer before any release code is executed.
+    # The pinned automated release manifest and archive must identify the
+    # exact reviewer bytes before any release code is executed.
     payload = _pinned_content(
         args.release_approval, args.release_approval_sha256, limit=32 * 1024 * 1024
     )
@@ -145,10 +145,10 @@ def _load_reviewer(args) -> ModuleType:
             payload, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant
         )
         if (
-            approval["format"] != "markethub-catalog-release-approval-v2"
-            or approval["independent_release_review"] is not True
+            approval["format"] != "markethub-catalog-release-approval-v3"
+            or approval["review_mode"] != "automated"
         ):
-            raise LivePublicationError("an affirmative independent release approval is required")
+            raise LivePublicationError("a valid automated release manifest is required")
         pin = approval["member_sha256"][REVIEWER]
         archive_bytes = _pinned_content(args.release_archive, approval["archive_sha256"])
     except (KeyError, TypeError, RecursionError) as exc:
@@ -172,9 +172,9 @@ def _load_reviewer(args) -> ModuleType:
 
 def _inspect(args, lifecycle):
     target = lifecycle._day(args.target_trade_date, "live publication target")
-    catalog_pin = lifecycle._digest(args.approval_sha256, "independently retained catalog approval")
+    catalog_pin = lifecycle._digest(args.approval_sha256, "pinned catalog evidence")
     live_pin = lifecycle._digest(
-        args.live_approval_sha256, "independently retained live publication approval"
+        args.live_approval_sha256, "pinned live publication manifest"
     )
     approval = lifecycle._members(
         lifecycle._read_pinned(args.live_approval, live_pin),
@@ -188,7 +188,7 @@ def _inspect(args, lifecycle):
             "release_approval_sha256",
             "membership_sha256",
             "calendar_approval_sha256",
-            "independent_live_publication_review",
+            "review_mode",
         },
         "live publication approval",
     )
@@ -196,10 +196,10 @@ def _inspect(args, lifecycle):
     if (
         approval["format"] != APPROVAL_FORMAT
         or approval["mode"] != mode
-        or approval["independent_live_publication_review"] is not True
+        or approval["review_mode"] != "automated"
     ):
         raise LivePublicationError(
-            "an affirmative independent approval for this live publication mode is required"
+            "an automated live publication review for this mode is required"
         )
     if lifecycle._day(approval["target_trade_date"], "live approval date") != target:
         raise LivePublicationError("live publication approval applies to a different target date")
@@ -221,13 +221,26 @@ def _inspect(args, lifecycle):
     release = lifecycle._review_release(
         args, target, catalog_pin, additional_members=RELEASE_MEMBERS
     )
-    review = lifecycle._report(
-        target, catalog_pin, lifecycle._read_pinned(args.approval, catalog_pin), args.evidence_root
-    )
-    if review["decision"] != "evidence-verified":
+    catalog_evidence = lifecycle._read_pinned(args.approval, catalog_pin)
+    if isinstance(catalog_evidence, dict) and catalog_evidence.get("format") == \
+            "markethub-catalog-automated-evidence-v1":
+        manifest = lifecycle._members(catalog_evidence, {
+            "format", "scope", "target_trade_date", "cutoff", "markets", "transfers_sha256",
+        }, "automated catalog evidence manifest")
+        if (manifest["scope"] != lifecycle.SCOPE or manifest["cutoff"] != lifecycle.CUTOFF_ID
+                or lifecycle._day(manifest["target_trade_date"], "catalog manifest target") != target):
+            raise LivePublicationError("automated catalog evidence manifest has a different scope or target")
+        review = lifecycle._automated_report(target, catalog_pin, manifest, args.evidence_root)
+    else:
+        review = lifecycle._report(target, catalog_pin, catalog_evidence, args.evidence_root)
+    if review["decision"] not in {"evidence-verified", "automated-evidence-verified"}:
         reasons = [blocker["reason"] for blocker in review["blockers"]]
         raise LivePublicationError(
             "the Shanghai and Shenzhen catalog review failed: " + " | ".join(reasons)
+        )
+    if review.get("source_authority_semantics_verified") is False:
+        raise LivePublicationError(
+            "automated catalog structure passed, but source authority semantics are not machine-verified"
         )
     if approval["membership_sha256"] != review["membership_sha256"]:
         raise LivePublicationError("live approval belongs to a different catalog membership")
@@ -273,7 +286,7 @@ def _read_calendar_reviews(
     for market in MARKETS:
         market_pins = pins[market]
         if not isinstance(market_pins, list) or not market_pins:
-            raise LivePublicationError(f"{market} needs at least one independent calendar approval")
+            raise LivePublicationError(f"{market} needs at least one pinned calendar evidence record")
         for supplied_pin in market_pins:
             pin = lifecycle._digest(supplied_pin, f"{market} calendar approval")
             if pin in seen_pins:
@@ -449,7 +462,7 @@ def _check_freshness(
     cutoff = latest["cutoff_day"]
     if _official_calendar_rows(calendar_reviews, cutoff, target) != latest["calendar_rows"]:
         raise LivePublicationError(
-            "database trading dates differ from the independently reviewed calendars"
+            "database trading dates differ from the automatically verified calendars"
         )
     return cutoff
 

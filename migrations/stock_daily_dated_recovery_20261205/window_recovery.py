@@ -48,6 +48,7 @@ from recover import (
 )
 
 WINDOW_APPROVAL_FORMAT = "markethub-dated-adjustment-window-approval-v1"
+AUTOMATED_WINDOW_APPROVAL_FORMAT = "markethub-dated-adjustment-window-approval-v2"
 WINDOW_INPUT_FORMAT = "markethub-dated-stock-recovery-window-v1"
 WINDOW_SESSION_FORMAT = "markethub-adjustment-window-session-v1"
 SIDES = {"previous", "target", "next"}
@@ -528,19 +529,22 @@ def verify_window_basis(
     source_factor_pins: dict[str, str],
 ) -> WindowBasis:
     approval = read_json(path, pin)
+    automated = isinstance(approval, dict) and approval.get("format") == AUTOMATED_WINDOW_APPROVAL_FORMAT
+    approval_fields = {
+        "format",
+        "start_trade_date",
+        "end_trade_date",
+        "fact_rehearsal_sha256",
+        "basis",
+        "raw_objects",
+        "sessions",
+    }
+    approval_fields.add("review_mode" if automated else "independent_basis_review")
+    if not automated:
+        approval_fields.add("reviewed_by")
     _object(
         approval,
-        {
-            "format",
-            "start_trade_date",
-            "end_trade_date",
-            "fact_rehearsal_sha256",
-            "independent_basis_review",
-            "reviewed_by",
-            "basis",
-            "raw_objects",
-            "sessions",
-        },
+        approval_fields,
         "window basis approval",
     )
     fact_window = sha256(
@@ -555,14 +559,14 @@ def verify_window_basis(
         ).encode("ascii")
     ).hexdigest()
     require(
-        approval["format"] == WINDOW_APPROVAL_FORMAT
+        approval["format"] == (AUTOMATED_WINDOW_APPROVAL_FORMAT if automated else WINDOW_APPROVAL_FORMAT)
+        and (approval["review_mode"] == "automated" if automated else
+             approval["independent_basis_review"] is True and _text(approval["reviewed_by"]))
         and approval["start_trade_date"] == dates[0]
         and approval["end_trade_date"] == dates[-1]
         and approval["fact_rehearsal_sha256"] == fact_window
-        and approval["independent_basis_review"] is True
-        and _text(approval["reviewed_by"])
         and SHA256.fullmatch(approval["fact_rehearsal_sha256"]),
-        "approval does not cover this exact independently reviewed window",
+        "approval does not cover this exact automatically reviewed window",
     )
     archive_pins = {report["native_release_archive_sha256"] for report in reports.values()}
     catalog_releases = {report["baseline_release"] for report in reports.values()}

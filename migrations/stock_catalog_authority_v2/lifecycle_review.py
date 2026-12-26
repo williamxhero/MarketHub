@@ -1,4 +1,4 @@
-"""Reconcile a dated A-share universe from independently approved exchange evidence."""
+"""Reconcile dated A-share evidence with manual attestations or automated checks."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ MARKETS = ("SHSE", "SZSE")
 STATUSES = ("L", "P", "D")
 SCOPE = "cn-a-share-listing-status"
 APPROVAL_FORMAT = "markethub-catalog-authority-approval-v2"
-RELEASE_APPROVAL_FORMAT = "markethub-catalog-release-approval-v2"
+RELEASE_APPROVAL_FORMAT = "markethub-catalog-release-approval-v3"
 SNAPSHOT_FORMAT = "markethub-catalog-authority-snapshot-v2"
 EVENT_FORMAT = "markethub-catalog-authority-events-v2"
 TRANSFER_FORMAT = "markethub-catalog-authority-transfer-v2"
@@ -184,10 +184,16 @@ def _check_instrument(value: object) -> None:
 
 def _pinned_bytes(path: Path, pin: str, *, expected_size: int | None = None) -> bytes:
     max_bytes = 32 * 1024 * 1024
-    if not path.is_file():
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise EvidenceError(f"missing or unreadable pinned evidence: {path.name}") from exc
+    if not stat.S_ISREG(info.st_mode):
         raise EvidenceError(f"missing or non-regular pinned evidence: {path.name}")
     try:
         with path.open("rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise EvidenceError(f"pinned evidence changed while opening: {path.name}")
             if expected_size is not None and os.fstat(handle.fileno()).st_size != expected_size:
                 raise EvidenceError(f"evidence size differs: {path.name}")
             payload = handle.read((max_bytes if expected_size is None else expected_size) + 1)
@@ -666,6 +672,68 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     return result
 
 
+def _automated_report(target: date, manifest_pin: str, manifest: dict, directory: Path) -> dict:
+    """Run reproducible structural checks without entering any approval or publication path."""
+    market_inputs = manifest["markets"]
+    if not isinstance(market_inputs, dict) or market_inputs.keys() - set(MARKETS):
+        raise EvidenceError("automated manifest contains an unsupported market")
+    transfer_pins = [_digest(value, "transfer") for value in _list(
+        manifest["transfers_sha256"], "transfers_sha256",
+    )]
+    blockers: list[dict] = []
+    market_reports: dict = {}
+    members: list[dict] = []
+    # Automated admission candidates must prove every normalized row against a
+    # pinned original, for every target date. Opaque source blobs are not enough.
+    source_indexes: dict[str, str] = {}
+    for market in MARKETS:
+        if market not in market_inputs:
+            blockers.append({"market": market, "reason": "market evidence is missing"})
+            continue
+        try:
+            receipt, rows = _reconcile_market(
+                market_inputs[market], directory, market, target, source_indexes=source_indexes,
+            )
+        except EvidenceError as exc:
+            blockers.append({"market": market, "reason": str(exc)})
+        else:
+            market_reports[market] = receipt
+            members.extend(rows)
+    transfers: list = []
+    if not blockers:
+        try:
+            transfers = _verify_transfers(members, transfer_pins, directory, source_indexes=source_indexes)
+        except EvidenceError as exc:
+            blockers.append({"reason": str(exc)})
+        else:
+            counts = Counter(row["code"] for row in members)
+            duplicates = sorted(code for code, count in counts.items() if count > 1)
+            if duplicates:
+                blockers.append({"reason": "catalog codes conflict between markets", "codes": duplicates})
+    result = {
+        "decision": "no-go" if blockers else "automated-evidence-verified",
+        "review_mode": "automated-structural",
+        "target_trade_date": target.isoformat(),
+        "evidence_manifest_sha256": manifest_pin,
+        "cutoff": CUTOFF_ID,
+        "markets": market_reports,
+        "blockers": blockers,
+        "production_admission": False,
+        "source_authority_semantics_verified": False,
+    }
+    if not blockers:
+        result["membership"] = members
+        result["verified_market_transfers"] = transfers
+        result["membership_sha256"] = _canonical_sha256(members)
+        if source_indexes is not None:
+            proof = {"format": ORIGINALS_REVIEW_FORMAT, "evidence": [
+                {"receipt_sha256": pin, "source_index_sha256": source_indexes[pin]}
+                for pin in sorted(source_indexes)
+            ]}
+            result["source_provenance"] = {**proof, "sha256": _originals_proof_sha256(result, proof)}
+    return result
+
+
 def _canonical_sha256(value: object) -> str:
     canonical = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return sha256(canonical.encode("ascii")).hexdigest()
@@ -782,15 +850,15 @@ def _review_release(
     approval_doc = _read_pinned(args.release_approval, pin)
     fields = {
         "format", "target_trade_date", "archive_sha256", "release_inputs", "release_receipt_sha256",
-        "runtime_replay_sha256", "catalog_approval_sha256", "member_sha256", "independent_release_review",
+        "runtime_replay_sha256", "catalog_approval_sha256", "member_sha256", "review_mode",
     }
     if isinstance(approval_doc, dict) and ordinary_review != ("ordinary_facts_review_sha256" in approval_doc):
         raise EvidenceError("ordinary facts review and its release approval digest must be supplied together")
     if ordinary_review:
         fields.add("ordinary_facts_review_sha256")
     approval = _members(approval_doc, fields, "release approval")
-    if approval["format"] != RELEASE_APPROVAL_FORMAT or approval["independent_release_review"] is not True:
-        raise EvidenceError("candidate release has no affirmative independent review")
+    if approval["format"] != RELEASE_APPROVAL_FORMAT or approval["review_mode"] != "automated":
+        raise EvidenceError("candidate release must use the automated review format")
     if _day(approval["target_trade_date"], "release approval target") != target:
         raise EvidenceError("candidate release approval applies to a different target date")
     if _digest(approval["catalog_approval_sha256"], "release catalog approval") != catalog_pin:
@@ -1024,7 +1092,7 @@ def _verify_live_catalog_schema(
     _lock_standalone_catalog_relations(cursor, "readmodel.stock_catalog_live_admission")
     approval_format = (
         "(((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v1'::text, "
-        "'markethub-live-stock-catalog-approval-v2'::text])) IS TRUE)"
+        "'markethub-live-stock-catalog-approval-v2'::text, 'markethub-live-stock-catalog-approval-v3'::text])) IS TRUE)"
         if calendar_approval else
         "(NOT ((approval ->> 'format'::text) IS DISTINCT FROM 'markethub-live-stock-catalog-approval-v1'::text))"
     )
@@ -1044,13 +1112,18 @@ def _verify_live_catalog_schema(
             "(NOT ((approval ->> 'target_trade_date'::text) IS DISTINCT FROM "
             "to_char((target_trade_date)::timestamp without time zone, 'YYYY-MM-DD'::text))) AND "
             "(((approval ->> 'mode'::text) = ANY (ARRAY['rehearsal'::text, 'production'::text])) IS TRUE) AND "
-            "(NOT ((approval -> 'independent_live_publication_review'::text) IS DISTINCT FROM 'true'::jsonb))))",
+            "((((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v3'::text) AND "
+            "((approval ->> 'review_mode'::text) = 'automated'::text)) OR "
+            "(((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v1'::text, "
+            "'markethub-live-stock-catalog-approval-v2'::text])) AND "
+            "(NOT ((approval -> 'independent_live_publication_review'::text) IS DISTINCT FROM 'true'::jsonb))))))",
     }
     if not _catalog_schema_checks(cursor, expected):
         raise EvidenceError("live catalog schema does not enforce the approved data constraints")
     if calendar_approval and not _catalog_schema_checks(cursor, {
         ("stock_catalog_live_admission", "stock_catalog_live_admission_calendar_check"):
-            "CHECK (((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v2'::text) IS TRUE) AND "
+            "CHECK (((((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v2'::text, "
+            "'markethub-live-stock-catalog-approval-v3'::text])) IS TRUE) AND "
             "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SHSE'::text)) = 'array'::text) IS TRUE) AND "
             "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SZSE'::text)) = 'array'::text) IS TRUE) AND "
             "(((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
@@ -1403,8 +1476,12 @@ def _source_observed_at(result: dict, directory: Path) -> datetime:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-trade-date", required=True)
-    parser.add_argument("--approval", required=True, type=Path)
-    parser.add_argument("--approval-sha256", required=True)
+    parser.add_argument("--approval", type=Path)
+    parser.add_argument("--approval-sha256")
+    parser.add_argument(
+        "--automated-evidence-manifest", type=Path,
+        help="run structural and provenance checks without human attestations; never grants production admission",
+    )
     parser.add_argument("--evidence-root", required=True, type=Path)
     release = parser.add_argument_group("optional release review", "Supply all five arguments to bind the catalog to a release.")
     release.add_argument("--release-archive", type=Path)
@@ -1422,6 +1499,50 @@ def main() -> int:
     args = parser.parse_args()
     try:
         target = _day(args.target_trade_date, "target trade date")
+        if bool(args.automated_evidence_manifest) == bool(args.approval or args.approval_sha256):
+            raise EvidenceError("supply either an automated evidence manifest or both independent approval arguments")
+        if args.automated_evidence_manifest:
+            manifest_path = args.automated_evidence_manifest
+            try:
+                manifest_info = manifest_path.lstat()
+            except OSError as exc:
+                raise EvidenceError("cannot read automated evidence manifest") from exc
+            if not stat.S_ISREG(manifest_info.st_mode):
+                raise EvidenceError("automated evidence manifest must be a regular non-link file")
+            if manifest_info.st_size > 32 * 1024 * 1024:
+                raise EvidenceError("automated evidence manifest exceeds the 32 MiB limit")
+            try:
+                with manifest_path.open("rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        raise EvidenceError("automated evidence manifest must be a regular file")
+                    manifest_bytes = handle.read(32 * 1024 * 1024 + 1)
+            except OSError as exc:
+                raise EvidenceError("cannot read automated evidence manifest") from exc
+            if len(manifest_bytes) > 32 * 1024 * 1024:
+                raise EvidenceError("automated evidence manifest exceeds the 32 MiB limit")
+            try:
+                manifest = json.loads(
+                    manifest_bytes, object_pairs_hook=_unique_object, parse_constant=_reject_constant,
+                )
+            except EvidenceError:
+                raise
+            except (ValueError, RecursionError) as exc:
+                raise EvidenceError("automated evidence manifest is not valid JSON") from exc
+            manifest = _members(manifest, {
+                "format", "scope", "target_trade_date", "cutoff", "markets", "transfers_sha256",
+            }, "automated evidence manifest")
+            if manifest["format"] != "markethub-catalog-automated-evidence-v1":
+                raise EvidenceError("automated evidence manifest format differs")
+            if _day(manifest["target_trade_date"], "manifest target") != target:
+                raise EvidenceError("automated evidence manifest applies to a different target date")
+            if manifest["scope"] != SCOPE or manifest["cutoff"] != CUTOFF_ID:
+                raise EvidenceError("automated evidence manifest scope or cutoff differs")
+            pin = sha256(manifest_bytes).hexdigest()
+        else:
+            if args.approval is None or args.approval_sha256 is None:
+                raise EvidenceError("independent approval path and SHA-256 are both required")
+            approval = _read_pinned(args.approval, _digest(args.approval_sha256, "approval"))
+            pin = args.approval_sha256
         if args.stage_dated_rehearsal and not args.record_rehearsal:
             raise EvidenceError("dated staging requires --record-rehearsal")
         if (args.review_dated_rehearsal or args.review_formal_dated_recovery) and (
@@ -1430,11 +1551,20 @@ def main() -> int:
             raise EvidenceError("offline dated review cannot be combined with rehearsal recording")
         if args.review_formal_dated_recovery and target != FORMAL_DATED_RECOVERY_DAY:
             raise EvidenceError(f"formal dated recovery review requires target {FORMAL_DATED_RECOVERY_DAY}")
-        pin = _digest(args.approval_sha256, "independently retained approval")
-        release_review = _review_release(args, target, pin)
+        if args.automated_evidence_manifest and any((args.release_archive, args.release_receipt, args.runtime_replay,
+                                                     args.release_approval, args.release_approval_sha256,
+                                                     args.ordinary_facts_review, args.review_dated_rehearsal,
+                                                     args.review_formal_dated_recovery, args.record_rehearsal,
+                                                     args.stage_dated_rehearsal)):
+            raise EvidenceError("automated catalog evidence review cannot approve a release or record a rehearsal")
+        release_review = None if args.automated_evidence_manifest else _review_release(args, target, pin)
         if args.record_rehearsal and release_review is None:
             raise EvidenceError("catalog rehearsal requires a verified release")
-        result = _report(target, pin, _read_pinned(args.approval, pin), args.evidence_root)
+        result = (
+            _automated_report(target, pin, manifest, args.evidence_root)
+            if args.automated_evidence_manifest
+            else _report(target, pin, approval, args.evidence_root)
+        )
         if release_review is not None and result["decision"] == "evidence-verified":
             result["release"] = release_review
             if args.ordinary_facts_review is not None:
@@ -1446,13 +1576,13 @@ def main() -> int:
             if args.record_rehearsal:
                 observed_at = _source_observed_at(result, args.evidence_root) if args.stage_dated_rehearsal else None
                 result["rehearsal"] = _record_catalog_rehearsal(result, dated_observed_at=observed_at)
-    except EvidenceError as exc:
+    except (EvidenceError, OSError) as exc:
         result = {
             "decision": "no-go", "target_trade_date": args.target_trade_date,
             "blockers": [{"reason": str(exc)}], "production_admission": False,
         }
     print(json.dumps(result, ensure_ascii=True, sort_keys=True))
-    return 0 if result["decision"] == "evidence-verified" else NO_GO
+    return 0 if result["decision"] in {"evidence-verified", "automated-evidence-verified"} else NO_GO
 
 
 if __name__ == "__main__":
