@@ -215,7 +215,7 @@ def verify_snapshot(app: Path, env: Path, unit_path: Path, baseline: dict) -> No
         require(now[key] == baseline[key], f"deployment baseline changed: {key}")
 
 
-def atomic_write(path: Path, data: bytes, ref: os.stat_result) -> None:
+def atomic_write(path: Path, data: bytes, ref: os.stat_result, on_replace=None) -> None:
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temp = Path(temp_name)
     try:
@@ -225,7 +225,10 @@ def atomic_write(path: Path, data: bytes, ref: os.stat_result) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp, path)
+            require(identity(path.lstat()) == identity(ref), "destination changed before replacement")
+            os.replace(temp, path)
+            if on_replace is not None:
+                on_replace(identity(os.fstat(stream.fileno())))
         dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(dir_fd)
@@ -252,7 +255,10 @@ def update_release_env(original: bytes, old: Path, new: Path) -> bytes:
         key, sep, value = line.rstrip(b"\r\n").partition(b"=")
         if key not in fields:
             continue
-        require(key not in seen and sep and value == fields[key], "ambiguous or stale release environment")
+        allowed = {fields[key]}
+        if key != b"MARKETHUB_RELEASE":
+            allowed.add(fields[key].replace(bytes(old), bytes(old.parent.parent / "current")))
+        require(key not in seen and sep and value in allowed, "ambiguous or stale release environment")
         seen.add(key)
         replacement = new.name.encode() if key == b"MARKETHUB_RELEASE" else value.replace(bytes(old), bytes(new))
         lines[index] = key + sep + replacement + line[len(key + sep + value):]
@@ -591,6 +597,10 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
             "environment changed before recovery")
     next_env = update_release_env(original_env, Path(baseline["target"]), app / "releases" / release)
     expected_env = original_env
+    def record_env_identity(installed):
+        nonlocal env_identity
+        env_identity = installed
+
     held = []
     for path in locks:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -683,9 +693,11 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
         verify_all(check_release=False)
         if next_env != original_env:
             expected_env = next_env
-            atomic_write(env, next_env, env.stat())
-            env_identity, observed = exact_file(env)
-            require(observed == next_env, "release environment write mismatch")
+            ref = env.lstat()
+            require(identity(ref) == env_identity, "environment replaced before switch")
+            atomic_write(env, next_env, ref, record_env_identity)
+            observed_id, observed = exact_file(env)
+            require(observed_id == env_identity and observed == next_env, "release environment write mismatch")
             verify_all(check_release=False)
         run_systemctl("daemon-reload")
         verify_recovery_stop_policy(unit_name)
@@ -758,9 +770,12 @@ def run(app: Path, runtime: Path, env: Path, health_url: str, release: str, serv
                     switched = False
                 if expected_env != original_env:
                     observed_id, observed = exact_file(env)
+                    ref = env.lstat()
+                    require(observed_id == env_identity == identity(ref), "environment replaced before rollback")
                     if observed == next_env:
-                        atomic_write(env, original_env, env.stat())
-                        env_identity, observed = exact_file(env)
+                        atomic_write(env, original_env, ref, record_env_identity)
+                        observed_id, observed = exact_file(env)
+                        require(observed_id == env_identity, "environment replaced during rollback")
                     require(observed == original_env, "refusing to overwrite changed environment")
                     expected_env = original_env
                 if unit_changed:
