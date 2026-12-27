@@ -1417,11 +1417,19 @@ def get_data_repair(repair_task_id: int) -> dict[str, object]:
     }
 
 
-def run_due_captures(due_owner: str = "") -> list[dict[str, object]]:
+def run_due_captures(due_owner: str = "", max_duration_seconds: int = 900) -> list[dict[str, object]]:
     capture_admin = _capture_admin()
-    dispatch = capture_admin.run_due_captures
-    if due_owner:
-        dispatch = partial(dispatch, due_owner=due_owner)
+
+    def dispatch() -> tuple[dict[str, object], ...]:
+        if due_owner:
+            return capture_admin.run_due_captures(
+                due_owner=due_owner,
+                max_duration_seconds=max_duration_seconds,
+            )
+        if max_duration_seconds != 900:
+            return capture_admin.run_due_captures(max_duration_seconds=max_duration_seconds)
+        return capture_admin.run_due_captures()
+
     results = list(run_with_memory_log("capture.run_due", {"source": "admin_runtime"}, dispatch))
     _finalize_capture_read_models(results)
     return results

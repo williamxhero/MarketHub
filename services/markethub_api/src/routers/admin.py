@@ -438,10 +438,9 @@ async def api_admin_get_data_repair(repair_task_id: int) -> dict[str, object]:
 @router.post("/api/admin/capture/run-due")
 async def api_admin_run_due_captures(
     due_owner: str | None = Query(None, pattern=_DUE_OWNER_PATTERN),
+    max_duration_seconds: int = Query(900, ge=1, le=900),
 ) -> list[dict[str, object]]:
-    if due_owner is None:
-        return await anyio.to_thread.run_sync(admin_runtime.run_due_captures)
-    return await anyio.to_thread.run_sync(admin_runtime.run_due_captures, due_owner)
+    return await anyio.to_thread.run_sync(admin_runtime.run_due_captures, due_owner or "", max_duration_seconds)
 
 
 @router.get("/api/admin/capture-runs/{run_id}/terminal")
