@@ -75,6 +75,23 @@ def test_due_capture_finalizes_intraday_once(monkeypatch) -> None:
     assert calls == [True]
 
 
+def test_due_capture_forwards_non_default_budget(monkeypatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    class _BudgetCaptureAdmin:
+        def run_due_captures(self, **kwargs: object) -> tuple[dict[str, object], ...]:
+            calls.append(kwargs)
+            return ()
+
+    monkeypatch.setattr(admin_runtime, "_CAPTURE_ADMIN", _BudgetCaptureAdmin())
+    monkeypatch.setattr(admin_runtime, "run_with_memory_log", lambda _name, _detail, operation: operation())
+    monkeypatch.setattr(admin_runtime, "finalize_stock_1m_daily_coverage_state", lambda: None)
+    monkeypatch.setattr(admin_runtime, "ensure_current_stock_daily_coverage", lambda: {"complete": True})
+
+    assert admin_runtime.run_due_captures(max_duration_seconds=240) == []
+    assert calls == [{"max_duration_seconds": 240}]
+
+
 def test_intraday_repair_finalizes_current_coverage_version(monkeypatch) -> None:
     calls = _configure(monkeypatch)
 
