@@ -48,6 +48,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Accept either a systemd unit name or a bare service name in Deploy mode.
+# All remote command sites append `.service`, so normalize the optional suffix once.
+if ($PSCmdlet.ParameterSetName -eq "Deploy") {
+    $ServiceName = [regex]::Replace($ServiceName.Trim(), '\.service$', '', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ([string]::IsNullOrWhiteSpace($ServiceName)) {
+        throw "ServiceName must not be empty"
+    }
+}
+
 if ($RecoveryWslDistribution -and -not $DueOwnerRecovery) {
     throw "RecoveryWslDistribution requires explicit -DueOwnerRecovery"
 }
