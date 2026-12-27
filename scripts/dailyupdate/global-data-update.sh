@@ -350,7 +350,7 @@ core_execute() {
                 # A complete terminal response is safe to archive even when one
                 # capability failed. The caller reports that failure after the
                 # owner receipt is cleared, allowing the next timer to retry.
-                validate_capture_response terminal "$RESULT_PATH" "${!seen_runs[@]}"
+                validate_capture_response terminal "$RESULT_PATH" "${receipt_dir##*/}" "$MARKETHUB_BASE_URL" "${!seen_runs[@]}"
                 sha256sum < "$RESULT_PATH" > "$receipt_dir/response-complete.tmp"
                 save_once "$receipt_dir/response-complete.tmp" "$receipt_dir/response-complete"
             fi
@@ -475,7 +475,7 @@ elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
     if not payload:
         raise SystemExit("同步到期采集没有运行项")
     identities = [run_identity(row) for row in payload]
-    if mode == "sync" and set(sys.argv[3:]).intersection(str(i) for i, _ in identities):
+    if mode in ("sync", "terminal") and set(sys.argv[5:] if mode == "terminal" else sys.argv[3:]).intersection(str(i) for i, _ in identities):
         raise SystemExit("required and due capture reused a run ID")
     if len({i for i, _ in identities}) != len(payload) or len({c for _, c in identities}) != len(payload):
         raise SystemExit("duplicate due capture identity")
