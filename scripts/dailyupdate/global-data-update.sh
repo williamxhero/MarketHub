@@ -492,7 +492,9 @@ elif mode == "async" and isinstance(payload, dict):
         raise SystemExit("到期采集异步请求未被接受")
     print(f"capture_event=due_enqueued accepted=true detail={json.dumps(payload, ensure_ascii=False, sort_keys=True)}")
 elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
-    if not payload:
+    # No eligible policies can also mean the daily retry allowance was spent.
+    # Archive the complete response, but never certify a successful update.
+    if not payload and mode != "terminal":
         raise SystemExit("同步到期采集没有运行项")
     dispatched = []
     deferred = set()
@@ -525,7 +527,7 @@ elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
         for row in payload:
             if row["capability_id"] == "concepts.quotes.daily":
                 verify_concept_quote_terminal(row, sys.argv[4], sys.argv[5])
-    if deferred:
+    if deferred or not payload:
         print(f"due_capture_completed=false runs={len(dispatched)} deferred={len(deferred)}")
     else:
         print(f"due_capture_completed=true runs={len(payload)}")
