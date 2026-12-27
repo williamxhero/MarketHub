@@ -44,10 +44,11 @@ MARKETHUB_GLOBAL_UPDATE_LOCK_PATH="${MARKETHUB_GLOBAL_UPDATE_LOCK_PATH:-$RUNTIME
 MARKETHUB_CAPTURE_ENDPOINT="${MARKETHUB_CAPTURE_ENDPOINT:-/api/admin/capture/run-due-async}"
 MARKETHUB_CHECKPOINT_RESUME_ENDPOINT="${MARKETHUB_CHECKPOINT_RESUME_ENDPOINT:-/api/admin/capture-runs/concepts.members/resume}"
 MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES="${MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES:-}"
-MARKETHUB_REQUIRED_CAPTURE_RETRIES="${MARKETHUB_REQUIRED_CAPTURE_RETRIES:-12}"
+MARKETHUB_REQUIRED_CAPTURE_RETRIES="${MARKETHUB_REQUIRED_CAPTURE_RETRIES:-2}"
 MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS="${MARKETHUB_REQUIRED_CAPTURE_RETRY_DELAY_SECONDS:-300}"
 MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE="${MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE:-0}"
 MARKETHUB_ENABLE_FAILED_OWNER_SEAL="${MARKETHUB_ENABLE_FAILED_OWNER_SEAL:-0}"
+MARKETHUB_REQUIRED_CAPTURE_FAILED=0
 receipt_dir=
 RUN_ROOT="${MARKETHUB_DATA_UPDATE_ROOT:-$RUNTIME_ROOT/data-update}"
 LOG_ROOT="${MARKETHUB_LOG_ROOT:-$RUNTIME_ROOT/logs}"
@@ -296,7 +297,8 @@ core_execute() {
             fi
             log "capture_event=required_failed capability_id=$capability_id reason=$reason http_status=$http_code attempt=$attempt/$max_attempts"
             if [ "$outcome" = "policy_missing" ] || [ "$attempt" -eq "$max_attempts" ]; then
-                return "$status"
+                MARKETHUB_REQUIRED_CAPTURE_FAILED=1
+                break
             fi
             log "capture_event=required_retry_scheduled capability_id=$capability_id delay_seconds=$retry_delay"
             sleep "$retry_delay"
@@ -320,6 +322,11 @@ core_execute() {
                 ln -T -- "$receipt_dir/owner" "$MARKETHUB_DUE_CAPTURE_PENDING_PATH"
                 RESULT_PATH="$receipt_dir/response.tmp"
                 capture_url+="?due_owner=${receipt_dir##*/}"
+                if [ -n "${MARKETHUB_DUE_CAPTURE_BUDGET_SECONDS:-}" ]; then
+                    capture_url+="&max_duration_seconds=${MARKETHUB_DUE_CAPTURE_BUDGET_SECONDS}"
+                fi
+            elif [ -n "${MARKETHUB_DUE_CAPTURE_BUDGET_SECONDS:-}" ]; then
+                capture_url+="?max_duration_seconds=${MARKETHUB_DUE_CAPTURE_BUDGET_SECONDS}"
             fi
             local response_status
             status=0
@@ -340,7 +347,10 @@ core_execute() {
                 RESULT_PATH="$receipt_dir/response.json"
                 # Only publish a recoverable completion proof after checking this
                 # response against every required attempt, including failed retries.
-                validate_capture_response sync "$RESULT_PATH" "${!seen_runs[@]}"
+                # A complete terminal response is safe to archive even when one
+                # capability failed. The caller reports that failure after the
+                # owner receipt is cleared, allowing the next timer to retry.
+                validate_capture_response terminal "$RESULT_PATH" "${!seen_runs[@]}"
                 sha256sum < "$RESULT_PATH" > "$receipt_dir/response-complete.tmp"
                 save_once "$receipt_dir/response-complete.tmp" "$receipt_dir/response-complete"
             fi
@@ -391,7 +401,13 @@ def verify_concept_quote_terminal(row, owner, base_url):
     detail = row.get("detail_json")
     if not isinstance(detail, dict) or detail.get("due_capture_owner") != owner:
         raise SystemExit("概念日行情回执与当前待办标记不匹配")
-    endpoint = f"{base_url}/api/admin/capture-runs/{row['id']}/terminal?due_owner={owner}"
+    if row.get("status") == "failed":
+        planned_time = row.get("planned_time")
+        if not isinstance(planned_time, str):
+            raise SystemExit("失败终态缺少计划时点")
+        endpoint = f"{base_url}/api/admin/capture-runs/{row['id']}/failed-terminal?due_owner={owner}&planned_time={planned_time.replace(' ', '%20')}"
+    else:
+        endpoint = f"{base_url}/api/admin/capture-runs/{row['id']}/terminal?due_owner={owner}"
     try:
         result = subprocess.run(
             ["curl", "--disable", "--globoff", "--fail", "--silent", "--connect-timeout", "5",
@@ -455,23 +471,31 @@ elif mode == "async" and isinstance(payload, dict):
     if payload.get("accepted") is not True:
         raise SystemExit("到期采集异步请求未被接受")
     print(f"capture_event=due_enqueued accepted=true detail={json.dumps(payload, ensure_ascii=False, sort_keys=True)}")
-elif isinstance(payload, list):
-    if mode != "async":
-        if not payload:
-            raise SystemExit("同步到期采集没有运行项")
-        identities = [run_identity(row) for row in payload]
-        if mode == "sync" and set(sys.argv[3:]).intersection(str(i) for i, _ in identities):
-            raise SystemExit("required and due capture reused a run ID")
-        if len({i for i, _ in identities}) != len(payload) or len({c for _, c in identities}) != len(payload):
-            raise SystemExit("duplicate due capture identity")
-        if any(row.get("status") != "success" for row in payload):
-            raise SystemExit("到期采集未完全成功")
-        if mode == "due":
-            for row in payload:
-                if row["capability_id"] == "concepts.quotes.daily":
-                    verify_concept_quote_terminal(row, sys.argv[4], sys.argv[5])
-    elif any(not isinstance(row, dict) or row.get("status") == "failed" for row in payload):
-        raise SystemExit("到期采集失败")
+elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
+    if not payload:
+        raise SystemExit("同步到期采集没有运行项")
+    identities = [run_identity(row) for row in payload]
+    if mode == "sync" and set(sys.argv[3:]).intersection(str(i) for i, _ in identities):
+        raise SystemExit("required and due capture reused a run ID")
+    if len({i for i, _ in identities}) != len(payload) or len({c for _, c in identities}) != len(payload):
+        raise SystemExit("duplicate due capture identity")
+    if mode == "terminal":
+        if any(row.get("status") not in ("success", "partial", "failed", "skipped") for row in payload):
+            raise SystemExit("到期采集终态无效")
+        owner = sys.argv[3]
+        for row in payload:
+            if row["capability_id"] == "concepts.quotes.daily":
+                detail = row.get("detail_json")
+                if not isinstance(detail, dict) or detail.get("due_capture_owner") != owner:
+                    raise SystemExit("概念日行情终态与当前待办标记不匹配")
+                if row.get("status") in ("success", "failed"):
+                    verify_concept_quote_terminal(row, owner, sys.argv[4])
+    elif any(row.get("status") != "success" for row in payload):
+        raise SystemExit("到期采集未完全成功")
+    if mode == "due":
+        for row in payload:
+            if row["capability_id"] == "concepts.quotes.daily":
+                verify_concept_quote_terminal(row, sys.argv[4], sys.argv[5])
     print(f"due_capture_completed=true runs={len(payload)}")
 else:
     raise SystemExit("到期采集接口返回值无效")
@@ -498,14 +522,24 @@ recover_due_owner() (
     for evidence in "$receipt_dir/response.json" "$receipt_dir/response-complete"; do
         [[ -f "$evidence" && ! -L "$evidence" && "$(stat -c %h -- "$evidence")" == 1 ]] || return 75
     done
+    local response_digest
+    response_digest=$(sha256sum < "$receipt_dir/response.json") || return 75
+    response_digest=${response_digest%% *}
+    printf '%s  -\n' "$response_digest" | cmp -s - "$receipt_dir/response-complete" || return 75
     # Legacy completed responses predate the status sidecar.
     evidence="$receipt_dir/http-status"
     if [[ -e "$evidence" || -L "$evidence" ]]; then
         [[ -f "$evidence" && ! -L "$evidence" && "$(stat -c %h:%s -- "$evidence")" == 1:4 &&
            "$(cat -- "$evidence")" =~ ^2[0-9]{2}$ ]] || return 75
     fi
-    validate_capture_response due "$receipt_dir/response.json" "$receipt_dir/response-complete" \
-        "$owner" "$MARKETHUB_BASE_URL" || return 75
+    if ! validate_capture_response due "$receipt_dir/response.json" "$receipt_dir/response-complete" \
+        "$owner" "$MARKETHUB_BASE_URL"; then
+        validate_capture_response terminal "$receipt_dir/response.json" "$owner" "$MARKETHUB_BASE_URL" || return 75
+        [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" ]] || return 75
+        save_once "$marker" "$receipt_dir/terminal-owner" || return 75
+        log "capture_event=due_owner_recovered result=terminal_failure response=$receipt_dir/response.json"
+        return 0
+    fi
     [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" ]] || return 75
     save_once "$marker" "$receipt_dir/completed-owner" || return 75
     log "capture_event=due_owner_recovered result=$receipt_dir/response.json"
@@ -644,10 +678,15 @@ main() {
     log "后处理：校验采集结果"
     if [ -n "${MARKETHUB_DUE_CAPTURE_PENDING_PATH:-}" ]; then
         recover_due_owner
+        validate_capture_response sync "$RESULT_PATH"
     elif [[ "${MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS:-}" == 1 ]]; then
         validate_capture_response sync "$RESULT_PATH"
     else
         validate_capture_response async "$RESULT_PATH"
+    fi
+    if [ "$MARKETHUB_REQUIRED_CAPTURE_FAILED" -ne 0 ]; then
+        log "capture_event=required_group_failed retry_semantics=next_timer"
+        return 1
     fi
     log "完成每日数据更新 result=$RESULT_PATH"
 }

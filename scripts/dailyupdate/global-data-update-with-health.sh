@@ -59,7 +59,8 @@ MARKETHUB_CAPTURE_RUNS_ENDPOINT="${MARKETHUB_CAPTURE_RUNS_ENDPOINT:-/api/admin/c
 # The async endpoint has no owner receipt: individual capture runs briefly reach
 # zero between capabilities. A synchronous response covers the entire due chain.
 MARKETHUB_HEALTH_CAPTURE_ENDPOINT="${MARKETHUB_HEALTH_CAPTURE_ENDPOINT:-/api/admin/capture/run-due}"
-MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS="${MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS:-14400}"
+MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS="${MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS:-1200}"
+MARKETHUB_HEALTH_CAPTURE_BUDGET_SECONDS="${MARKETHUB_HEALTH_CAPTURE_BUDGET_SECONDS:-900}"
 MARKETHUB_DUE_CAPTURE_PENDING_PATH="$RUNTIME_ROOT/data-update/pending-due-owner"
 if [[ -n "$requested_lock" && "$requested_lock" != "$MARKETHUB_GLOBAL_UPDATE_LOCK_PATH" ]]; then
     echo "Conflicting global update lock in $ENV_PATH" >&2
@@ -212,6 +213,7 @@ run_once() {
         MARKETHUB_CAPTURE_TIMEOUT_SECONDS="$MARKETHUB_HEALTH_CAPTURE_TIMEOUT_SECONDS" \
         MARKETHUB_DUE_CAPTURE_PENDING_PATH="$MARKETHUB_DUE_CAPTURE_PENDING_PATH" \
         MARKETHUB_ENABLE_ASYNC_DUE_CAPTURE=1 \
+        MARKETHUB_DUE_CAPTURE_BUDGET_SECONDS="$MARKETHUB_HEALTH_CAPTURE_BUDGET_SECONDS" \
         MARKETHUB_REQUIRE_DUE_CAPTURE_SUCCESS=1 \
         MARKETHUB_REQUIRED_CAPTURE_CAPABILITIES="$MARKETHUB_GLOBAL_UPDATE_REQUIRED_CAPABILITIES" \
         "$GLOBAL_DATA_UPDATE_SCRIPT"
@@ -270,11 +272,8 @@ run_once() {
 acquire_global_update_lock || {
     status=$?
     if [ "$status" -eq 75 ]; then
-        # A scheduled overlap is a successful no-op: an existing owner will
-        # complete the same serialized pipeline.  Returning success prevents
-        # Task Center from treating normal coalescing as a production failure.
-        log "global_update_outcome=skipped reason=lock_busy retry_semantics=next_timer"
-        exit 0
+        log "global_update_outcome=blocked reason=lock_busy retry_semantics=next_timer"
+        exit 75
     fi
     exit "$status"
 }
