@@ -373,6 +373,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -391,10 +392,29 @@ def reject_constant(value):
 def run_identity(row):
     if not isinstance(row, dict) or "code" in row or type(row.get("id")) is not int or not 0 < row["id"] < 2**63:
         raise SystemExit("missing or invalid capture run id")
+    return row["id"], capability_name(row)
+
+
+def capability_name(row):
     capability = row.get("capability_id")
     if not isinstance(capability, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", capability):
         raise SystemExit("invalid capture capability")
-    return row["id"], capability
+    return capability
+
+
+def budget_deferral(row):
+    # QuoteMux stops dispatching at the deadline. These entries have no ledger row.
+    if not isinstance(row, dict) or row.get("reason") != "due_pass_budget_exhausted":
+        return False
+    if set(row) != {"capability_id", "planned_time", "status", "reason"} or row["status"] != "partial":
+        raise SystemExit("invalid budget deferral")
+    try:
+        planned = datetime.fromisoformat(row["planned_time"])
+    except (TypeError, ValueError):
+        raise SystemExit("invalid deferred capture time")
+    if planned.tzinfo is not None or planned.isoformat() != row["planned_time"]:
+        raise SystemExit("unexpected deferred capture time")
+    return True
 
 
 def verify_concept_quote_terminal(row, owner, base_url):
@@ -474,16 +494,25 @@ elif mode == "async" and isinstance(payload, dict):
 elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
     if not payload:
         raise SystemExit("同步到期采集没有运行项")
-    identities = [run_identity(row) for row in payload]
+    dispatched = []
+    deferred = set()
+    for row in payload:
+        if mode == "terminal" and budget_deferral(row):
+            deferred.add(capability_name(row))
+        elif deferred:
+            raise SystemExit("capture after due pass deadline")
+        else:
+            dispatched.append(row)
+    identities = [run_identity(row) for row in dispatched]
     if mode in ("sync", "terminal") and set(sys.argv[5:] if mode == "terminal" else sys.argv[3:]).intersection(str(i) for i, _ in identities):
         raise SystemExit("required and due capture reused a run ID")
-    if len({i for i, _ in identities}) != len(payload) or len({c for _, c in identities}) != len(payload):
+    if len({i for i, _ in identities}) != len(dispatched) or len(deferred | {c for _, c in identities}) != len(payload):
         raise SystemExit("duplicate due capture identity")
     if mode == "terminal":
         if any(row.get("status") not in ("success", "partial", "failed", "skipped") for row in payload):
             raise SystemExit("到期采集终态无效")
         owner = sys.argv[3]
-        for row in payload:
+        for row in dispatched:
             if row["capability_id"] == "concepts.quotes.daily":
                 detail = row.get("detail_json")
                 if not isinstance(detail, dict) or detail.get("due_capture_owner") != owner:
@@ -496,7 +525,10 @@ elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
         for row in payload:
             if row["capability_id"] == "concepts.quotes.daily":
                 verify_concept_quote_terminal(row, sys.argv[4], sys.argv[5])
-    print(f"due_capture_completed=true runs={len(payload)}")
+    if deferred:
+        print(f"due_capture_completed=false runs={len(dispatched)} deferred={len(deferred)}")
+    else:
+        print(f"due_capture_completed=true runs={len(payload)}")
 else:
     raise SystemExit("到期采集接口返回值无效")
 PY
