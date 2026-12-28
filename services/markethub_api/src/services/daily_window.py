@@ -384,7 +384,7 @@ def _page_query(include_adj_factor: bool, include_price_band: bool = False) -> s
                 , 'price_band_status', delivered.price_band_status
                 , 'source', delivered.price_band_source
                 , 'source_evidence_sha256', delivered.price_band_source_evidence_sha256
-                , 'price_band_dataset_version', %s
+                , 'price_band_dataset_version', %s::text
                 , 'daily_is_st', delivered.is_st
         """
     else:
