@@ -118,7 +118,8 @@ async def api_market_sessions(codes: str = Query("", description=_SESSION_CODES)
         if exc.status_code != 409 or not isinstance(exc.detail, dict) or exc.detail.get("code") != "DATA_INCOMPLETE":
             raise
         # The admin repair endpoint does not accept trading-session requests.
-        details = dict(exc.detail.get("details") or {})
+        raw_details = exc.detail.get("details")
+        details = dict(raw_details) if isinstance(raw_details, dict) else {}
         details.pop("repair_endpoint", None)
         details["capability_id"] = "markets.trading.sessions"
         message = (
