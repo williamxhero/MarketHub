@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from data_threads import run_data_task
 from fastapi import APIRouter, HTTPException, Query
 
-from data_threads import run_data_task
 from services import markets
-
 
 router = APIRouter()
 
