@@ -350,8 +350,10 @@ core_execute() {
                 # A complete terminal response is safe to archive even when one
                 # capability failed. The caller reports that failure after the
                 # owner receipt is cleared, allowing the next timer to retry.
-                validate_capture_response terminal "$RESULT_PATH" "${receipt_dir##*/}" "$MARKETHUB_BASE_URL" "${!seen_runs[@]}"
-                sha256sum < "$RESULT_PATH" > "$receipt_dir/response-complete.tmp"
+                local validated_digest
+                validated_digest=$(validate_capture_response terminal "$RESULT_PATH" "${receipt_dir##*/}" "$MARKETHUB_BASE_URL" "${!seen_runs[@]}") || return 75
+                [[ "$validated_digest" =~ ^[0-9a-f]{64}$ ]] || return 75
+                printf '%s  -\n' "$validated_digest" > "$receipt_dir/response-complete.tmp"
                 save_once "$receipt_dir/response-complete.tmp" "$receipt_dir/response-complete"
             fi
             ;;
@@ -441,13 +443,14 @@ def verify_concept_quote_terminal(row, owner, base_url):
         ledger = json.loads(content.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=reject_constant)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise SystemExit("无法核对概念日行情账本终态")
-    if ledger != row:
+    # Python considers True == 1 and False == 0 even inside nested dicts.
+    if json.dumps(ledger, sort_keys=True, allow_nan=False) != json.dumps(row, sort_keys=True, allow_nan=False):
         raise SystemExit("概念日行情回执与已提交的终态不一致")
 
 
 mode = sys.argv[1]
 raw = Path(sys.argv[2]).read_bytes()
-if mode == "due" and Path(sys.argv[3]).read_bytes() != (sha256(raw).hexdigest() + "  -\n").encode():
+if mode in ("due", "recover") and Path(sys.argv[3]).read_bytes() != (sha256(raw).hexdigest() + "  -\n").encode():
     raise SystemExit("due response digest mismatch")
 payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=reject_constant)
 if mode == "resume":
@@ -491,15 +494,13 @@ elif mode == "async" and isinstance(payload, dict):
     if payload.get("accepted") is not True:
         raise SystemExit("到期采集异步请求未被接受")
     print(f"capture_event=due_enqueued accepted=true detail={json.dumps(payload, ensure_ascii=False, sort_keys=True)}")
-elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
-    # No eligible policies can also mean the daily retry allowance was spent.
-    # Archive the complete response, but never certify a successful update.
-    if not payload and mode != "terminal":
+elif mode in ("sync", "due", "terminal", "recover") and isinstance(payload, list):
+    if not payload and mode not in ("terminal", "recover"):
         raise SystemExit("同步到期采集没有运行项")
     dispatched = []
     deferred = set()
     for row in payload:
-        if mode == "terminal" and budget_deferral(row):
+        if mode in ("terminal", "recover") and budget_deferral(row):
             deferred.add(capability_name(row))
         elif deferred:
             raise SystemExit("capture after due pass deadline")
@@ -510,17 +511,24 @@ elif mode in ("sync", "due", "terminal") and isinstance(payload, list):
         raise SystemExit("required and due capture reused a run ID")
     if len({i for i, _ in identities}) != len(dispatched) or len(deferred | {c for _, c in identities}) != len(payload):
         raise SystemExit("duplicate due capture identity")
-    if mode == "terminal":
+    if mode in ("terminal", "recover"):
         if any(row.get("status") not in ("success", "partial", "failed", "skipped") for row in payload):
             raise SystemExit("到期采集终态无效")
-        owner = sys.argv[3]
+        owner, base_url = sys.argv[4:6] if mode == "recover" else sys.argv[3:5]
         for row in dispatched:
             if row["capability_id"] == "concepts.quotes.daily":
                 detail = row.get("detail_json")
                 if not isinstance(detail, dict) or detail.get("due_capture_owner") != owner:
                     raise SystemExit("概念日行情终态与当前待办标记不匹配")
                 if row.get("status") in ("success", "failed"):
-                    verify_concept_quote_terminal(row, owner, sys.argv[4])
+                    verify_concept_quote_terminal(row, owner, base_url)
+        if Path(sys.argv[2]).read_bytes() != raw:
+            raise SystemExit("due response changed during ledger validation")
+        if mode == "terminal":
+            print(sha256(raw).hexdigest())
+        else:
+            print("completed" if payload and not deferred and all(row["status"] == "success" for row in payload) else "terminal")
+        raise SystemExit(0)
     elif any(row.get("status") != "success" for row in payload):
         raise SystemExit("到期采集未完全成功")
     if mode == "due":
@@ -566,9 +574,18 @@ recover_due_owner() (
         [[ -f "$evidence" && ! -L "$evidence" && "$(stat -c %h:%s -- "$evidence")" == 1:4 &&
            "$(cat -- "$evidence")" =~ ^2[0-9]{2}$ ]] || return 75
     fi
-    if ! validate_capture_response due "$receipt_dir/response.json" "$receipt_dir/response-complete" \
-        "$owner" "$MARKETHUB_BASE_URL"; then
-        validate_capture_response terminal "$receipt_dir/response.json" "$owner" "$MARKETHUB_BASE_URL" || return 75
+    # Classify only the digest-bound response. A failed ledger read is never
+    # evidence of a failed capture and must leave the marker for a later retry.
+    local outcome
+    outcome=$(validate_capture_response recover "$receipt_dir/response.json" "$receipt_dir/response-complete" \
+        "$owner" "$MARKETHUB_BASE_URL") || return 75
+    [[ "$outcome" == completed || "$outcome" == terminal ]] || return 75
+    for evidence in "$receipt_dir/response.json" "$receipt_dir/response-complete"; do
+        [[ -f "$evidence" && ! -L "$evidence" && "$(stat -c %h -- "$evidence")" == 1 ]] || return 75
+    done
+    printf '%s  -\n' "$response_digest" | cmp -s - "$receipt_dir/response-complete" || return 75
+    [[ "$(sha256sum < "$receipt_dir/response.json")" == "$response_digest  -" ]] || return 75
+    if [[ "$outcome" == terminal ]]; then
         [[ ! -L "$marker" && "$receipt_dir/owner" -ef "$marker" ]] || return 75
         save_once "$marker" "$receipt_dir/terminal-owner" || return 75
         log "capture_event=due_owner_recovered result=terminal_failure response=$receipt_dir/response.json"
