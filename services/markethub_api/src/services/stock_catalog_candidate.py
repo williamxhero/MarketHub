@@ -11,9 +11,14 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from quotemux.stock_scope import stock_market_condition, stock_in_scope
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _CODE = re.compile(r"^[0-9]{6}$")
+_AUTHORITY_IDENTITY_SOURCE = {
+    "tushare": "tushare_catalog",
+    "exchange_official": "exchange_official_catalog",
+}
 _PUBLIC_FIELDS = (
     "code",
     "name",
@@ -27,7 +32,7 @@ _PUBLIC_FIELDS = (
     "area",
 )
 
-_AUTHORITATIVE_SOURCE_QUERY = """
+_AUTHORITATIVE_SOURCE_QUERY = f"""
 select stock.identity_status, stock.identity_source, stock.market, stock.code, stock.name,
        stock.authority_provider, stock.authority_input_id, item.input_id as evidence_input_id,
        stock.industry, stock.listing_board, stock.listed_date::text as listed_date,
@@ -37,7 +42,7 @@ left join audit.stock_authority_input_item item
   on item.input_id = stock.authority_input_id
  and item.market = stock.market
  and item.code = stock.code
-where stock.code <> '000000'
+where {stock_market_condition("stock")}
 order by stock.code, stock.market
 """
 
@@ -62,7 +67,7 @@ with local_time as (
 )
 select max(calendar.trade_date)::text as trade_date
 from ref.trade_calendar calendar, local_time
-where calendar.exchange in ('SSE','SHSE','SZSE','BSE','BJSE')
+where calendar.exchange in ('SSE','SHSE','SZSE')
   and calendar.is_open
   and calendar.trade_date <= case
       when local_time.value::time < time '15:30' then local_time.value::date - 1
@@ -140,8 +145,8 @@ def _normalize_date(value: object, field: str) -> str:
 def _validated_evidence(
     evidence: CatalogSourceEvidence, expected_fresh_through: date
 ) -> CatalogSourceEvidence:
-    if evidence.provider != "tushare":
-        raise CatalogCandidateRejected("authoritative provider must be tushare")
+    if evidence.provider not in _AUTHORITY_IDENTITY_SOURCE:
+        raise CatalogCandidateRejected("authoritative provider is unsupported")
     if (
         _SHA256.fullmatch(evidence.input_id) is None
         or _SHA256.fullmatch(evidence.content_sha256) is None
@@ -171,9 +176,11 @@ def _validated_evidence(
     return evidence
 
 
-def _normalize_item(row: Mapping[str, object]) -> StockCatalogItem:
+def _normalize_item(
+    row: Mapping[str, object], *, expected_identity_source: str
+) -> StockCatalogItem:
     identity_source = _text(row.get("identity_source"), "identity_source", required=True)
-    if identity_source != "tushare_catalog":
+    if identity_source != expected_identity_source:
         raise CatalogCandidateRejected("authoritative identity has an unsupported provenance")
     code = _text(row.get("code"), "code", required=True)
     if _CODE.fullmatch(code) is None:
@@ -182,8 +189,8 @@ def _normalize_item(row: Mapping[str, object]) -> StockCatalogItem:
     if name == "":
         raise CatalogCandidateRejected("name must be non-empty after Unicode trim")
     exchange = _text(row.get("market"), "market", required=True)
-    if exchange == "":
-        raise CatalogCandidateRejected("market must be non-empty")
+    if exchange not in {"SHSE", "SZSE"} or not stock_in_scope(code, exchange):
+        raise CatalogCandidateRejected("market and code must be SH/SZ ordinary A-share scope")
     listing_board = _text(row.get("listing_board"), "listing_board")
     list_status = _text(row.get("list_status"), "list_status")
     delist_date = _normalize_date(row.get("delisted_date"), "delisted_date")
@@ -234,7 +241,9 @@ def build_stock_catalog_candidate(
             raise CatalogCandidateRejected(
                 "authoritative row is not covered by the selected authority input"
             )
-        item = _normalize_item(row)
+        item = _normalize_item(
+            row, expected_identity_source=_AUTHORITY_IDENTITY_SOURCE[source.provider]
+        )
         if item.code in seen_codes:
             raise CatalogCandidateRejected("authoritative catalog contains duplicate code")
         seen_codes.add(item.code)

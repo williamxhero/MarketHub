@@ -45,7 +45,8 @@ create table if not exists readmodel.stock_catalog_version (
     content_sha256 text not null unique check (content_sha256 ~ '^[0-9a-f]{64}$'),
     authority_input_id text not null check (authority_input_id ~ '^[0-9a-f]{64}$'),
     authority_content_sha256 text not null check (authority_content_sha256 ~ '^[0-9a-f]{64}$'),
-    authority_provider text not null check (authority_provider = 'tushare'),
+    authority_provider text not null
+        constraint stock_catalog_authority_provider_check check (btrim(authority_provider) <> ''),
     source_refreshed_at_utc timestamp with time zone not null,
     fresh_through date not null,
     provisional_count integer not null check (provisional_count >= 0),
@@ -71,6 +72,35 @@ create table if not exists readmodel.stock_catalog_item (
 );
 create index if not exists stock_catalog_item_page_idx
     on readmodel.stock_catalog_item(catalog_version,code,exchange);
+do $$
+declare
+    constraint_name text;
+begin
+    -- Older deployments created a fixed-provider check, sometimes with a custom name.
+    -- Remove only checks that mention this column and the obsolete provider literal.
+    for constraint_name in
+        select conname
+        from pg_constraint
+        where conrelid = 'readmodel.stock_catalog_version'::regclass
+          and contype = 'c'
+          and pg_get_constraintdef(oid) ilike '%authority_provider%'
+          and pg_get_constraintdef(oid) ilike '%tushare%'
+    loop
+        execute format(
+            'alter table readmodel.stock_catalog_version drop constraint %I',
+            constraint_name
+        );
+    end loop;
+    if not exists (
+        select 1 from pg_constraint
+        where conrelid = 'readmodel.stock_catalog_version'::regclass
+          and conname = 'stock_catalog_authority_provider_check'
+    ) then
+        alter table readmodel.stock_catalog_version
+            add constraint stock_catalog_authority_provider_check
+            check (btrim(authority_provider) <> '');
+    end if;
+end $$;
 create table if not exists readmodel.stock_catalog_current (
     singleton boolean primary key default true check (singleton),
     catalog_version text not null references readmodel.stock_catalog_version(catalog_version),
