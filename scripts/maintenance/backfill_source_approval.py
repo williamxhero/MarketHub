@@ -1213,6 +1213,16 @@ def review_source_approval(
         stage_objects[stage] = _require_stage(stage, review["stages"][stage], entry, universe_pin)
         if for_write and review["stages"][stage]["source_published_at"] is None:
             raise ValueError(f"dated financial writes require an explicit source publication time: {stage}")
+        if for_write:
+            # Phields published the pinned shards at 11:10 UTC on Nov 19
+            # and the pinned calendar on Dec 11. A declared time cannot
+            # make these originals available by 07:30 UTC on Nov 19.
+            from backfill_phields import SIZES as phields_objects
+
+            if phields_objects.keys() & stage_objects[stage].keys():
+                raise LatePublicationError(
+                    f"the pinned Phields archive was published after the 15:30 Beijing cutoff: {stage}"
+                )
         for pin, size in stage_objects[stage].items():
             if objects.setdefault(pin, size) != size:
                 raise ValueError(f"inconsistent approved raw evidence size: {pin}")

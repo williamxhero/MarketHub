@@ -145,6 +145,8 @@ For the installed paired finance runner, supply `--input-bundle`, `--input-sha25
 
 Initial and resumed writes for November 19, 2026 require `markethub-stock-backfill-source-approval-v3` with `review_mode=automated`. Both money flow and market indicators must declare a timezone-aware `source_published_at` no later than 15:30 Beijing time on that date. A missing time can remain unknown during read-only review where the provider contract permits it. Never substitute a retrieval time.
 
+The six pinned Phields trade files were committed at 19:10:10 Beijing time on November 19 and the pinned calendar on December 11. Use this archive for research only. The runner rejects any of these seven digests in either stage of a write, even if the manifest declares an earlier time or another provider.
+
 The runner checks the target date, normalized input, SH/SZ security keys, field definitions, units, original digests and field-level bindings, then replays the pinned source packages. Automated review requires no human signatures. It does not supply missing securities or values, establish contractual rights, or independently prove a declared timestamp.
 
 在原件目录放置 `<原件摘要>.raw` 和 `<索引摘要>.index.json`。正式配对使用 `format=markethub-stock-backfill-originals-index-v2`，`stage` 为 `money_flow` 或 `market_indicators`。另填该段的 `provider`、`effective_trade_date`、完整归一输入的 `input_sha256`、`objects` 和 `rows`。
