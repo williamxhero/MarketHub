@@ -249,6 +249,9 @@ def _local_evidence(directory: Path, name: str) -> Path:
 def _reject_live_original(payload: bytes, pin: str) -> None:
     def check_markers(pairs: list[tuple[str, object]]) -> None:
         for key, value in pairs:
+            if ((key == "historical_coverage_verified" and value is False)
+                    or (key == "format" and value == "qr791-listing-suspension-observation-v1")):
+                raise EvidenceError(f"unverified observation cannot serve as dated source original: {pin}")
             if ((key == "format_version" and value == "exchange-official-stock-authority-capture-v1")
                     or (key == "observation_kind" and value == "bounded_paged_observation_not_atomic_source_snapshot")):
                 raise EvidenceError(f"live directory manifest cannot serve as dated source original: {pin}")
