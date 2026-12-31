@@ -870,6 +870,45 @@ def _check_flow_cell(record: dict, column: str, role: str | None, shift: int) ->
         raise ValueError(f"Sina flow field cannot supply {role}: {column}")
 
 
+_VALUATION_ROLES = {
+    "totalshares": "total_share",
+    "freesharesa": "float_share",
+    "totalmarketcap": "total_mv",
+    "notlimitedmarketcapa": "float_mv",
+}
+
+
+def _valuation_heading(column: str) -> str:
+    key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
+    for name in _VALUATION_ROLES:
+        if key.startswith(name):
+            unit = key[len(name):]
+            if unit and (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
+                unit = unit[1:-1]
+            if _EASTMONEY_SHARE_UNIT.fullmatch(unit) or re.fullmatch(_FINANCIAL_UNIT_LABEL, unit):
+                return name
+    return key
+
+
+def _check_valuation_cell(record: dict, column: str, role: str | None, shift: int) -> None:
+    """RPT_VALUEANALYSIS_DET publishes individual shares and CNY, not ten-thousand units."""
+    if role is None:
+        return
+    names = {_valuation_heading(name) for name in record}
+    if not {"freesharesa", "notlimitedmarketcapa"} <= names:
+        return
+    key = _valuation_heading(column)
+    if _VALUATION_ROLES.get(key) != role:
+        raise ValueError(f"Eastmoney valuation column cannot supply {role}: {column}")
+    raw = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
+    if raw != key or shift != -4:
+        raise ValueError(f"Eastmoney valuation requires raw shares or CNY with decimal shift -4: {column}")
+    amount = _source_number(record.get(column))
+    if (amount is None or amount <= 0
+            or (role in {"total_share", "float_share"} and amount != amount.to_integral_value())):
+        raise ValueError(f"Eastmoney valuation requires positive amounts and whole share counts: {column}")
+
+
 def _source_cell(
     reference: object, originals: dict, code: str, market: str, *,
     excluded_records: frozenset[str | None] = frozenset(),
@@ -894,6 +933,7 @@ def _source_cell(
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
     _check_flow_cell(record, field, value_role, value_shift)
+    _check_valuation_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
     ftshare = _ftshare_declaration(spec)
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
