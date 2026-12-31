@@ -9,6 +9,7 @@ evidence for unresolved candidates. Ambiguous rows remain visible and fail the j
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -195,26 +196,50 @@ def _sina_hq_record(market: str, code: str, target_date: str) -> dict[str, objec
             payload = response.read()
     except Exception:
         return None
-    digest = hashlib.sha256(payload).hexdigest()
-    text = payload.decode("utf-8", errors="replace")
-    match = re.search(rf'hq_str_{re.escape(symbol)}="(.*?)"', text, re.S)
+    return _parse_sina_payload(symbol, payload)
+
+
+def _parse_sina_payload(symbol: str, payload: bytes) -> dict[str, object]:
+    # The wire encoding can differ from UTF-8. Preserve bytes even on parse failure.
+    record: dict[str, object] = {
+        "symbol": symbol, "source_url": f"https://hq.sinajs.cn/list={symbol}",
+        "raw_sha256": hashlib.sha256(payload).hexdigest(),
+        "raw_base64": base64.b64encode(payload).decode("ascii"),
+    }
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            text = payload.decode("gb18030")
+        except UnicodeDecodeError:
+            return {**record, "parse_status": "invalid_encoding"}
+    record["raw_response"] = text
+    match = re.fullmatch(rf'\s*var\s+hq_str_{re.escape(symbol)}="([^"]*)";?\s*', text)
     if not match:
-        return {"symbol": symbol, "source_url": url, "raw_sha256": digest,
-                "raw_response": text, "parse_status": "invalid_payload"}
-    fields = match.group(1).split(",")
+        return {**record, "parse_status": "invalid_payload"}
+    fields = match[1].split(",")
     if len(fields) < 33:
-        return {"symbol": symbol, "source_url": url, "raw_sha256": digest,
-                "raw_response": text, "parse_status": "short_payload",
-                "field_count": len(fields)}
-    record = {
-        "symbol": symbol, "source_url": url, "raw_sha256": digest,
-        "raw_response": text, "status_field_32": fields[32].strip(),
+        return {**record, "parse_status": "short_payload", "field_count": len(fields)}
+    return {
+        **record, "status_field_32": fields[32].strip(),
         "quote_date": fields[30].strip(), "quote_time": fields[31].strip(),
         "parse_status": "ok",
     }
-    if record["quote_date"] != target_date or record["status_field_32"] != "03":
-        return record
-    return record
+
+
+def _verify_sina_evidence(qualified: list[dict]) -> None:
+    for row in qualified:
+        if row.get("source") != SINA_HQ_SOURCE:
+            continue
+        record = row.get("source_record")
+        if not isinstance(record, dict) or not isinstance(record.get("raw_base64"), str):
+            raise ValueError("Missing original Sina HQ response")
+        payload = base64.b64decode(record["raw_base64"], validate=True)
+        if not _confirmed_suspension_source(row) or row.get("source_code") != record["symbol"]:
+            raise ValueError("Invalid Sina HQ suspension identity")
+        parsed = _parse_sina_payload(record["symbol"], payload)
+        if parsed["parse_status"] != "ok" or any(record.get(k) != v for k, v in parsed.items()):
+            raise ValueError("Sina HQ suspension evidence differs from original response")
 
 
 def _sina_hq_identity_matches(row: dict[str, object], market: str, code: str, target_date: str) -> bool:
@@ -631,6 +656,7 @@ def apply_qualified(connection: psycopg.Connection, qualified: list[dict], data_
 
 def apply_if_requested(connection: psycopg.Connection, qualified: list[dict], data_version: str,
                        captured_at: str, *, dry_run: bool) -> tuple[int, int, int]:
+    _verify_sina_evidence(qualified)
     if dry_run:
         return 0, 0, 0
     return apply_qualified(connection, qualified, data_version, captured_at)

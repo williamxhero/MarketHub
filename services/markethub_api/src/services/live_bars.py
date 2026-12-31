@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from math import isfinite
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -16,6 +18,10 @@ import pandas as pd
 from fastapi import HTTPException
 from quotemux.infra.common import split_csv, stock_market_name
 from quotemux.infra.db.client import query_dataframe as _query_dataframe, stream_query_batches
+from quotemux.config_runtime.models import SourceInstanceConfig
+from quotemux.config_runtime.runtime import get_config_runtime
+from quotemux.source_packages.instance_context import use_source_instance
+from quotemux.strict_read import StrictReadViolation
 from quotemux.source_packages.registry import get_default_source_package_registry
 from quotemux.stock_scope import scoped_stock_code
 from routers.stock_quote_models import CurrentStockQuoteItem, CurrentStockQuotesMeta, CurrentStockQuotesQueryResult
@@ -46,6 +52,7 @@ class CurrentBarRequest:
     count: int
     adjust: str
     effective_now: datetime
+    derivation_scope: str = ""
 
 
 class LiveBarUnavailable(RuntimeError):
@@ -171,28 +178,32 @@ class PostgresFinalizedCurrentBarReader:
 
 
 class PostgresElapsedMinuteBarReader:
-    """Load only final canonical one-minute inputs for a derived current period."""
+    """Read the finalized live revision by interval start, independent of historical bar labels."""
 
     def read_finalized(self, code: str, expected_starts: tuple[str, ...]) -> list[dict[str, object]]:
         market, code = _live_stock_identity(code)
-        if expected_starts == ():
+        if not expected_starts:
             return []
-        starts = tuple(datetime.fromisoformat(item).astimezone(SHANGHAI).replace(tzinfo=None) for item in expected_starts)
+        starts = [datetime.fromisoformat(item).astimezone(SHANGHAI) for item in expected_starts]
         frame = query_dataframe(
             """
-            select bars.market, bars.code, bars.bar_time, bars.open, bars.high, bars.low, bars.close, bars.volume, bars.amount
-            from fact.stock_bar_1m bars
-            where bars.market = %s
-              and bars.code = %s::character(6)
-              and bars.bar_time = any(%s::timestamp[])
-            order by bars.bar_time asc
+            select obs.market, obs.code, obs.interval_start, obs.observation_version,
+                   obs.open, obs.high, obs.low, obs.close, obs.volume, obs.amount
+            from live.stock_bar_selected sel
+            join live.stock_bar_observation obs
+              on obs.observation_version = sel.observation_version
+             and obs.market = sel.market and obs.code = sel.code and obs.freq = sel.freq
+             and obs.interval_start = sel.interval_start and obs.provider = sel.provider
+            where sel.market = %s and sel.code = %s::character(6) and sel.freq = '1m'
+              and sel.state = 'finalized' and obs.finalized_at is not null
+              and sel.interval_start = any(%s::timestamptz[])
+            order by sel.interval_start
             """,
-            (market, code, list(starts)),
+            (market, code, starts),
         )
         result: list[dict[str, object]] = []
         for _, row in frame.iterrows():
-            raw_bar_time = row["bar_time"].to_pydatetime()
-            interval_start = raw_bar_time.replace(tzinfo=SHANGHAI) if raw_bar_time.tzinfo is None else raw_bar_time.astimezone(SHANGHAI)
+            interval_start = row["interval_start"].to_pydatetime().astimezone(SHANGHAI)
             result.append(
                 {
                     "market": str(row["market"]),
@@ -200,22 +211,110 @@ class PostgresElapsedMinuteBarReader:
                     "interval_start": interval_start.isoformat(),
                     "open": float(row["open"]), "high": float(row["high"]), "low": float(row["low"]),
                     "close": float(row["close"]), "volume": float(row["volume"]), "amount": float(row["amount"]),
-                    "observation_version": f"final:{interval_start.isoformat()}",
+                    "freq": "1m", "is_final": True,
+                    "observation_version": str(row["observation_version"]),
                 }
             )
         return result
 
 
-def _derive_current_stock_bar_30m(code: str, expected_starts: list[str], minute_bars: list[dict[str, object]]) -> dict[str, object]:
-    """Keep multi-minute aggregation in the explicit derived_core source package."""
+DERIVE_30M = "stocks.quotes.current.30m.derive"
+
+
+@dataclass(frozen=True)
+class _Binding:
+    instance: SourceInstanceConfig
+    version: str
+    name: str
+    target: str
+    handler: Callable
+
+
+def _derivation_plan() -> tuple[str, tuple[_Binding, ...]]:
+    """Resolve one snapshot. Missing policy means native-only, including during config outages."""
     try:
-        handler = get_default_source_package_registry().get_handler("derived_core", "derive_current_stock_bar_30m")
-        result = handler(code, expected_starts, minute_bars)
-    except Exception as exc:
-        raise LiveBarDataIncomplete(f"current 30m Bar derivation failed: {exc}") from exc
-    if not isinstance(result, dict):
-        raise LiveBarDataIncomplete("current 30m Bar derivation returned an invalid result")
-    return result
+        snapshot = get_config_runtime().get_active_snapshot()
+        registry = get_default_source_package_registry()
+        selected = snapshot.get_contract_source_instances(DERIVE_30M, ())
+        bindings = []
+        for instance in selected:
+            if not instance.enabled or sum(i.instance_id == instance.instance_id for i in snapshot.source_instances) != 1:
+                continue
+            try:
+                manifest = registry.get_manifest(instance.package_id)
+                name = manifest.get_handler_name_for_capability(DERIVE_30M)
+                if (
+                    manifest.package_id != instance.package_id or not manifest.version
+                    or manifest.capability_support_level(DERIVE_30M) != "derived"
+                    or name not in manifest.list_handler_names()
+                ):
+                    continue
+                target = manifest.get_handler_target(name)
+                handler = registry.get_handler(instance.package_id, name)
+                if callable(handler) and target:
+                    bindings.append(_Binding(instance, manifest.version, name, target, handler))
+            except StrictReadViolation:
+                raise
+            except Exception:
+                continue
+        # Keep credentials out of public diagnostics and cache keys.
+        material = [snapshot.profile_id, snapshot.version, snapshot.published_at, id(registry),
+                    [(item.instance.to_dict(), item.version, item.name, item.target, id(item.handler)) for item in bindings]]
+        return sha256(json.dumps(material, sort_keys=True).encode()).hexdigest(), tuple(bindings)
+    except StrictReadViolation:
+        raise
+    except Exception:
+        return "unavailable", ()
+
+
+def _period_policy() -> dict[str, object]:
+    _, bindings = _derivation_plan()
+    return {"30m": {
+        "native": "stocks.quotes.current.30m", "fallback": DERIVE_30M,
+        "configured_instances": [
+            {"package_id": b.instance.package_id, "instance_id": b.instance.instance_id, "version": b.version}
+            for b in bindings
+        ],
+    }}
+
+
+def _validate_aggregate(result, code, starts, versions):
+    if (
+        not isinstance(result, dict) or result.get("code") != code
+        or result.get("interval_start") != starts[0] or result.get("source_semantics") != "derived"
+        or result.get("input_observation_versions") != versions
+    ):
+        raise ValueError("inconsistent derived identity or input versions")
+    fields = [result[k] for k in ("open", "high", "low", "close", "volume", "amount")]
+    if any(type(value) not in (float, int) or not isfinite(value) for value in fields):
+        raise ValueError("invalid derived numeric values")
+    opening, high, low, close, volume, amount = fields
+    if not (0 < low <= min(opening, close) <= max(opening, close) <= high and volume >= 0 and amount >= 0 and volume == int(volume)):
+        raise ValueError("invalid derived OHLCVA")
+
+
+def _dispatch_30m(scope, code, starts, bars):
+    versions = [row["observation_version"] for row in bars]
+    token, bindings = _derivation_plan()
+    if scope != token:
+        raise LiveBarUnavailable("current 30m configuration changed")
+    for binding in bindings:
+        if _derivation_plan()[0] != scope:
+            raise LiveBarUnavailable("current 30m configuration changed")
+        try:
+            with use_source_instance(deepcopy(binding.instance)):
+                result = binding.handler(code, list(starts), deepcopy(bars))
+            _validate_aggregate(result, code, starts, versions)
+        except StrictReadViolation:
+            raise
+        except Exception:
+            continue
+        return result, {
+            "capability": DERIVE_30M, "package_id": binding.instance.package_id,
+            "instance_id": binding.instance.instance_id, "package_version": binding.version,
+            "input_observation_versions": versions, "code": code,
+        }
+    raise LiveBarDataIncomplete("no configured current 30m derivation succeeded")
 
 
 class CurrentBarGateway(Protocol):
@@ -238,15 +337,15 @@ class QuoteMuxWorkerGateway:
         elapsed_minute_reader: ElapsedMinuteBarReader | None = None,
         current_period_deriver: Callable[[str, list[str], list[dict[str, object]]], dict[str, object]] | None = None,
     ) -> None:
-        self._cache: dict[tuple[str, str, str, str, str, str], CurrentStockQuotesQueryResult] = {}
-        self._cache_index: dict[tuple[str, str, str, str], tuple[str, str, str, str, str, str]] = {}
-        self._inflight: dict[tuple[str, str, str, str], Future[CurrentStockQuotesQueryResult]] = {}
+        self._cache: dict[tuple[str, ...], CurrentStockQuotesQueryResult] = {}
+        self._cache_index: dict[tuple[str, ...], tuple[str, ...]] = {}
+        self._inflight: dict[tuple[str, ...], Future[CurrentStockQuotesQueryResult]] = {}
         self._lock = threading.Lock()
         self._session_resolver = session_resolver or ChinaStockSessionResolver()
         self._finalized_reader = finalized_reader or PostgresFinalizedCurrentBarReader()
         self._clock_health = clock_health or EnvironmentClockHealth()
         self._elapsed_minute_reader = elapsed_minute_reader or PostgresElapsedMinuteBarReader()
-        self._current_period_deriver = current_period_deriver or _derive_current_stock_bar_30m
+        self._current_period_deriver = current_period_deriver
 
     def get_current_quotes(self, request: CurrentBarRequest) -> CurrentStockQuotesQueryResult:
         codes = tuple(dict.fromkeys(_live_stock_identity(code)[1] for code in request.codes))
@@ -258,9 +357,13 @@ class QuoteMuxWorkerGateway:
             if request.freq != "1m":
                 raise LiveBarUnavailable("datetime=now 30m is available only during an active trading session")
             return self._finalized_reader.get_latest_finalized(request, session.market_status)
-        if len(request.codes) != 1:
-            return self._get_active_batch(request)
-        return self._get_active_single(request)
+        if request.freq == "30m" and self._current_period_deriver is None:
+            request = replace(request, derivation_scope=_derivation_plan()[0])
+        result = self._get_active_batch(request) if len(request.codes) != 1 else self._get_active_single(request)
+        if request.derivation_scope and any(item.source_semantics == "derived" for item in result.items):
+            if request.derivation_scope != _derivation_plan()[0]:
+                raise LiveBarUnavailable("current 30m configuration changed")
+        return result
 
     def _get_active_batch(self, request: CurrentBarRequest) -> CurrentStockQuotesQueryResult:
         try:
@@ -274,7 +377,7 @@ class QuoteMuxWorkerGateway:
             futures = {
                 code: executor.submit(
                     self._get_active_single,
-                    CurrentBarRequest(codes=(code,), freq=request.freq, count=request.count, adjust=request.adjust, effective_now=request.effective_now),
+                    replace(request, codes=(code,)),
                 )
                 for code in request.codes
             }
@@ -339,6 +442,9 @@ class QuoteMuxWorkerGateway:
         refreshed_age_ms = self._result_age_ms(refreshed, request)
         if refreshed_age_ms > 300_000:
             raise LiveBarUnavailable("current 30m Bar uses an observation older than 300 seconds")
+        if request.derivation_scope and refreshed.items[0].source_semantics == "derived":
+            if request.derivation_scope != _derivation_plan()[0]:
+                raise LiveBarUnavailable("current 30m configuration changed")
         self._remember(base_key, refreshed)
         return self._with_freshness(refreshed, request, refreshed_age_ms, degraded=False)
 
@@ -349,10 +455,10 @@ class QuoteMuxWorkerGateway:
             return current_minute.replace(minute=(current_minute.minute // 30) * 30)
         return current_minute
 
-    def _base_key(self, request: CurrentBarRequest) -> tuple[str, str, str, str]:
-        return (request.codes[0], request.freq, self._target_interval(request).isoformat(), request.adjust)
+    def _base_key(self, request: CurrentBarRequest) -> tuple[str, ...]:
+        return (request.codes[0], request.freq, self._target_interval(request).isoformat(), request.adjust, request.derivation_scope)
 
-    def _cached(self, base_key: tuple[str, str, str, str], request: CurrentBarRequest) -> tuple[CurrentStockQuotesQueryResult, int] | None:
+    def _cached(self, base_key: tuple[str, ...], request: CurrentBarRequest) -> tuple[CurrentStockQuotesQueryResult, int] | None:
         with self._lock:
             identity = self._cache_index.get(base_key)
             result = self._cache.get(identity) if identity is not None else None
@@ -380,7 +486,7 @@ class QuoteMuxWorkerGateway:
             raise LiveBarUnavailable(f"live-ingest worker returned invalid observed_at: {exc}") from exc
         return max(0, int((request.effective_now.astimezone(SHANGHAI) - observed_at).total_seconds() * 1_000))
 
-    def _singleflight_refresh(self, base_key: tuple[str, str, str, str], request: CurrentBarRequest) -> CurrentStockQuotesQueryResult:
+    def _singleflight_refresh(self, base_key: tuple[str, ...], request: CurrentBarRequest) -> CurrentStockQuotesQueryResult:
         with self._lock:
             future = self._inflight.get(base_key)
             owner = future is None
@@ -405,7 +511,7 @@ class QuoteMuxWorkerGateway:
             with self._lock:
                 self._inflight.pop(base_key, None)
 
-    def _remember(self, base_key: tuple[str, str, str, str], result: CurrentStockQuotesQueryResult) -> None:
+    def _remember(self, base_key: tuple[str, ...], result: CurrentStockQuotesQueryResult) -> None:
         item = result.items[0]
         identity = (*base_key, item.provider, item.observation_version)
         with self._lock:
@@ -455,11 +561,19 @@ class QuoteMuxWorkerGateway:
             raise LiveBarUnavailable(f"live-ingest worker failed: {detail or completed.returncode}")
         try:
             result = json.loads(completed.stdout)
+            if not isinstance(result, dict):
+                raise ValueError("invalid worker envelope")
             raw_items = result.get("items", [])
             raw_errors = result.get("errors", [])
             raw_diagnostics = result.get("diagnostics", [])
             if not isinstance(raw_items, list) or not isinstance(raw_errors, list) or not isinstance(raw_diagnostics, list):
                 raise ValueError("worker response has invalid items/errors/diagnostics")
+            for raw in raw_items:
+                if not isinstance(raw, dict) or any(
+                    scoped_stock_code(raw.get("code"), raw.get(venue, "")) != request.codes[0]
+                    for venue in ("market", "stock_market", "exchange")
+                ):
+                    raise ValueError("invalid worker stock identity")
             items = [CurrentStockQuoteItem.model_validate(item) for item in raw_items]
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             raise LiveBarUnavailable(f"live-ingest worker returned invalid response: {exc}") from exc
@@ -467,7 +581,13 @@ class QuoteMuxWorkerGateway:
             detail = str(raw_errors[0].get("message", "no current Bar committed")) if raw_errors and isinstance(raw_errors[0], dict) else "no current Bar committed"
             raise LiveBarUnavailable(detail)
         target = self._target_interval(request).isoformat()
-        if any(item.interval_start != target for item in items):
+        if len(items) != 1 or items[0].code != request.codes[0] or items[0].freq != request.freq:
+            raise LiveBarUnavailable("live-ingest worker returned an unexpected stock or frequency")
+        item = items[0]
+        end = self._target_interval(request) + timedelta(minutes=30 if request.freq == "30m" else 1)
+        if item.source_semantics != "native" or item.is_final or item.interval_end != end.isoformat():
+            raise LiveBarUnavailable("live-ingest worker returned an invalid current native Bar")
+        if item.interval_start != target:
             raise LiveBarUnavailable("live-ingest worker returned a non-target interval")
         return CurrentStockQuotesQueryResult(
             items=items,
@@ -480,6 +600,10 @@ class QuoteMuxWorkerGateway:
         )
 
     def _derive_active_30m(self, request: CurrentBarRequest) -> CurrentStockQuotesQueryResult:
+        if self._current_period_deriver is None:
+            scope, bindings = _derivation_plan()
+            if scope != request.derivation_scope or not bindings:
+                raise LiveBarUnavailable("no enabled current 30m derivation instance")
         interval_start = self._target_interval(request)
         current_minute = request.effective_now.astimezone(SHANGHAI).replace(second=0, microsecond=0)
         expected_starts: list[str] = []
@@ -488,7 +612,7 @@ class QuoteMuxWorkerGateway:
             expected_starts.append(cursor.isoformat())
             cursor += timedelta(minutes=1)
         current_minute_result = self._get_active_single(
-            CurrentBarRequest(request.codes, "1m", 1, request.adjust, request.effective_now)
+            CurrentBarRequest(request.codes, "1m", 1, request.adjust, request.effective_now, request.derivation_scope)
         )
         if len(current_minute_result.items) != 1:
             raise LiveBarDataIncomplete("current 30m Bar has no committed current 1m input")
@@ -499,9 +623,32 @@ class QuoteMuxWorkerGateway:
         missing = [start for start in expected_starts if start not in known_starts]
         if missing:
             raise LiveBarDataIncomplete(f"current 30m Bar has unexplained elapsed minutes: {','.join(missing)}")
-        derived = self._current_period_deriver(request.codes[0], expected_starts, minute_bars)
+        if self._current_period_deriver is not None:
+            derived = self._current_period_deriver(request.codes[0], expected_starts, minute_bars)
+            provenance = {"package_id": "injected", "instance_id": "injected"}
+        else:
+            if len(minute_bars) != len(expected_starts):
+                raise LiveBarDataIncomplete("unexpected number of source minutes")
+            for index, row in enumerate(minute_bars):
+                try:
+                    for venue in ("market", "stock_market", "exchange"):
+                        if scoped_stock_code(row.get("code"), row.get(venue, "")) != request.codes[0]:
+                            raise ValueError("mismatched stock")
+                except ValueError as exc:
+                    raise LiveBarDataIncomplete("invalid source minute identity") from exc
+                if (
+                    row.get("interval_start") != expected_starts[index] or row.get("freq") != "1m"
+                    or row.get("is_final") is not (index < len(minute_bars) - 1)
+                    or not isinstance(row.get("observation_version"), str) or not row["observation_version"].strip()
+                ):
+                    raise LiveBarDataIncomplete("invalid source minute order, finality or version")
+            derived, provenance = _dispatch_30m(request.derivation_scope, request.codes[0], expected_starts, minute_bars)
         try:
-            observation_material = "|".join(str(item.get("observation_version", "")) for item in minute_bars)
+            observation_material = json.dumps(
+                [provenance, expected_starts, [row.get("observation_version") for row in minute_bars],
+                 [derived[k] for k in ("open", "high", "low", "close", "volume", "amount")]],
+                sort_keys=True, allow_nan=False,
+            )
             observation_version = f"derived:{sha256(observation_material.encode('utf-8')).hexdigest()[:20]}"
             observed_at = current_item.observed_at
             item = CurrentStockQuoteItem(
@@ -510,7 +657,7 @@ class QuoteMuxWorkerGateway:
                 volume=float(derived["volume"]), amount=float(derived["amount"]), adjust="none", is_suspended=False, is_st=False,
                 interval_start=interval_start.isoformat(), interval_end=(interval_start + timedelta(minutes=30)).isoformat(),
                 is_final=False, observed_at=observed_at, last_trade_at=current_item.last_trade_at,
-                provider="derived_core", source_semantics="derived", observation_version=observation_version,
+                provider=provenance["package_id"], source_semantics="derived", observation_version=observation_version,
                 freshness_ms=current_item.freshness_ms, degraded=current_item.degraded, market_status=current_item.market_status,
             )
         except (KeyError, TypeError, ValueError) as exc:
@@ -518,7 +665,7 @@ class QuoteMuxWorkerGateway:
         return CurrentStockQuotesQueryResult(
             items=[item],
             meta=CurrentStockQuotesMeta(total_rows=1, returned_rows=1, complete=True, truncated=False, effective_now=request.effective_now.isoformat(), historical_dataset_version=""),
-            diagnostics=current_minute_result.diagnostics,
+            diagnostics=[*current_minute_result.diagnostics, provenance],
         )
 
 
@@ -625,6 +772,7 @@ def get_current_bar_health() -> dict[str, object]:
     if frame.empty:
         return {
             "status": "unhealthy", "capabilities": ["1m", "30m"], "clock": clock,
+            "current_period_policy": _period_policy(),
             "worker": {"status": "unknown"}, "providers": {"primary": "mootdx", "fallback": "opentdx", "validator": "efinance"},
             "finalizer": {"status": "unknown"}, "detail": "live staging state is unavailable",
         }
@@ -639,7 +787,7 @@ def get_current_bar_health() -> dict[str, object]:
         "clock": clock,
         "worker": {"status": "configured", "deadline_seconds": _live_ingest_deadline_seconds()},
         "providers": {"primary": "mootdx", "fallback": "opentdx", "validator": "efinance"},
-        "current_period_policy": {"30m": {"native": "mootdx", "fallback": "derived_core.complete_1m_prefix"}},
+        "current_period_policy": _period_policy(),
         "last_successful_observation": "" if row.get("last_selected_at") is None else str(row["last_selected_at"]),
         "periods": {
             "1m": {"staged_count": int(row.get("staged_1m_count", 0) or 0), "failed_count": int(row.get("failed_1m_count", 0) or 0), "last_selected_at": "" if row.get("last_selected_1m_at") is None else str(row["last_selected_1m_at"])},

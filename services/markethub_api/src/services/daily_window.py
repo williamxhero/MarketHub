@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
 import gzip
 import hashlib
 import io
 import json
 import logging
+import math
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Generator, Iterator
+from dataclasses import dataclass
 from itertools import chain
 from threading import RLock
 
@@ -19,7 +21,10 @@ from fastapi import HTTPException
 
 from quotemux.infra.db.client import query_dataframe, stream_query_batches
 from quotemux.stock_scope import stock_market_condition
-from routers.stock_quote_models import StockDailyWindowQueryPayload, is_daily_window_code
+from routers.stock_quote_models import (
+    StockDailyWindowQueryPayload,
+    is_daily_window_code,
+)
 from services.daily_coverage_read_model import (
     _REVIEWED_ACTION_MISMATCH_SQL,
     _REVIEWED_SCOPE_CTES_SQL,
@@ -68,7 +73,7 @@ with requested_codes as materialized (
     select distinct on (code)
         stock.market,stock.code,stock.listed_date,stock.delisted_date
     from ref.stock stock
-    where stock.identity_status='authoritative' and stock.code<>'000000' and {stock_market_condition('stock')}
+    where stock.identity_status='authoritative' and stock.code<>'000000' and {stock_market_condition("stock")}
     order by code,(delisted_date is null) desc,listed_date desc nulls last,market
 ), candidate_scopes as materialized (
     select scope.* from audit.stock_daily_recovery_scope scope cross join request_scope
@@ -104,13 +109,15 @@ with requested_codes as materialized (
 """
 
 
-_DATED_UNIVERSE_CTE = _BASE_CTE + f"""
+_DATED_UNIVERSE_CTE = (
+    _BASE_CTE
+    + f"""
 , dated_universe as materialized (
     select candidate.market,candidate.code,open_dates.trade_date
     from candidate_universe candidate
     join catalog on catalog.market=candidate.market and catalog.code=candidate.code
     cross join open_dates
-    where {_active_catalog_sql('open_dates.trade_date')}
+    where {_active_catalog_sql("open_dates.trade_date")}
       and not exists (
           select 1 from reviewed_actions decision
           where decision.market=candidate.market and decision.code=candidate.code
@@ -127,15 +134,19 @@ _DATED_UNIVERSE_CTE = _BASE_CTE + f"""
     where request_scope.exact_kind='codes'
 )
 """
+)
 
 
-_UNIVERSE_CTE = _DATED_UNIVERSE_CTE + f"""
+_UNIVERSE_CTE = (
+    _DATED_UNIVERSE_CTE
+    + f"""
 , expected as materialized (
     select universe.market,universe.code,universe.trade_date
     from dated_universe universe
-    where {_eligible_on_day_sql('universe')}
+    where {_eligible_on_day_sql("universe")}
 )
 """
+)
 
 
 _VALID_DAILY_QUOTE_SQL = """
@@ -148,7 +159,7 @@ _VALID_DAILY_QUOTE_SQL = """
 """
 
 
-_PAGE_ELIGIBILITY_SQL = f"""
+_PAGE_ELIGIBILITY_SQL_TEMPLATE = f"""
     from fact.stock_daily_1d daily_rows
     join candidate_universe using (market,code)
     join open_dates using (trade_date)
@@ -156,14 +167,35 @@ _PAGE_ELIGIBILITY_SQL = f"""
     left join reviewed_actions decision
         on decision.market=daily_rows.market and decision.code=daily_rows.code
        and decision.trade_date=daily_rows.trade_date
+    /* optional same-day price-band join */
     where (decision.action='listed' or (decision.action is distinct from 'delisted'
-        and catalog.code is not null and {_active_catalog_sql('daily_rows.trade_date')}))
+        and catalog.code is not null and {_active_catalog_sql("daily_rows.trade_date")}))
       and daily_rows.trade_date between (select first from request_scope) and (select last from request_scope)
-      and {_eligible_on_day_sql('daily_rows')} and {_VALID_DAILY_QUOTE_SQL}
+      and {_eligible_on_day_sql("daily_rows")} and {_VALID_DAILY_QUOTE_SQL}
 """
 
 
-_EXPECTED_STATE_CTE = _UNIVERSE_CTE + f"""
+def _page_eligibility_sql(include_price_band: bool = False) -> str:
+    if not include_price_band:
+        return _PAGE_ELIGIBILITY_SQL_TEMPLATE.replace(
+            "    /* optional same-day price-band join */\n", ""
+        )
+    return _PAGE_ELIGIBILITY_SQL_TEMPLATE.replace(
+        "    /* optional same-day price-band join */\n",
+        """    left join fact.stock_price_band_daily price_band
+        on price_band.market=daily_rows.market
+       and price_band.code=daily_rows.code
+       and price_band.trade_date=daily_rows.trade_date
+""",
+    )
+
+
+_PAGE_ELIGIBILITY_SQL = _page_eligibility_sql()
+
+
+_EXPECTED_STATE_CTE = (
+    _UNIVERSE_CTE
+    + f"""
 , expected_state as materialized (
     select
         expected.code,
@@ -178,6 +210,7 @@ _EXPECTED_STATE_CTE = _UNIVERSE_CTE + f"""
     group by expected.code, expected.trade_date
 )
 """
+)
 
 
 _UNKNOWN_CODES_CTE = f"""
@@ -188,13 +221,13 @@ _UNKNOWN_CODES_CTE = f"""
     union
     select stock.code from ref.stock stock cross join request_scope
     where stock.code is distinct from '000000'
-      and not ({_outside_share_sql('stock.market', 'stock.code')})
+      and not ({_outside_share_sql("stock.market", "stock.code")})
       and (request_scope.all_kind='all_a' or exists (select 1 from requested_codes where code=stock.code))
       and exists (
           select 1 from open_dates
           where (stock.listed_date is null or stock.listed_date<=open_dates.trade_date)
             and (stock.delisted_date is null or open_dates.trade_date<stock.delisted_date)
-            and (({stock_market_condition('stock')}) is not true or (
+            and (({stock_market_condition("stock")}) is not true or (
                 (stock.identity_status is distinct from 'authoritative' or stock.listed_date is null)
                 and not exists (
                     select 1 from reviewed_actions decision
@@ -205,18 +238,18 @@ _UNKNOWN_CODES_CTE = f"""
       )
     union
     select daily.code from fact.stock_daily_1d daily join open_dates using (trade_date) cross join request_scope
-    where (daily.code='000000' or ({stock_market_condition('daily')}) is not true or (
+    where (daily.code='000000' or ({stock_market_condition("daily")}) is not true or (
         not exists (
             select 1 from catalog
             where catalog.market=daily.market and catalog.code=daily.code
-              and {_active_catalog_sql('daily.trade_date')}
+              and {_active_catalog_sql("daily.trade_date")}
         ) and not exists (
             select 1 from reviewed_actions decision
             where (decision.trade_date,decision.market,decision.code)=(daily.trade_date,daily.market,daily.code)
               and decision.action='listed'
         )
       ))
-      and not ({_outside_share_sql('daily.market', 'daily.code')})
+      and not ({_outside_share_sql("daily.market", "daily.code")})
       and (request_scope.all_kind='all_a' or exists (select 1 from requested_codes where code=daily.code))
     union
     select coalesce(code,'(missing)') from reviewed_identities
@@ -230,7 +263,10 @@ _UNKNOWN_CODES_CTE = f"""
 """
 
 
-_COVERAGE_QUERY = _EXPECTED_STATE_CTE + _UNKNOWN_CODES_CTE + """
+_COVERAGE_QUERY = (
+    _EXPECTED_STATE_CTE
+    + _UNKNOWN_CODES_CTE
+    + """
 , coverage as materialized (
     select
         universe.code,
@@ -271,6 +307,7 @@ select
     )::text as coverage_json,
     coalesce((select json_agg(code order by code) from unknown_codes), '[]'::json)::text as unknown_codes_json
 """
+)
 
 
 def _missing_adj_factor_codes(payload: StockDailyWindowQueryPayload) -> list[str]:
@@ -279,7 +316,10 @@ def _missing_adj_factor_codes(payload: StockDailyWindowQueryPayload) -> list[str
     if len(frame.index) != 1:
         raise HTTPException(
             status_code=503,
-            detail={"code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE", "message": "复权因子覆盖校验不可用"},
+            detail={
+                "code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE",
+                "message": "复权因子覆盖校验不可用",
+            },
         )
     raw = frame.iloc[0].get("missing_adj_factor_codes_json", "[]")
     try:
@@ -287,7 +327,10 @@ def _missing_adj_factor_codes(payload: StockDailyWindowQueryPayload) -> list[str
     except json.JSONDecodeError as exc:
         raise HTTPException(
             status_code=503,
-            detail={"code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE", "message": "复权因子覆盖校验结果无效"},
+            detail={
+                "code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE",
+                "message": "复权因子覆盖校验结果无效",
+            },
         ) from exc
 
 
@@ -318,15 +361,39 @@ def _raise_adj_factor_incomplete(
     )
 
 
-def _page_query(include_adj_factor: bool) -> str:
+def _page_query(include_adj_factor: bool, include_price_band: bool = False) -> str:
     """Page query with the per-row adjustment factor opted in or left out.
 
     Without the opt-in the emitted JSON object is unchanged, so the response
     stays byte-for-byte what it was before the factor contract existed.
     """
-    adj_factor_json = ", 'adj_factor', delivered.adj_factor" if include_adj_factor else ""
+    adj_factor_json = (
+        ", 'adj_factor', delivered.adj_factor" if include_adj_factor else ""
+    )
+    if include_price_band:
+        price_band_select = """
+        , price_band.upper_limit as price_band_upper_limit
+        , price_band.lower_limit as price_band_lower_limit
+        , price_band.price_band_status
+        , price_band.source as price_band_source
+        , price_band.source_evidence_sha256 as price_band_source_evidence_sha256
+        """
+        price_band_json = """
+                , 'upper_limit', delivered.price_band_upper_limit
+                , 'lower_limit', delivered.price_band_lower_limit
+                , 'price_band_status', delivered.price_band_status
+                , 'source', delivered.price_band_source
+                , 'source_evidence_sha256', delivered.price_band_source_evidence_sha256
+                , 'price_band_dataset_version', %s::text
+                , 'daily_is_st', delivered.is_st
+        """
+    else:
+        price_band_select = ""
+        price_band_json = ""
 
-    return _BASE_CTE + f"""
+    return (
+        _BASE_CTE
+        + f"""
 , page_candidates as materialized (
     select
         daily_rows.market,
@@ -342,8 +409,8 @@ def _page_query(include_adj_factor: bool) -> str:
         daily_rows.volume,
         daily_rows.amount,
         coalesce(daily_rows.is_st, false) as is_st,
-        daily_rows.adj_factor
-    {_PAGE_ELIGIBILITY_SQL}
+        daily_rows.adj_factor{price_band_select}
+    {_page_eligibility_sql(include_price_band)}
       and (
           %s::date is null
           or (daily_rows.trade_date, daily_rows.code) > (%s::date, %s::text)
@@ -374,7 +441,7 @@ select
                 'amount', delivered.amount,
                 'adjust', 'none',
                 'is_suspended', false,
-                'is_st', delivered.is_st{adj_factor_json}
+                'is_st', delivered.is_st{adj_factor_json}{price_band_json}
             ) order by delivered.trade_date, delivered.code
         ),
         '[]'::json
@@ -395,12 +462,15 @@ select
     ) as last_code
 from delivered
 """
+    )
 
 
 _PAGE_QUERY = _page_query(False)
 
 
-_COVERAGE_ROWS_QUERY = _EXPECTED_STATE_CTE + """
+_COVERAGE_ROWS_QUERY = (
+    _EXPECTED_STATE_CTE
+    + """
 select universe.code,
        count(expected_state.trade_date)::int as expected_rows,
        count(expected_state.trade_date) filter(where expected_state.row_count=1 and expected_state.valid_rows=1)::int as actual_rows,
@@ -412,11 +482,16 @@ select universe.code,
 from universe left join expected_state on expected_state.code=universe.code
 group by universe.code order by universe.code
 """
+)
 
 
-_UNKNOWN_CODES_QUERY = _BASE_CTE + _UNKNOWN_CODES_CTE + """
+_UNKNOWN_CODES_QUERY = (
+    _BASE_CTE
+    + _UNKNOWN_CODES_CTE
+    + """
 select code from unknown_codes order by code
 """
+)
 
 
 # Opt-in factor requests fail closed when any eligible row in the window still
@@ -424,7 +499,9 @@ select code from unknown_codes order by code
 # series. The scope is the whole request rather than one page because
 # pagination commits pages -- a shortfall found only on page 7 would surface
 # after six pages had already been delivered.
-_ADJ_FACTOR_COVERAGE_SQL = _UNIVERSE_CTE + f"""
+_ADJ_FACTOR_COVERAGE_SQL = (
+    _UNIVERSE_CTE
+    + f"""
 , eligible as materialized (
     select daily_rows.market, daily_rows.code, daily_rows.trade_date, daily_rows.adj_factor
     from fact.stock_daily_1d daily_rows
@@ -440,27 +517,48 @@ select coalesce(
     '[]'::json
 )::text as missing_adj_factor_codes_json
 """
+)
 
 
-_REFERENCE_COVERAGE_ROWS_QUERY = _UNIVERSE_CTE + """
+_REFERENCE_COVERAGE_ROWS_QUERY = (
+    _UNIVERSE_CTE
+    + """
 select universe.code,count(expected.trade_date)::int as expected_rows
 from universe left join expected on expected.code=universe.code and expected.market=universe.market
 group by universe.code order by universe.code
 """
+)
 
 
-_UNIVERSE_SIZE_QUERY = _DATED_UNIVERSE_CTE + """
+_UNIVERSE_SIZE_QUERY = (
+    _DATED_UNIVERSE_CTE
+    + """
 select count(*)::int as universe_size from universe
 """
+)
 
 
-_PAGE_ROWS_CTE = _BASE_CTE + f"""
+def _page_rows_cte(include_price_band: bool = False) -> str:
+    price_band_select = (
+        """
+           , price_band.upper_limit as price_band_upper_limit
+           , price_band.lower_limit as price_band_lower_limit
+           , price_band.price_band_status
+           , price_band.source as price_band_source
+           , price_band.source_evidence_sha256 as price_band_source_evidence_sha256
+"""
+        if include_price_band
+        else ""
+    )
+    return (
+        _BASE_CTE
+        + f"""
 , page_candidates as materialized (
     select daily_rows.code,daily_rows.trade_date,daily_rows.open,daily_rows.high,daily_rows.low,
            daily_rows.close,daily_rows.pre_close,daily_rows.change,daily_rows.pct_chg,
            daily_rows.volume,daily_rows.amount,coalesce(daily_rows.is_st,false) as is_st,
-           daily_rows.adj_factor
-    {_PAGE_ELIGIBILITY_SQL}
+           daily_rows.adj_factor{price_band_select}
+    {_page_eligibility_sql(include_price_band)}
       and (%s::date is null or (daily_rows.trade_date,daily_rows.code)>(%s::date,%s::text))
     order by daily_rows.trade_date,daily_rows.code
     limit %s
@@ -468,21 +566,41 @@ _PAGE_ROWS_CTE = _BASE_CTE + f"""
     select * from page_candidates order by trade_date,code limit %s
 )
 """
+    )
 
 
-_PAGE_META_QUERY = _PAGE_ROWS_CTE + """
+_PAGE_ROWS_CTE = _page_rows_cte()
+
+
+_PAGE_META_QUERY = (
+    _PAGE_ROWS_CTE
+    + """
 select count(delivered.code)::int as returned_rows,
        (select count(*)>%s from page_candidates) as has_more,
        (select trade_date from delivered order by trade_date desc,code desc limit 1) as last_trade_time,
        (select code from delivered order by trade_date desc,code desc limit 1) as last_code
 from delivered
 """
+)
 
 
-_PAGE_ROWS_QUERY = _PAGE_ROWS_CTE + """
-select code,trade_date,open,high,low,close,pre_close,change,pct_chg,volume,amount,is_st,adj_factor
-from delivered order by trade_date,code
-"""
+def _page_rows_query(include_price_band: bool = False) -> str:
+    price_band_select = (
+        ",price_band_upper_limit,price_band_lower_limit,price_band_status,"
+        "price_band_source,price_band_source_evidence_sha256"
+        if include_price_band
+        else ""
+    )
+    return (
+        _page_rows_cte(include_price_band)
+        + "select code,trade_date,open,high,low,close,pre_close,change,pct_chg,"
+        + "volume,amount,is_st,adj_factor"
+        + price_band_select
+        + " from delivered order by trade_date,code"
+    )
+
+
+_PAGE_ROWS_QUERY = _page_rows_query()
 
 
 ARROW_MEDIA_TYPE = "application/vnd.apache.arrow.stream"
@@ -490,21 +608,50 @@ ARROW_SCHEMA_VERSION = "markethub-daily-window-arrow-v1"
 # The opt-in factor column changes the Arrow schema, so the version it
 # advertises has to change with it rather than silently widening v1.
 ARROW_ADJ_FACTOR_SCHEMA_VERSION = "markethub-daily-window-arrow-v2-adj-factor"
+ARROW_PRICE_BAND_SCHEMA_VERSION = "markethub-daily-window-arrow-v3-price-band"
+ARROW_ADJ_FACTOR_PRICE_BAND_SCHEMA_VERSION = (
+    "markethub-daily-window-arrow-v4-adj-factor-price-band"
+)
 ARROW_RECORD_BATCH_ROWS = 8_192
 COVERAGE_CACHE_MAX_ENTRIES = 32
-_COVERAGE_CACHE: OrderedDict[str, tuple[dict[str, object], list[dict[str, object]]]] = OrderedDict()
+_COVERAGE_CACHE: OrderedDict[str, tuple[dict[str, object], list[dict[str, object]]]] = (
+    OrderedDict()
+)
 _COVERAGE_CACHE_LOCK = RLock()
 _RESPONSE_CACHE: VersionedResponseCache[EncodedDailyWindowResponse] | None = None
 ARROW_SCHEMA = pa.schema(
     [
-        ("code", pa.string()), ("trade_time", pa.string()), ("freq", pa.string()),
-        ("open", pa.float64()), ("high", pa.float64()), ("low", pa.float64()), ("close", pa.float64()),
-        ("pre_close", pa.float64()), ("change", pa.float64()), ("pct_chg", pa.float64()),
-        ("volume", pa.float64()), ("amount", pa.float64()), ("adjust", pa.string()),
-        ("is_suspended", pa.bool_()), ("is_st", pa.bool_()),
+        ("code", pa.string()),
+        ("trade_time", pa.string()),
+        ("freq", pa.string()),
+        ("open", pa.float64()),
+        ("high", pa.float64()),
+        ("low", pa.float64()),
+        ("close", pa.float64()),
+        ("pre_close", pa.float64()),
+        ("change", pa.float64()),
+        ("pct_chg", pa.float64()),
+        ("volume", pa.float64()),
+        ("amount", pa.float64()),
+        ("adjust", pa.string()),
+        ("is_suspended", pa.bool_()),
+        ("is_st", pa.bool_()),
     ]
 )
 ARROW_ADJ_FACTOR_SCHEMA = ARROW_SCHEMA.append(pa.field("adj_factor", pa.float64()))
+ARROW_PRICE_BAND_FIELDS = [
+    pa.field("price_band_status", pa.string()),
+    pa.field("upper_limit", pa.float64()),
+    pa.field("lower_limit", pa.float64()),
+    pa.field("source", pa.string()),
+    pa.field("source_evidence_sha256", pa.string()),
+    pa.field("price_band_dataset_version", pa.string()),
+    pa.field("daily_is_st", pa.bool_()),
+]
+ARROW_PRICE_BAND_SCHEMA = pa.schema(list(ARROW_SCHEMA) + ARROW_PRICE_BAND_FIELDS)
+ARROW_ADJ_FACTOR_PRICE_BAND_SCHEMA = pa.schema(
+    list(ARROW_ADJ_FACTOR_SCHEMA) + ARROW_PRICE_BAND_FIELDS
+)
 
 
 @dataclass(frozen=True)
@@ -543,9 +690,13 @@ def _request_fingerprint(payload: StockDailyWindowQueryPayload) -> str:
     # keeps minting exactly the cursors it did before this contract existed.
     if payload.include_adj_factor:
         value["include_adj_factor"] = True
+    if payload.include_price_band:
+        value["include_price_band"] = True
     if payload.allow_incomplete:
         value["allow_incomplete"] = True
-    encoded = json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    encoded = json.dumps(
+        value, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -566,7 +717,9 @@ def _coverage_cache_key(payload: StockDailyWindowQueryPayload) -> str:
     return f"{payload.dataset_version}:{payload.meta_detail}:{_request_fingerprint(payload)}"
 
 
-def _encode_cursor(payload: StockDailyWindowQueryPayload, trade_time: str, code: str) -> str:
+def _encode_cursor(
+    payload: StockDailyWindowQueryPayload, trade_time: str, code: str
+) -> str:
     value = {
         "v": 1,
         "dataset_version": payload.dataset_version,
@@ -574,7 +727,9 @@ def _encode_cursor(payload: StockDailyWindowQueryPayload, trade_time: str, code:
         "trade_time": trade_time,
         "code": code,
     }
-    raw = json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    raw = json.dumps(
+        value, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
@@ -586,17 +741,35 @@ def _decode_cursor(payload: StockDailyWindowQueryPayload) -> tuple[str | None, s
         raw = base64.urlsafe_b64decode((payload.cursor + padding).encode("ascii"))
         value = json.loads(raw)
     except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=400, detail={"code": "DAILY_WINDOW_CURSOR_INVALID", "message": "cursor 无法解析"}) from exc
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "DAILY_WINDOW_CURSOR_INVALID",
+                "message": "cursor 无法解析",
+            },
+        ) from exc
     if (
         value.get("v") != 1
         or value.get("dataset_version") != payload.dataset_version
         or value.get("fingerprint") != _request_fingerprint(payload)
     ):
-        raise HTTPException(status_code=409, detail={"code": "DAILY_WINDOW_CURSOR_MISMATCH", "message": "cursor 不属于当前版本或查询窗口"})
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "DAILY_WINDOW_CURSOR_MISMATCH",
+                "message": "cursor 不属于当前版本或查询窗口",
+            },
+        )
     trade_time = str(value.get("trade_time", ""))
     code = str(value.get("code", ""))
     if len(trade_time) != 10 or not is_daily_window_code(code):
-        raise HTTPException(status_code=400, detail={"code": "DAILY_WINDOW_CURSOR_INVALID", "message": "cursor 页边界无效"})
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "DAILY_WINDOW_CURSOR_INVALID",
+                "message": "cursor 页边界无效",
+            },
+        )
     return trade_time, code
 
 
@@ -616,7 +789,10 @@ def _single_row(frame: pd.DataFrame, stage: str) -> dict[str, object]:
     if len(frame.index) != 1:
         raise HTTPException(
             status_code=503,
-            detail={"code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE", "message": f"{stage} 查询不可用"},
+            detail={
+                "code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE",
+                "message": f"{stage} 查询不可用",
+            },
         )
     return frame.iloc[0].to_dict()
 
@@ -627,24 +803,45 @@ def _parse_json_text(value: object, stage: str) -> list[dict[str, object]] | lis
     except json.JSONDecodeError as exc:
         raise HTTPException(
             status_code=503,
-            detail={"code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE", "message": f"{stage} JSON 无法解析"},
+            detail={
+                "code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE",
+                "message": f"{stage} JSON 无法解析",
+            },
         ) from exc
     if not isinstance(parsed, list):
         raise HTTPException(
             status_code=503,
-            detail={"code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE", "message": f"{stage} 结构无效"},
+            detail={
+                "code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE",
+                "message": f"{stage} 结构无效",
+            },
         )
     return parsed
 
 
-def _raise_incomplete(coverage_row: dict[str, object], coverage: list[dict[str, object]], unknown_codes: list[str]) -> None:
+def _raise_incomplete(
+    coverage_row: dict[str, object],
+    coverage: list[dict[str, object]],
+    unknown_codes: list[str],
+) -> None:
     universe_size = int(coverage_row.get("universe_size", 0) or 0)
     missing_total = int(coverage_row.get("missing_total", 0) or 0)
     duplicate_total = int(coverage_row.get("duplicate_total", 0) or 0)
     expected_total = int(coverage_row.get("expected_total", 0) or 0)
     actual_total = int(coverage_row.get("actual_total", 0) or 0)
-    incomplete_codes = [str(item.get("code", "")) for item in coverage if not bool(item.get("complete", False))]
-    if universe_size == 0 or unknown_codes or missing_total or duplicate_total or expected_total != actual_total or incomplete_codes:
+    incomplete_codes = [
+        str(item.get("code", ""))
+        for item in coverage
+        if not bool(item.get("complete", False))
+    ]
+    if (
+        universe_size == 0
+        or unknown_codes
+        or missing_total
+        or duplicate_total
+        or expected_total != actual_total
+        or incomplete_codes
+    ):
         raise HTTPException(
             status_code=409,
             detail={
@@ -663,7 +860,9 @@ def _raise_incomplete(coverage_row: dict[str, object], coverage: list[dict[str, 
         )
 
 
-def _coverage_complete(coverage_row: dict[str, object], coverage: list[dict[str, object]]) -> bool:
+def _coverage_complete(
+    coverage_row: dict[str, object], coverage: list[dict[str, object]]
+) -> bool:
     expected_total = int(coverage_row.get("expected_total", 0) or 0)
     actual_total = int(coverage_row.get("actual_total", 0) or 0)
     return (
@@ -675,10 +874,14 @@ def _coverage_complete(coverage_row: dict[str, object], coverage: list[dict[str,
     )
 
 
-def _load_coverage_uncached(payload: StockDailyWindowQueryPayload) -> tuple[dict[str, object], list[dict[str, object]]]:
+def _load_coverage_uncached(
+    payload: StockDailyWindowQueryPayload,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
     params = _universe_params(payload)
     unknown_frame = query_dataframe(_UNKNOWN_CODES_QUERY, params)
-    unknown_codes = [str(value) for value in unknown_frame.get("code", pd.Series(dtype=str)).tolist()]
+    unknown_codes = [
+        str(value) for value in unknown_frame.get("code", pd.Series(dtype=str)).tolist()
+    ]
     if unknown_codes:
         raise HTTPException(
             status_code=409,
@@ -717,7 +920,9 @@ def _load_coverage_uncached(payload: StockDailyWindowQueryPayload) -> tuple[dict
                 "expected_rows": int(row["expected_rows"]),
                 "actual_rows": int(row["actual_rows"]),
                 "missing_rows": int(row["missing_rows"]),
-                "missing_trade_dates": [str(value) for value in (row["missing_trade_dates"] or [])],
+                "missing_trade_dates": [
+                    str(value) for value in (row["missing_trade_dates"] or [])
+                ],
                 "complete": bool(row["complete"]),
             }
             for row in reference_rows
@@ -742,18 +947,25 @@ def _load_coverage_uncached(payload: StockDailyWindowQueryPayload) -> tuple[dict
                 detail={
                     "code": "READ_MODEL_MISMATCH",
                     "message": "日线 coverage read model 与当前 universe 不一致",
-                    "details": {"readmodel": int(summary.get("expected_total", 0) or 0), "reference": reference_total},
+                    "details": {
+                        "readmodel": int(summary.get("expected_total", 0) or 0),
+                        "reference": reference_total,
+                    },
                 },
             )
         else:
             summary["universe_size"] = len(reference_rows)
     else:
-        universe_row = _single_row(query_dataframe(_UNIVERSE_SIZE_QUERY, params), "universe")
+        universe_row = _single_row(
+            query_dataframe(_UNIVERSE_SIZE_QUERY, params), "universe"
+        )
         summary["universe_size"] = int(universe_row.get("universe_size", 0) or 0)
     return summary, coverage
 
 
-def _cached_coverage(payload: StockDailyWindowQueryPayload) -> tuple[dict[str, object], list[dict[str, object]]]:
+def _cached_coverage(
+    payload: StockDailyWindowQueryPayload,
+) -> tuple[dict[str, object], list[dict[str, object]]]:
     key = _coverage_cache_key(payload)
     with _COVERAGE_CACHE_LOCK:
         cached = _COVERAGE_CACHE.get(key)
@@ -773,7 +985,9 @@ def _cached_coverage(payload: StockDailyWindowQueryPayload) -> tuple[dict[str, o
         return loaded
 
 
-def _pin_dataset_version(payload: StockDailyWindowQueryPayload) -> StockDailyWindowQueryPayload:
+def _pin_dataset_version(
+    payload: StockDailyWindowQueryPayload,
+) -> StockDailyWindowQueryPayload:
     if (payload.universe == "codes") != bool(payload.codes) or any(
         not is_daily_window_code(code) for code in payload.codes
     ):
@@ -788,7 +1002,9 @@ def _pin_dataset_version(payload: StockDailyWindowQueryPayload) -> StockDailyWin
     return payload.model_copy(update={"dataset_version": actual})
 
 
-def build_response(payload: StockDailyWindowQueryPayload, accept_gzip: bool) -> EncodedDailyWindowResponse:
+def build_response(
+    payload: StockDailyWindowQueryPayload, accept_gzip: bool
+) -> EncodedDailyWindowResponse:
     payload = _pin_dataset_version(payload)
     key_payload = {
         "data_version": payload.data_version,
@@ -799,8 +1015,11 @@ def build_response(payload: StockDailyWindowQueryPayload, accept_gzip: bool) -> 
         "meta_detail": payload.meta_detail,
         "encoding": "gzip" if accept_gzip else "identity",
         "include_adj_factor": payload.include_adj_factor,
+        "include_price_band": payload.include_price_band,
     }
-    key = hashlib.sha256(json.dumps(key_payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    key = hashlib.sha256(
+        json.dumps(key_payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
     def build() -> CacheValue[EncodedDailyWindowResponse]:
         response = _build_response_uncached(payload, accept_gzip)
@@ -812,7 +1031,9 @@ def build_response(payload: StockDailyWindowQueryPayload, accept_gzip: bool) -> 
     return EncodedDailyWindowResponse(response.content, headers)
 
 
-def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip: bool) -> EncodedDailyWindowResponse:
+def _build_response_uncached(
+    payload: StockDailyWindowQueryPayload, accept_gzip: bool
+) -> EncodedDailyWindowResponse:
     request_started = time.perf_counter()
     start_rss_mb = process_rss_mb()
     cursor_trade_time, cursor_code = _decode_cursor(payload)
@@ -842,7 +1063,11 @@ def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip:
         payload.page_size,
         payload.page_size,
     )
-    page_query = _page_query(payload.include_adj_factor)
+    if payload.include_price_band:
+        # The version projection follows the page boundaries and precedes
+        # the final has-more threshold in the positional parameter list.
+        page_params = page_params[:-1] + (payload.dataset_version, page_params[-1])
+    page_query = _page_query(payload.include_adj_factor, payload.include_price_band)
     page_row = _single_row(query_dataframe(page_query, page_params), "page")
     page_db_ms = _elapsed_ms(page_started)
     record_stage_ms("sql", page_db_ms)
@@ -853,14 +1078,35 @@ def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip:
     has_more = bool(page_row.get("has_more", False))
     last_trade_time = str(page_row.get("last_trade_time", "") or "")
     last_code = str(page_row.get("last_code", "") or "")
-    if returned_rows < 0 or returned_rows > payload.page_size or (has_more and returned_rows != payload.page_size):
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "页边界或行数无效"})
+    if (
+        returned_rows < 0
+        or returned_rows > payload.page_size
+        or (has_more and returned_rows != payload.page_size)
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "页边界或行数无效"},
+        )
     if returned_rows > 0 and (len(last_trade_time) != 10 or len(last_code) != 6):
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "末行 continuation key 无效"})
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "DAILY_WINDOW_PAGE_INVALID",
+                "message": "末行 continuation key 无效",
+            },
+        )
     if has_more and returned_rows == 0:
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "空页不能携带 continuation"})
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "DAILY_WINDOW_PAGE_INVALID",
+                "message": "空页不能携带 continuation",
+            },
+        )
 
-    next_cursor = _encode_cursor(payload, last_trade_time, last_code) if has_more else None
+    next_cursor = (
+        _encode_cursor(payload, last_trade_time, last_code) if has_more else None
+    )
     total_rows = int(coverage_row.get("actual_total", 0) or 0)
     complete = _coverage_complete(coverage_row, coverage)
     meta = {
@@ -889,9 +1135,28 @@ def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip:
     serialization_started = time.perf_counter()
     items_json = str(page_row.get("items_json", "[]"))
     if not items_json.startswith("[") or not items_json.endswith("]"):
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "items JSON 无效"})
-    meta_json = json.dumps(meta, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    raw_content = b'{"items":' + items_json.encode("utf-8") + b',"meta":' + meta_json + b"}"
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "items JSON 无效"},
+        )
+    if payload.include_price_band:
+        try:
+            items = json.loads(items_json)
+            _validate_price_band_items(items, payload.dataset_version)
+            items_json = json.dumps(
+                items, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "DAILY_WINDOW_PRICE_BAND_INVALID", "message": str(exc)},
+            ) from exc
+    meta_json = json.dumps(
+        meta, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    raw_content = (
+        b'{"items":' + items_json.encode("utf-8") + b',"meta":' + meta_json + b"}"
+    )
     serialization_ms = _elapsed_ms(serialization_started)
     record_stage_ms("serialize", serialization_ms)
 
@@ -941,7 +1206,9 @@ def _build_response_uncached(payload: StockDailyWindowQueryPayload, accept_gzip:
     return EncodedDailyWindowResponse(content=content, headers=headers)
 
 
-def _stream_rows(query: str, params: tuple[object, ...], *, batch_size: int = 1_000) -> list[dict[str, object]]:
+def _stream_rows(
+    query: str, params: tuple[object, ...], *, batch_size: int = 1_000
+) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     stream = stream_query_batches(query, params, batch_size=batch_size)
     try:
@@ -952,14 +1219,26 @@ def _stream_rows(query: str, params: tuple[object, ...], *, batch_size: int = 1_
     return rows
 
 
-def _stream_single_row(query: str, params: tuple[object, ...], stage: str) -> dict[str, object]:
+def _stream_single_row(
+    query: str, params: tuple[object, ...], stage: str
+) -> dict[str, object]:
     rows = _stream_rows(query, params, batch_size=2)
     if len(rows) != 1:
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE", "message": f"{stage} 查询不可用"})
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "DAILY_WINDOW_INTEGRITY_UNAVAILABLE",
+                "message": f"{stage} 查询不可用",
+            },
+        )
     return rows[0]
 
 
-def _page_params(payload: StockDailyWindowQueryPayload, cursor_trade_time: str | None, cursor_code: str) -> tuple[object, ...]:
+def _page_params(
+    payload: StockDailyWindowQueryPayload,
+    cursor_trade_time: str | None,
+    cursor_code: str,
+) -> tuple[object, ...]:
     return _universe_params(payload) + (
         cursor_trade_time,
         cursor_trade_time,
@@ -970,20 +1249,102 @@ def _page_params(payload: StockDailyWindowQueryPayload, cursor_trade_time: str |
     )
 
 
-def _arrow_item(row: dict[str, object], include_adj_factor: bool) -> dict[str, object]:
+def _validate_price_band_items(items: object, dataset_version: str) -> None:
+    if not isinstance(items, list):
+        raise TypeError("price-band page must be a JSON array")
+    for item in items:
+        if not isinstance(item, dict):
+            raise TypeError("price-band item must be a JSON object")
+        if item.get("price_band_dataset_version") != dataset_version:
+            raise ValueError(
+                "price-band dataset version does not match the pinned daily dataset"
+            )
+        if not isinstance(item.get("daily_is_st"), bool):
+            raise TypeError("daily ST state must be a boolean")
+        status = item.get("price_band_status")
+        upper, lower = item.get("upper_limit"), item.get("lower_limit")
+        source, evidence = item.get("source"), item.get("source_evidence_sha256")
+        if status is None:
+            if any(value is not None for value in (upper, lower, source, evidence)):
+                raise ValueError("missing price-band row contains partial evidence")
+            continue
+        if source != "a_stock_data.tdx_md1":
+            raise ValueError("price-band source is unsupported")
+        if (
+            not isinstance(evidence, str)
+            or re.fullmatch(r"[0-9a-f]{64}", evidence) is None
+        ):
+            raise ValueError("price-band source evidence digest is invalid")
+        if status == "no_price_limit":
+            if upper is not None or lower is not None:
+                raise ValueError("no-price-limit row must not contain limit prices")
+        elif status == "price_limits":
+            if (
+                not isinstance(upper, (int, float))
+                or not isinstance(lower, (int, float))
+                or not math.isfinite(float(upper))
+                or not math.isfinite(float(lower))
+                or float(upper) <= float(lower)
+                or float(lower) <= 0
+                or not math.isclose(
+                    float(upper) * 100,
+                    round(float(upper) * 100),
+                    rel_tol=0.0,
+                    abs_tol=1e-8,
+                )
+                or not math.isclose(
+                    float(lower) * 100,
+                    round(float(lower) * 100),
+                    rel_tol=0.0,
+                    abs_tol=1e-8,
+                )
+            ):
+                raise ValueError("price limits are missing or invalid")
+        else:
+            raise ValueError("price-band status is unsupported")
+
+
+def _arrow_item(
+    row: dict[str, object],
+    include_adj_factor: bool,
+    include_price_band: bool = False,
+    dataset_version: str | None = None,
+) -> dict[str, object]:
     trade_date = row.get("trade_date")
     item = {
         "code": str(row["code"]),
-        "trade_time": trade_date.isoformat() if hasattr(trade_date, "isoformat") else str(trade_date),
+        "trade_time": trade_date.isoformat()
+        if hasattr(trade_date, "isoformat")
+        else str(trade_date),
         "freq": "1d",
-        "open": row.get("open"), "high": row.get("high"), "low": row.get("low"), "close": row.get("close"),
-        "pre_close": row.get("pre_close"), "change": row.get("change"), "pct_chg": row.get("pct_chg"),
-        "volume": row.get("volume"), "amount": row.get("amount"), "adjust": "none",
-        "is_suspended": False, "is_st": bool(row.get("is_st", False)),
+        "open": row.get("open"),
+        "high": row.get("high"),
+        "low": row.get("low"),
+        "close": row.get("close"),
+        "pre_close": row.get("pre_close"),
+        "change": row.get("change"),
+        "pct_chg": row.get("pct_chg"),
+        "volume": row.get("volume"),
+        "amount": row.get("amount"),
+        "adjust": "none",
+        "is_suspended": False,
+        "is_st": bool(row.get("is_st", False)),
     }
     if include_adj_factor:
         factor = row.get("adj_factor")
         item["adj_factor"] = None if factor is None else float(factor)
+    if include_price_band:
+        item.update(
+            {
+                "upper_limit": row.get("price_band_upper_limit"),
+                "lower_limit": row.get("price_band_lower_limit"),
+                "price_band_status": row.get("price_band_status"),
+                "source": row.get("price_band_source"),
+                "source_evidence_sha256": row.get("price_band_source_evidence_sha256"),
+                "price_band_dataset_version": dataset_version,
+                "daily_is_st": bool(row.get("is_st", False)),
+            }
+        )
     return item
 
 
@@ -1013,6 +1374,8 @@ def _arrow_body(
     request_started: float,
     start_rss_mb: float,
     include_adj_factor: bool = False,
+    include_price_band: bool = False,
+    dataset_version: str | None = None,
 ) -> Iterator[bytes]:
     sink = _ArrowChunkSink()
     output = pa.PythonFile(sink, mode="w")
@@ -1026,9 +1389,15 @@ def _arrow_body(
         for rows in chain((first_batch,), database_batches):
             if not rows:
                 continue
-            table = pa.Table.from_pylist(
-                [_arrow_item(dict(row), include_adj_factor) for row in rows], schema=schema
-            )
+            items = [
+                _arrow_item(
+                    dict(row), include_adj_factor, include_price_band, dataset_version
+                )
+                for row in rows
+            ]
+            if include_price_band:
+                _validate_price_band_items(items, str(dataset_version))
+            table = pa.Table.from_pylist(items, schema=schema)
             for batch in table.to_batches(max_chunksize=ARROW_RECORD_BATCH_ROWS):
                 writer.write_batch(batch)
                 emitted_rows += batch.num_rows
@@ -1036,7 +1405,9 @@ def _arrow_body(
                     first_wire_at = first_wire_at or time.perf_counter()
                     yield chunk
         if emitted_rows != expected_rows:
-            raise RuntimeError(f"Arrow row count changed during streaming: expected={expected_rows} actual={emitted_rows}")
+            raise RuntimeError(
+                f"Arrow row count changed during streaming: expected={expected_rows} actual={emitted_rows}"
+            )
         writer.close()
         for chunk in sink.drain():
             first_wire_at = first_wire_at or time.perf_counter()
@@ -1049,7 +1420,9 @@ def _arrow_body(
             except Exception:
                 pass
         elapsed_ms = _elapsed_ms(request_started)
-        first_batch_ms = round(((first_wire_at or time.perf_counter()) - request_started) * 1000, 3)
+        first_batch_ms = round(
+            ((first_wire_at or time.perf_counter()) - request_started) * 1000, 3
+        )
         finish_rss_mb = process_rss_mb()
         _LOGGER.info(
             "daily_window_arrow complete=%s returned_rows=%s first_batch_ms=%.3f elapsed_ms=%.3f rss_mb=%.1f rss_delta_mb=%.1f",
@@ -1062,7 +1435,9 @@ def _arrow_body(
         )
 
 
-def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDailyWindowArrowResponse:
+def prepare_arrow_response(
+    payload: StockDailyWindowQueryPayload,
+) -> PreparedDailyWindowArrowResponse:
     request_started = time.perf_counter()
     start_rss_mb = process_rss_mb()
     payload = _pin_dataset_version(payload)
@@ -1086,13 +1461,32 @@ def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDai
     returned_rows = int(page_row.get("returned_rows", 0) or 0)
     has_more = bool(page_row.get("has_more", False))
     last_value = page_row.get("last_trade_time")
-    last_trade_time = last_value.isoformat() if hasattr(last_value, "isoformat") else str(last_value or "")
+    last_trade_time = (
+        last_value.isoformat()
+        if hasattr(last_value, "isoformat")
+        else str(last_value or "")
+    )
     last_code = str(page_row.get("last_code", "") or "")
-    if returned_rows < 0 or returned_rows > payload.page_size or (has_more and returned_rows != payload.page_size):
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "页边界或行数无效"})
+    if (
+        returned_rows < 0
+        or returned_rows > payload.page_size
+        or (has_more and returned_rows != payload.page_size)
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "页边界或行数无效"},
+        )
     if returned_rows > 0 and (len(last_trade_time) != 10 or len(last_code) != 6):
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "末行 continuation key 无效"})
-    next_cursor = _encode_cursor(payload, last_trade_time, last_code) if has_more else None
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "DAILY_WINDOW_PAGE_INVALID",
+                "message": "末行 continuation key 无效",
+            },
+        )
+    next_cursor = (
+        _encode_cursor(payload, last_trade_time, last_code) if has_more else None
+    )
     meta = {
         "data_version": payload.data_version,
         "dataset_version": payload.dataset_version,
@@ -1112,16 +1506,38 @@ def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDai
         "duplicate_rows": int(coverage_row.get("duplicate_total", 0) or 0),
         "coverage": coverage,
     }
-    schema = ARROW_ADJ_FACTOR_SCHEMA if payload.include_adj_factor else ARROW_SCHEMA
-    schema_version = ARROW_ADJ_FACTOR_SCHEMA_VERSION if payload.include_adj_factor else ARROW_SCHEMA_VERSION
+    if payload.include_price_band:
+        schema = (
+            ARROW_ADJ_FACTOR_PRICE_BAND_SCHEMA
+            if payload.include_adj_factor
+            else ARROW_PRICE_BAND_SCHEMA
+        )
+        schema_version = (
+            ARROW_ADJ_FACTOR_PRICE_BAND_SCHEMA_VERSION
+            if payload.include_adj_factor
+            else ARROW_PRICE_BAND_SCHEMA_VERSION
+        )
+    else:
+        schema = ARROW_ADJ_FACTOR_SCHEMA if payload.include_adj_factor else ARROW_SCHEMA
+        schema_version = (
+            ARROW_ADJ_FACTOR_SCHEMA_VERSION
+            if payload.include_adj_factor
+            else ARROW_SCHEMA_VERSION
+        )
     metadata = {
-        b"markethub.meta": json.dumps(meta, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(),
+        b"markethub.meta": json.dumps(
+            meta, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode(),
         b"markethub.schema_version": schema_version.encode(),
         b"markethub.data_version": payload.data_version.encode(),
         b"markethub.dataset_version": payload.dataset_version.encode(),
     }
     schema = schema.with_metadata(metadata)
-    database_batches = stream_query_batches(_PAGE_ROWS_QUERY, page_params[:-1], batch_size=ARROW_RECORD_BATCH_ROWS)
+    database_batches = stream_query_batches(
+        _page_rows_query(payload.include_price_band),
+        page_params[:-1],
+        batch_size=ARROW_RECORD_BATCH_ROWS,
+    )
     try:
         first_batch = next(database_batches, [])
         require_dataset_version(STOCK_DAILY_DATASET_ID, payload.dataset_version)
@@ -1130,7 +1546,13 @@ def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDai
         raise
     if returned_rows > 0 and not first_batch:
         database_batches.close()
-        raise HTTPException(status_code=503, detail={"code": "DAILY_WINDOW_PAGE_INVALID", "message": "Arrow 页在流式读取前发生变化"})
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "DAILY_WINDOW_PAGE_INVALID",
+                "message": "Arrow 页在流式读取前发生变化",
+            },
+        )
     headers = {
         "Vary": "Accept, Accept-Encoding",
         "Server-Timing": f"coverage_db;dur={coverage_db_ms:.3f}, page_meta_db;dur={page_meta_db_ms:.3f}",
@@ -1142,6 +1564,14 @@ def prepare_arrow_response(payload: StockDailyWindowQueryPayload) -> PreparedDai
         "X-MarketHub-Arrow-Schema-Version": schema_version,
     }
     body = _arrow_body(
-        schema, first_batch, database_batches, returned_rows, request_started, start_rss_mb, payload.include_adj_factor
+        schema,
+        first_batch,
+        database_batches,
+        returned_rows,
+        request_started,
+        start_rss_mb,
+        payload.include_adj_factor,
+        payload.include_price_band,
+        payload.dataset_version,
     )
     return PreparedDailyWindowArrowResponse(body=body, headers=headers)

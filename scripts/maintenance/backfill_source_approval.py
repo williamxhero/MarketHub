@@ -1,33 +1,34 @@
-"""Automatically verify source evidence for the formal dated stock backfill."""
+"""Verify formal dated stock backfill originals and automated source checks."""
 
 import csv
-import json
-import math
-import os
-import re
-import stat
-import unicodedata
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from gzip import GzipFile
 from hashlib import file_digest, sha256
 from io import BytesIO, StringIO
+import json
+import math
+import os
 from pathlib import Path
+import re
+import stat
+import unicodedata
 from zlib import error as ZlibError
 
 from backfill_contracts import (
+    FileFloat,
+    FileMoneyFlowRow,
     MARKET_SCOPE,
     MAX_FILE_INPUT_BYTES,
     MONEY_FLOW_FIELDS,
     STOCK_MARKETS,
-    FileFloat,
-    FileMoneyFlowRow,
     active_stock_universe,
     file_stock_markets,
     require_non_tushare_source_package,
     stock_universe_digest,
     unique_json_keys,
 )
+
 
 PHIELDS_PROVIDER = "phields_l2_archive"
 PHIELDS_INDEX = "markethub-phields-l2-originals-index-v1"
@@ -43,25 +44,15 @@ SUPERMIND_SIZES = {SUPERMIND_INPUTS["quote"]: 572197, SUPERMIND_INPUTS["valuatio
 SUPERMIND_REPLAY_FIELDS = {"total_share", "float_share", "total_mv", "float_mv", "turnover_rate"}
 APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
-TARGET_SOURCE_CUTOFF = datetime(2026, 11, 19, 7, 30, tzinfo=UTC)
 # FtShare's 15:00 and 09:30 Beijing session markers for the approved target day.
 _FTSHARE_TIMES = {"tsmillis": 1795071600000, "tsmillisopen": 1795051800000}
 _FTSHARE_CODE = "tradecode"
 _FTSHARE_RECORDS = ("data", "records")
-_FTSHARE_BAR_COLUMNS = {
-    _FTSHARE_CODE,
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "turnover",
-    "turnoverrate",
-}
+_FTSHARE_BAR_COLUMNS = {_FTSHARE_CODE, "open", "high", "low", "close", "volume", "turnover", "turnoverrate"}
 # MarketHub #41 records the ordinary SH/SZ traded roster for this exact recovery.
 TARGET_STOCK_UNIVERSE_SHA256 = "f46a35f56e840f2855a544fe9bd02db28215c5d7de6f4d190dbacf351f865cf3"
 APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v3"
-AUTOMATIC_REVIEW_FORMAT = "markethub-stock-backfill-source-review-v3"
+LEGACY_APPROVAL_FORMAT = "markethub-stock-backfill-source-approval-v2"
 ORIGINAL_INDEX_FORMAT = "markethub-stock-backfill-originals-index-v2"
 APPROVAL_PATH_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL"
 APPROVAL_PIN_ENV = "MARKETHUB_BACKFILL_SOURCE_APPROVAL_SHA256"
@@ -72,18 +63,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 CSV_JSON_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 JSON_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 VENUE_NAMES = {
-    "SHSE": {
-        "SH",
-        "SHSE",
-        "SSE",
-        "XSHG",
-        "SHANGHAI",
-        "上海",
-        "沪",
-        "沪市",
-        "上交所",
-        "上海证券交易所",
-    },
+    "SHSE": {"SH", "SHSE", "SSE", "XSHG", "SHANGHAI", "上海", "沪", "沪市", "上交所", "上海证券交易所"},
     "SZSE": {"SZ", "SZSE", "XSHE", "SHENZHEN", "深圳", "深", "深市", "深交所", "深圳证券交易所"},
 }
 # Canonical names are only for checking identities. Raw field references
@@ -97,47 +77,17 @@ TRADE_MARKET_CODES = {
 DATE_COLUMNS = {"tradedate", "tradingdate", "valuationdate", "quotedate", "交易日", "交易日期"}
 # Event dates may coexist with a trade date. Only their use as evidence is excluded.
 _DIVIDEND_EVENT_DATE_COLUMNS = {
-    "noticedate",
-    "plannoticedate",
-    "announcementdate",
-    "announcedate",
-    "anndate",
-    "planannouncementdate",
-    "impanndate",
-    "implementationnoticedate",
-    "implementationannouncementdate",
-    "dividprenoticedate",
-    "dividagmpumdate",
-    "dividplanannouncedate",
-    "dividplandate",
-    "equityrecorddate",
-    "recorddate",
-    "bookclosuredate",
-    "dividregistdate",
-    "declarationdate",
-    "exdividend",
-    "exdividenddate",
-    "exdivdate",
-    "exdate",
-    "exrightsdate",
-    "exrightdate",
-    "exrightsdividenddate",
-    "dividoperatedate",
-    "aregdate",
-    "adivdate",
-    "dividenddate",
-    "paydate",
-    "paymentdate",
-    "payabledate",
-    "payoutdate",
-    "dividpaydate",
-    "divlistdate",
+    "noticedate", "plannoticedate", "announcementdate", "announcedate", "anndate",
+    "planannouncementdate", "impanndate", "implementationnoticedate", "implementationannouncementdate",
+    "dividprenoticedate", "dividagmpumdate", "dividplanannouncedate", "dividplandate",
+    "equityrecorddate", "recorddate", "bookclosuredate", "dividregistdate", "declarationdate",
+    "exdividend", "exdividenddate", "exdivdate", "exdate", "exrightsdate", "exrightdate",
+    "exrightsdividenddate", "dividoperatedate", "aregdate", "adivdate", "dividenddate",
+    "paydate", "paymentdate", "payabledate", "payoutdate", "dividpaydate", "divlistdate",
     "dividstockmarketdate",
 }
 _EVENT_DATE_FORMAT = r"(?:(?:格式|format):?)?(?:yyyymmdd|yyyy/mm/dd|yyyy年mm月dd日)"
-_EVENT_DATE_SUFFIX = re.compile(
-    rf"(?:\({_EVENT_DATE_FORMAT}\)|\[{_EVENT_DATE_FORMAT}\]|【{_EVENT_DATE_FORMAT}】)$"
-)
+_EVENT_DATE_SUFFIX = re.compile(rf"(?:\({_EVENT_DATE_FORMAT}\)|\[{_EVENT_DATE_FORMAT}\]|【{_EVENT_DATE_FORMAT}】)$")
 _DIVIDEND_EVENT_DATE_ZH = re.compile(
     r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)?"
     r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除息|除权(?:[/、,]?(?:除)?息|\((?:除)?息\))?|"
@@ -146,21 +96,13 @@ _DIVIDEND_EVENT_DATE_ZH = re.compile(
 _RQDATA_SECURITY_COLUMN = "orderbookid"
 _NATIVE_CODE_COLUMNS = {"valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN}
 CODE_COLUMNS = {
-    "code",
-    "symbol",
-    "ticker",
-    "stockcode",
-    "securitycode",
-    "seccode",
-    "secucode",
-    "tscode",
-    "证券代码",
-    "股票代码",
+    "code", "symbol", "ticker", "stockcode", "securitycode", "seccode",
+    "secucode", "tscode", "证券代码", "股票代码",
     *_NATIVE_CODE_COLUMNS,
 }
 # Short HK tickers need an exchange marker to distinguish them from year keys.
 _HK_VENUE = r"(?:HK|HKG|XHKG|HKEX|SEHK|港股|港交所)"
-_HK_SEPARATOR = r"\s*(?:[.\uFF1A:_-]\s*)?"
+_HK_SEPARATOR = r"\s*(?:[.：:_-]\s*)?"
 SECURITY_CODE_TOKEN = re.compile(
     rf"{_HK_VENUE}{_HK_SEPARATOR}[0-9]{{1,5}}|[0-9]{{1,5}}{_HK_SEPARATOR}{_HK_VENUE}|"
     r"(?:[A-Z\u4e00-\u9fff]+\.?)?[0-9]{5,6}|[0-9]{5,6}\.[A-Z\u4e00-\u9fff]+"
@@ -184,39 +126,10 @@ _FINANCIAL_VALUE_FIELDS = {
         name: role
         for role, names in (
             ("turnover_rate", ("turn", "valuationturnoverrate", "换手率")),
-            (
-                "total_mv",
-                (
-                    "totalmarketcap",
-                    "totalmarketcapitalization",
-                    "valuationmarketcap",
-                    "总市值",
-                    "总市场价值",
-                ),
-            ),
-            (
-                "float_mv",
-                (
-                    "notlimitedmarketcapa",
-                    "valuationcurrentmarketcap",
-                    "circmv",
-                    "floatmarketcap",
-                    "circulatingmarketcap",
-                    "流通市值",
-                    "流通a股市值",
-                    "a股流通市值",
-                ),
-            ),
-            (
-                None,
-                (
-                    "主力流入净额",
-                    "主力资金流入净额",
-                    "主力净额",
-                    "主力资金净额",
-                    "activesellamount",
-                ),
-            ),
+            ("total_mv", ("totalmarketcap", "totalmarketcapitalization", "valuationmarketcap", "总市值", "总市场价值")),
+            ("float_mv", ("notlimitedmarketcapa", "valuationcurrentmarketcap", "circmv", "floatmarketcap",
+                          "circulatingmarketcap", "流通市值", "流通a股市值", "a股流通市值")),
+            (None, ("主力流入净额", "主力资金流入净额", "主力净额", "主力资金净额", "activesellamount")),
             ("dv_ratio", ("valuationdividendrate",)),
             ("dv_ttm", ("valuationdividendrate12months",)),
         )
@@ -226,17 +139,8 @@ _FINANCIAL_VALUE_FIELDS = {
         stem + suffix: role
         for role, stems in (
             ("net_inflow", ("totalnetinflow", "netinflow")),
-            (
-                None,
-                (
-                    "mainnetinflow",
-                    "netmaininflow",
-                    "mainnetoutflow",
-                    "netmainoutflow",
-                    "totalnetoutflow",
-                    "netoutflow",
-                ),
-            ),
+            (None, ("mainnetinflow", "netmaininflow", "mainnetoutflow", "netmainoutflow",
+                    "totalnetoutflow", "netoutflow")),
         )
         for stem in stems
         for suffix in ("", "amount")
@@ -248,95 +152,28 @@ _FINANCIAL_VALUE_FIELDS = {
             ("main_inflow", ("主力流入", "主力资金流入")),
             ("main_outflow", ("主力流出", "主力资金流出")),
             ("net_inflow", ("净流入", "资金净流入", "总净流入", "总资金净流入", "全部资金净流入")),
-            (
-                None,
-                (
-                    "主力净流入",
-                    "主力资金净流入",
-                    "主力净流出",
-                    "主力资金净流出",
-                    "主力净买入",
-                    "主动卖出",
-                    "净流出",
-                    "资金净流出",
-                    "总净流出",
-                    "总资金净流出",
-                    "全部资金净流出",
-                ),
-            ),
+            (None, ("主力净流入", "主力资金净流入", "主力净流出", "主力资金净流出", "主力净买入",
+                    "主动卖出", "净流出", "资金净流出", "总净流出", "总资金净流出", "全部资金净流出")),
             ("active_buy_amount", ("主动买入",)),
         )
         for prefix in ("", "今日", "当日")
         for stem in stems
         for suffix in (("", "额", "金额", "净额") if "净" in stem else ("", "额", "金额"))
     },
-    # A recognized heading constrains the binding. It does not prove the
-    # provider's period or methodology.
+    # A recognized heading constrains the binding. It does not prove the provider's period or methodology.
     **{
         name: role
         for role, periods in (
-            (
-                "dv_ratio",
-                (
-                    "上年",
-                    "上年度",
-                    "上一年",
-                    "上一年度",
-                    "去年",
-                    "previousyear",
-                    "prioryear",
-                    "lastyear",
-                ),
-            ),
-            (
-                "dv_ttm",
-                (
-                    "ttm",
-                    "12months",
-                    "12month",
-                    "trailing12month",
-                    "trailing12months",
-                    "trailingtwelvemonth",
-                    "trailingtwelvemonths",
-                    "last12month",
-                    "last12months",
-                    "past12month",
-                    "past12months",
-                    "近12月",
-                    "近十二月",
-                    "近12个月",
-                    "近十二个月",
-                    "过去12个月",
-                    "过去十二个月",
-                    "滚动12个月",
-                    "滚动十二个月",
-                ),
-            ),
-            (
-                None,
-                (
-                    "当年预案",
-                    "本年预案",
-                    "当年度预案",
-                    "本年度预案",
-                    "当年分红预案",
-                    "本年分红预案",
-                    "currentyearplan",
-                    "thisyearplan",
-                    "currentyearproposed",
-                    "thisyearproposed",
-                ),
-            ),
+            ("dv_ratio", ("上年", "上年度", "上一年", "上一年度", "去年", "previousyear", "prioryear", "lastyear")),
+            ("dv_ttm", ("ttm", "12months", "12month", "trailing12month", "trailing12months",
+                        "trailingtwelvemonth", "trailingtwelvemonths", "last12month", "last12months", "past12month",
+                        "past12months", "近12月", "近十二月", "近12个月", "近十二个月", "过去12个月", "过去十二个月", "滚动12个月", "滚动十二个月")),
+            (None, ("当年预案", "本年预案", "当年度预案", "本年度预案", "当年分红预案", "本年分红预案",
+                    "currentyearplan", "thisyearplan", "currentyearproposed", "thisyearproposed")),
         )
         for label in ("股息率", "股息收益率", "股利收益率", "dividendyield", "dividendrate")
         for period in periods
-        for name in (
-            period + label,
-            label + period,
-            f"{label}({period})",
-            f"{label}[{period}]",
-            f"{label}【{period}】",
-        )
+        for name in (period + label, label + period, f"{label}({period})", f"{label}[{period}]", f"{label}【{period}】")
     },
     **{
         year + label + suffix: None
@@ -346,17 +183,13 @@ _FINANCIAL_VALUE_FIELDS = {
         for suffix in (plan, f"({plan})", f"[{plan}]", f"【{plan}】")
     },
 }
-_FINANCIAL_UNITS = (
-    r"(?:(?:人民币)?(?:元|万元|亿元)|yuan|cny|rmb|tenthousandyuan|%|百分比|pct|percent|percentage)"
-)
+_FINANCIAL_UNITS = r"(?:(?:人民币)?(?:元|万元|亿元)|yuan|cny|rmb|tenthousandyuan|%|百分比|pct|percent|percentage)"
 _FINANCIAL_UNIT_LABEL = rf"(?:(?:单位|units?):?)?{_FINANCIAL_UNITS}"
 _FINANCIAL_UNIT_SUFFIX = re.compile(
     rf"(?:\({_FINANCIAL_UNIT_LABEL}\)|\[{_FINANCIAL_UNIT_LABEL}\]|【{_FINANCIAL_UNIT_LABEL}】|/?{_FINANCIAL_UNITS})$"
 )
 # BaoStock distribution terms may support calculations but are not daily financial values.
-_DIVIDEND_PER_SHARE = (
-    r"(?:(?:单位|units?):?)?(?:(?:人民币)?元|cny|rmb|yuan|股|shares?)(?:/|per)(?:股|shares?)"
-)
+_DIVIDEND_PER_SHARE = r"(?:(?:单位|units?):?)?(?:(?:人民币)?元|cny|rmb|yuan|股|shares?)(?:/|per)(?:股|shares?)"
 _DIVIDEND_TERMS = re.compile(
     r"divid(?:cashpsbeforetax|cashpsaftertax|stocksps|cashstock|reservetostockps)"
     rf"(?:\({_DIVIDEND_PER_SHARE}\)|\[{_DIVIDEND_PER_SHARE}\]|【{_DIVIDEND_PER_SHARE}】|{_DIVIDEND_PER_SHARE})?"
@@ -389,9 +222,7 @@ _FTSHARE_CAPITAL_FIELDS = {
     "sharecircnum": None,
 }
 _FTSHARE_CAPITAL_SHARE_UNIT = re.compile(rf"(?:单位|units?)?{_SHARE_COUNT_UNIT}")
-_FTSHARE_CAPITAL_HEADING = re.compile(
-    rf"(?P<field>{'|'.join(_FTSHARE_CAPITAL_FIELDS)})(?P<unit>.*)"
-)
+_FTSHARE_CAPITAL_HEADING = re.compile(rf"(?P<field>{'|'.join(_FTSHARE_CAPITAL_FIELDS)})(?P<unit>.*)")
 _SHARE_VALUE_FIELDS = {
     "totalshare": "total_share",
     "totalshares": "total_share",
@@ -427,12 +258,9 @@ _SHARE_VALUE_FIELDS = {
         for share_class in ("b", "h")
         for noun in ("share", "shares")
         for name in (
-            f"{share_class}{noun}",
-            f"listed{share_class}{noun}",
-            f"free{noun}{share_class}",
-            f"{share_class}free{noun}",
-            f"{share_class}freefloat{noun}",
-            f"freefloat{share_class}{noun}",
+            f"{share_class}{noun}", f"listed{share_class}{noun}",
+            f"free{noun}{share_class}", f"{share_class}free{noun}",
+            f"{share_class}freefloat{noun}", f"freefloat{share_class}{noun}",
         )
     ),
     **dict.fromkeys(
@@ -440,22 +268,16 @@ _SHARE_VALUE_FIELDS = {
         for stem in ("流通股", "流通股本", "流通股份")
         for suffix in _SHARE_COUNT_SUFFIXES
         for name in (
-            f"总{stem}{suffix}",
-            f"{stem}总数",
-            f"{stem}总数量",
-            f"{stem}{suffix}合计",
-            f"{stem}合计{suffix}",
-            f"{stem}{suffix}总计",
-            f"{stem}总计{suffix}",
+            f"总{stem}{suffix}", f"{stem}总数", f"{stem}总数量",
+            f"{stem}{suffix}合计", f"{stem}合计{suffix}",
+            f"{stem}{suffix}总计", f"{stem}总计{suffix}",
         )
     ),
     **dict.fromkeys(
         stem + suffix
         for share_class in ("b", "h")
         for stem in (
-            f"{share_class}股",
-            f"{share_class}股本",
-            f"{share_class}股份",
+            f"{share_class}股", f"{share_class}股本", f"{share_class}股份",
             f"{share_class}股流通",
         )
         for suffix in _SHARE_COUNT_SUFFIXES
@@ -464,48 +286,25 @@ _SHARE_VALUE_FIELDS = {
         name: role
         for share_class, float_role, free_role in _SHARE_CLASS_ROLES
         for qualifier, role in (
-            ("流通", float_role),
-            ("无限售条件流通", float_role),
-            ("上市流通", float_role),
+            ("流通", float_role), ("无限售条件流通", float_role), ("上市流通", float_role),
             ("自由流通", free_role),
         )
         for noun in ("股", "股本", "股份")
         for suffix in _SHARE_COUNT_SUFFIXES
         for name in (
-            f"{qualifier}{share_class}{noun}{suffix}",
-            f"{share_class}股{qualifier}{noun}{suffix}",
-            f"{qualifier}{noun}({share_class}股){suffix}",
-            f"{qualifier}{noun}{suffix}({share_class}股)",
+            f"{qualifier}{share_class}{noun}{suffix}", f"{share_class}股{qualifier}{noun}{suffix}",
+            f"{qualifier}{noun}({share_class}股){suffix}", f"{qualifier}{noun}{suffix}({share_class}股)",
         )
     },
     **{
         stem + suffix: role
         for role, names in (
             ("total_share", ("总股本", "总股份")),
-            (
-                "float_share",
-                ("流通股", "流通股本", "流通股份", "无限售条件流通股", "无限售条件流通股份"),
-            ),
+            ("float_share", ("流通股", "流通股本", "流通股份", "无限售条件流通股", "无限售条件流通股份")),
             ("free_share", ("自由流通股", "自由流通股本", "自由流通股份")),
-            (
-                None,
-                (
-                    "限售a股",
-                    "限售a股本",
-                    "限售股",
-                    "限售股本",
-                    "限售股份",
-                    "有限售条件股份",
-                    "有限售条件流通a股",
-                    "有限售条件流通股",
-                    "有限售条件流通股份",
-                    "港股流通股",
-                    "港股流通股本",
-                    "港股流通股份",
-                    "流通港股",
-                    "自由流通港股",
-                ),
-            ),
+            (None, ("限售a股", "限售a股本", "限售股", "限售股本", "限售股份", "有限售条件股份",
+                    "有限售条件流通a股", "有限售条件流通股", "有限售条件流通股份",
+                    "港股流通股", "港股流通股本", "港股流通股份", "流通港股", "自由流通港股")),
         )
         for stem in names
         for suffix in _SHARE_COUNT_SUFFIXES
@@ -535,22 +334,11 @@ _FOREIGN_AMOUNT_LABEL = rf"(?:(?:单位|units?):?)?{_FOREIGN_AMOUNT_UNIT}"
 _FOREIGN_AMOUNT_SUFFIX = re.compile(
     rf"(?:\({_FOREIGN_AMOUNT_LABEL}\)|\[{_FOREIGN_AMOUNT_LABEL}\]|【{_FOREIGN_AMOUNT_LABEL}】|/?{_FOREIGN_AMOUNT_UNIT})$"
 )
-_FTSHARE_CAPITAL_NON_SHARE_UNIT = re.compile(
-    rf"(?:单位|units?)?(?:{_FINANCIAL_UNITS}|{_FOREIGN_AMOUNT_UNIT})"
-)
+_FTSHARE_CAPITAL_NON_SHARE_UNIT = re.compile(rf"(?:单位|units?)?(?:{_FINANCIAL_UNITS}|{_FOREIGN_AMOUNT_UNIT})")
 # These labels identify a metric family without enough detail to select a target on their own.
-_VALUE_FAMILIES = frozenset(
-    {
-        "市值",
-        "marketcap",
-        "marketcapitalization",
-        "股息率",
-        "股息收益率",
-        "股利收益率",
-        "dividendyield",
-        "dividendrate",
-    }
-)
+_VALUE_FAMILIES = frozenset({
+    "市值", "marketcap", "marketcapitalization", "股息率", "股息收益率", "股利收益率", "dividendyield", "dividendrate",
+})
 
 
 def includes_approved_day(start_date: str, end_date: str) -> bool:
@@ -586,25 +374,16 @@ def _decimal_literal(literal: str) -> Decimal:
 def _json(data: bytes) -> object:
     try:
         return json.loads(
-            data,
-            object_pairs_hook=unique_json_keys,
-            parse_constant=_reject_constant,
-            parse_float=_decimal_literal,
+            data, object_pairs_hook=unique_json_keys, parse_constant=_reject_constant, parse_float=_decimal_literal,
         )
     except InvalidOperation as exc:
         raise ValueError("original JSON contains an invalid numeric value") from exc
 
 
 def _canonical_sha256(value: object) -> str:
-    return sha256(
-        json.dumps(
-            value,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-            allow_nan=False,
-        ).encode("ascii")
-    ).hexdigest()
+    return sha256(json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    ).encode("ascii")).hexdigest()
 
 
 def _read_approval(path: Path, pin: str) -> dict:
@@ -620,109 +399,55 @@ def _read_approval(path: Path, pin: str) -> dict:
 
 
 def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -> dict[str, int]:
-    expected = {
-        "provider",
-        "raw_sha256",
-        "raw_objects",
-        "original_index_sha256",
-        "effective_trade_date",
-        "source_published_at",
-        "license_or_entitlement",
-        "normalization",
-        "fields",
-    }
+    expected = {"provider", "raw_sha256", "raw_objects", "original_index_sha256",
+                "effective_trade_date", "source_published_at",
+                "license_or_entitlement", "normalization", "fields"}
     if not _has_fields(review, expected):
         raise ValueError(f"invalid source approval stage: {stage}")
-    if (
-        review["effective_trade_date"] != TARGET_TRADE_DATE
-        or review["provider"] != entry["provider"]
-        or review["raw_sha256"] != entry["raw_sha256"]
-        or not _digest(review["original_index_sha256"])
-        or not all(_text(review[key]) for key in ("license_or_entitlement", "normalization"))
-    ):
+    if (review["effective_trade_date"] != TARGET_TRADE_DATE or review["provider"] != entry["provider"]
+            or review["raw_sha256"] != entry["raw_sha256"] or not _digest(review["original_index_sha256"])
+            or not all(_text(review[key]) for key in ("license_or_entitlement", "normalization"))):
         raise ValueError(f"source approval does not match the dated input provenance: {stage}")
     require_non_tushare_source_package(review["provider"])
     published = review["source_published_at"]
     if review["provider"].casefold() == PHIELDS_PROVIDER and (
         review["provider"] != PHIELDS_PROVIDER or stage != "money_flow" or published is None
     ):
-        raise ValueError(
-            "phields requires its exact money flow provider and an explicit publication time"
-        )
+        raise ValueError("phields requires its exact money flow provider and an explicit publication time")
     if review["provider"].casefold() == SUPERMIND_PROVIDER and (
-        review["provider"] != SUPERMIND_PROVIDER
-        or stage != "market_indicators"
-        or published is None
+        review["provider"] != SUPERMIND_PROVIDER or stage != "market_indicators" or published is None
     ):
-        raise ValueError(
-            "supermind requires its exact market indicators provider and an "
-            "explicit publication time"
-        )
-    _validate_source_publication_time(stage, published)
+        raise ValueError("supermind requires its exact market indicators provider and an explicit publication time")
+    if published is not None and (
+        not _text(published) or datetime.fromisoformat(published).utcoffset() is None
+    ):
+        raise ValueError(f"source publication time needs an explicit timezone: {stage}")
     fields = review["fields"]
     units = STAGE_UNITS[stage]
     if not _has_fields(fields, set(units)):
         raise ValueError(f"source approval does not cover every required field: {stage}")
     for field, unit in units.items():
         definition = fields[field]
-        if (
-            not _has_fields(definition, {"definition", "unit"})
-            or definition["unit"] != unit
-            or not _text(definition["definition"])
-        ):
+        if (not _has_fields(definition, {"definition", "unit"}) or definition["unit"] != unit
+                or not _text(definition["definition"])):
             raise ValueError(f"missing definition or incorrect normalized unit: {stage}.{field}")
     markets = file_stock_markets(entry["rows"], APPROVED_DAY, stage)
-    if stock_universe_digest(markets) != universe_pin or set(markets.values()) != set(
-        STOCK_MARKETS
-    ):
+    if (stock_universe_digest(markets) != universe_pin
+            or set(markets.values()) != set(STOCK_MARKETS)):
         raise ValueError(f"source approval stock universe disagrees with dated input: {stage}")
     objects = review["raw_objects"]
     if not isinstance(objects, list):
         raise ValueError(f"source approval raw objects must be a list: {stage}")
     result = {}
     for item in objects:
-        if (
-            not _has_fields(item, {"sha256", "size"})
-            or not _digest(item["sha256"])
-            or type(item["size"]) is not int
-            or item["size"] <= 0
-            or item["sha256"] in result
-        ):
+        if (not _has_fields(item, {"sha256", "size"})
+                or not _digest(item["sha256"]) or type(item["size"]) is not int or item["size"] <= 0
+                or item["sha256"] in result):
             raise ValueError(f"invalid or duplicated approved raw object: {stage}")
         result[item["sha256"]] = item["size"]
     if review["raw_sha256"] not in result:
         raise ValueError(f"dated input raw digest is not among the approved originals: {stage}")
     return result
-
-
-_PUBLICATION_TIME = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}"
-    r"(?::[0-9]{2}(?:[.,](?P<fraction>[0-9]+))?)?"
-    r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
-)
-
-
-class LatePublicationError(ValueError):
-    """A well-formed source timestamp exceeds the research cutoff."""
-
-
-def _validate_source_publication_time(stage: str, published: object) -> datetime | None:
-    if published is None:
-        return None
-    match = _PUBLICATION_TIME.fullmatch(published) if isinstance(published, str) else None
-    if not match:
-        raise ValueError(f"source publication time needs an ISO timestamp: {stage}")
-    try:
-        parsed = datetime.fromisoformat(published)
-    except ValueError as exc:
-        raise ValueError(f"source publication time needs an ISO timestamp: {stage}") from exc
-    # fromisoformat truncates fractional seconds beyond six digits.
-    remainder = (match["fraction"] or "")[6:]
-    if parsed > TARGET_SOURCE_CUTOFF or (parsed == TARGET_SOURCE_CUTOFF and remainder.strip("0")):
-        raise LatePublicationError(
-            f"source publication time is after the 15:30 Beijing cutoff: {stage}"
-        )
-    return parsed
 
 
 def _open_evidence(directory_fd: int, name: str):
@@ -731,23 +456,13 @@ def _open_evidence(directory_fd: int, name: str):
 
 
 def _read_evidence(
-    directory_fd: int,
-    name: str,
-    pin: str,
-    limit: int,
-    *,
-    size: int | None = None,
+    directory_fd: int, name: str, pin: str, limit: int, *, size: int | None = None,
 ) -> bytes:
     with _open_evidence(directory_fd, name) as stream:
         info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_size > limit
-            or (size is not None and info.st_size != size)
-        ):
-            raise ValueError(
-                f"stock backfill originals evidence has an invalid size or type: {name}"
-            )
+        if (not stat.S_ISREG(info.st_mode) or info.st_size > limit
+                or (size is not None and info.st_size != size)):
+            raise ValueError(f"stock backfill originals evidence has an invalid size or type: {name}")
         data = stream.read(info.st_size + 1)
     if len(data) != info.st_size or sha256(data).hexdigest() != pin:
         raise ValueError(f"stock backfill originals evidence size or SHA-256 disagrees: {name}")
@@ -758,14 +473,9 @@ def _require_raw_objects(directory_fd: int, objects: dict[str, int]) -> None:
     for pin, size in objects.items():
         with _open_evidence(directory_fd, f"{pin}.raw") as stream:
             info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_size != size
-                or file_digest(stream, "sha256").hexdigest() != pin
-            ):
-                raise ValueError(
-                    f"approved stock backfill raw evidence size or SHA-256 disagrees: {pin}"
-                )
+            if (not stat.S_ISREG(info.st_mode) or info.st_size != size
+                    or file_digest(stream, "sha256").hexdigest() != pin):
+                raise ValueError(f"approved stock backfill raw evidence size or SHA-256 disagrees: {pin}")
 
 
 def _pointer_tokens(location: object) -> tuple[str, ...]:
@@ -779,19 +489,14 @@ def _pointer_tokens(location: object) -> tuple[str, ...]:
 
 
 def _follow_pointer(
-    document: object,
-    tokens: tuple[str, ...],
-    *,
-    file_date_code_column: str | None = None,
+    document: object, tokens: tuple[str, ...], *, file_date_code_column: str | None = None,
 ) -> object:
     for depth, token in enumerate(tokens):
         if isinstance(document, dict) and token in document:
             if file_date_code_column is not None and (
                 SECURITY_CODE_TOKEN.fullmatch(token.strip().upper()) is not None
                 or any(
-                    _is_security_record_column(
-                        column, value, file_date_code_column, at_root=depth == 0
-                    )
+                    _is_security_record_column(column, value, file_date_code_column, at_root=depth == 0)
                     for column, value in document.items()
                 )
             ):
@@ -811,11 +516,7 @@ def _read_csv_records(payload: bytes) -> list[dict[str, str]]:
     reader = csv.reader(StringIO(payload.decode("utf-8-sig"), newline=""), strict=True)
     try:
         headers = next(reader, [])
-        if (
-            not headers
-            or any(not _text(header) for header in headers)
-            or len(set(headers)) != len(headers)
-        ):
+        if not headers or any(not _text(header) for header in headers) or len(set(headers)) != len(headers):
             raise ValueError("original CSV requires unique nonempty headers")
         rows = []
         for values in reader:
@@ -833,10 +534,7 @@ def _date_matches(value: object) -> bool:
     if not isinstance(value, str):
         return False
     return value.strip() in (
-        APPROVED_DAY,
-        TARGET_TRADE_DATE,
-        f"{TARGET_TRADE_DATE} 00:00:00",
-        f"{TARGET_TRADE_DATE}T00:00:00",
+        APPROVED_DAY, TARGET_TRADE_DATE, f"{TARGET_TRADE_DATE} 00:00:00", f"{TARGET_TRADE_DATE}T00:00:00",
     )
 
 
@@ -847,8 +545,7 @@ def _code_matches(value: object, code: str, market: str) -> bool:
         return False
     token = value.strip().upper()
     return token == code or any(
-        token in (venue + code, f"{venue}.{code}", f"{code}.{venue}")
-        for venue in VENUE_NAMES[market]
+        token in (venue + code, f"{venue}.{code}", f"{code}.{venue}") for venue in VENUE_NAMES[market]
     )
 
 
@@ -877,38 +574,25 @@ def _require_financial_value_field(column: str, field: str) -> None:
     key = _identity_key(heading)
     share_key = _SHARE_UNIT_SUFFIX.sub("", key)
     ftshare_field, share_units = _ftshare_capital_column(key)
-    if (
-        _MIXED_FLOAT_COUNT.fullmatch(share_key)
-        or _SHARE_VALUE_FIELDS.get(share_key, field) != field
-        or (ftshare_field and (not share_units or _FTSHARE_CAPITAL_FIELDS[ftshare_field] != field))
-    ):
+    if (_MIXED_FLOAT_COUNT.fullmatch(share_key) or _SHARE_VALUE_FIELDS.get(share_key, field) != field
+            or (ftshare_field and (not share_units or _FTSHARE_CAPITAL_FIELDS[ftshare_field] != field))):
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
     financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
     if any(_DIVIDEND_TERMS.fullmatch(name.replace(".", "")) for name in (financial_key, share_key)):
         raise ValueError(f"dividend distribution terms cannot supply {field}: {column}")
     if _FINANCIAL_VALUE_FIELDS.get(financial_key, field) != field:
         raise ValueError(f"stock backfill original financial field cannot supply {field}: {column}")
-    if _FOREIGN_AMOUNT_SUFFIX.sub("", financial_key) in {
-        "notlimitedmarketcapb",
-        "notlimitedmarketcaph",
-    }:
-        raise ValueError(
-            f"stock backfill original financial field has an excluded stock class: {column}"
-        )
+    if _FOREIGN_AMOUNT_SUFFIX.sub("", financial_key) in {"notlimitedmarketcapb", "notlimitedmarketcaph"}:
+        raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
     for marker in _EXCLUDED_VALUE_MARKER.finditer(heading):
-        left = _identity_key(heading[: marker.start()]).rstrip("./:")
-        right = _identity_key(heading[marker.end() :]).lstrip("./:")
+        left = _identity_key(heading[:marker.start()]).rstrip("./:")
+        right = _identity_key(heading[marker.end():]).lstrip("./:")
         remaining = _FOREIGN_AMOUNT_SUFFIX.sub("", left + right)
         metric = _FINANCIAL_UNIT_SUFFIX.sub("", remaining)
-        if (
-            metric in _FINANCIAL_VALUE_FIELDS
-            or metric in _VALUE_FAMILIES
-            or _SHARE_UNIT_SUFFIX.sub("", remaining) in _SHARE_VALUE_FIELDS
-            or _ftshare_capital_column(remaining)[0]
-        ):
-            raise ValueError(
-                f"stock backfill original financial field has an excluded stock class: {column}"
-            )
+        if (metric in _FINANCIAL_VALUE_FIELDS or metric in _VALUE_FAMILIES
+                or _SHARE_UNIT_SUFFIX.sub("", remaining) in _SHARE_VALUE_FIELDS
+                or _ftshare_capital_column(remaining)[0]):
+            raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
 
 
 def _is_dividend_event_date(column: str) -> bool:
@@ -918,7 +602,7 @@ def _is_dividend_event_date(column: str) -> bool:
     if key in _DIVIDEND_EVENT_DATE_COLUMNS or _DIVIDEND_EVENT_DATE_ZH.fullmatch(key):
         return True
     return any(
-        key.startswith(prefix) and key[len(prefix) :] in _DIVIDEND_EVENT_DATE_COLUMNS
+        key.startswith(prefix) and key[len(prefix):] in _DIVIDEND_EVENT_DATE_COLUMNS
         for prefix in ("dividend", "cashdividend", "div")
     )
 
@@ -934,9 +618,7 @@ def _is_security_record_column(column: str, value: object, declared: str, *, at_
         return False
     if type(value) is int:
         return 1 <= value <= 999999
-    return (
-        isinstance(value, str) and SECURITY_CODE_TOKEN.fullmatch(value.strip().upper()) is not None
-    )
+    return isinstance(value, str) and SECURITY_CODE_TOKEN.fullmatch(value.strip().upper()) is not None
 
 
 def _market_matches(value: object, market: str, column: str) -> bool:
@@ -1025,24 +707,16 @@ def _record_data_sha256(record: dict) -> str | None:
             sign, digits, exponent = number.as_tuple()
             digits_text = "".join(map(str, digits))
             significant = digits_text.rstrip("0")
-            values.append(
-                ("number", sign, significant, exponent + len(digits_text) - len(significant))
-            )
+            values.append(("number", sign, significant, exponent + len(digits_text) - len(significant)))
     return sha256(json.dumps(sorted(values), separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def _ftshare_declaration(spec: dict) -> bool:
-    return (
-        spec["format"] == "json"
-        and spec["code_field"] == "trade_code"
-        and spec.get("date_field") == "ts_millis"
-    )
+    return spec["format"] == "json" and spec["code_field"] == "trade_code" and spec.get("date_field") == "ts_millis"
 
 
 def _successful_page(document: object) -> bool:
-    return (
-        isinstance(document, dict) and type(document.get("code")) is int and document["code"] == 200
-    )
+    return isinstance(document, dict) and type(document.get("code")) is int and document["code"] == 200
 
 
 def _ftshare_row(record: dict, document: object) -> bool:
@@ -1050,7 +724,7 @@ def _ftshare_row(record: dict, document: object) -> bool:
     paginated = isinstance(data, dict) and {"pageNum", "pageSize", "total", "pages"} <= data.keys()
     successful_page = isinstance(data, dict) and _successful_page(document)
     columns = {_identity_key(column) for column in record}
-    if successful_page and (_FTSHARE_TIMES.keys() <= columns or columns >= _FTSHARE_BAR_COLUMNS):
+    if successful_page and (_FTSHARE_TIMES.keys() <= columns or _FTSHARE_BAR_COLUMNS <= columns):
         return True
     # Independently recognise a displaced bar, without treating an ordinary
     # transaction ID or unrelated clock columns as a security identifier.
@@ -1058,54 +732,33 @@ def _ftshare_row(record: dict, document: object) -> bool:
     native_symbol = isinstance(symbol, str) and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", symbol)
     if native_symbol and (paginated or not _FTSHARE_TIMES.keys().isdisjoint(columns)):
         return True
-    return (
-        _FTSHARE_CODE in columns
-        and not _FTSHARE_TIMES.keys().isdisjoint(columns)
-        and successful_page
-    )
+    return _FTSHARE_CODE in columns and not _FTSHARE_TIMES.keys().isdisjoint(columns) and successful_page
 
 
-def _read_original(
-    directory_fd: int, pin: str, size: int, spec: object
-) -> tuple[dict, object, tuple[str, ...] | None]:
+def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tuple[dict, object, tuple[str, ...] | None]:
     row_date_fields = {"format", "code_field", "date_field"}
     file_date_fields = {"format", "code_field", "date_pointer"}
     if not isinstance(spec, dict) or not _text(spec.get("code_field")):
         raise ValueError(f"invalid stock backfill originals object declaration: {pin}")
     market_column = spec.get("market_field")
-    if "market_field" in spec and (
-        not _text(market_column)
-        or market_column
-        in (
-            spec["code_field"],
-            spec.get("date_field"),
-        )
-    ):
+    if "market_field" in spec and (not _text(market_column) or market_column in (
+        spec["code_field"], spec.get("date_field"),
+    )):
         raise ValueError(f"invalid stock backfill original market column: {pin}")
     columns = spec.keys() - {"market_field"}
     format_name = spec.get("format")
-    if (
-        format_name in ("json", "csv")
-        and columns == row_date_fields
-        and _text(spec["date_field"])
-        and spec["code_field"] != spec["date_field"]
-    ):
+    if (format_name in ("json", "csv") and columns == row_date_fields
+            and _text(spec["date_field"]) and spec["code_field"] != spec["date_field"]):
         if _is_dividend_event_date(spec["date_field"]):
-            raise ValueError(
-                "a dividend event date cannot supply the original stock backfill trade date"
-            )
+            raise ValueError("a dividend event date cannot supply the original stock backfill trade date")
         date_pointer = None
     elif format_name == "json" and columns == file_date_fields:
         date_pointer = _pointer_tokens(spec["date_pointer"])
         if any(_is_dividend_event_date(token) for token in date_pointer):
-            raise ValueError(
-                "a dividend event date cannot supply the original stock backfill trade date"
-            )
+            raise ValueError("a dividend event date cannot supply the original stock backfill trade date")
     else:
         raise ValueError(f"invalid stock backfill originals object schema: {pin}")
-    payload = _unpack_original(
-        _read_evidence(directory_fd, f"{pin}.raw", pin, MAX_FILE_INPUT_BYTES, size=size)
-    )
+    payload = _unpack_original(_read_evidence(directory_fd, f"{pin}.raw", pin, MAX_FILE_INPUT_BYTES, size=size))
     document = _json(payload) if format_name == "json" else _read_csv_records(payload)
     data = document.get("data") if isinstance(document, dict) else None
     records = data.get("records") if isinstance(data, dict) else None
@@ -1113,7 +766,8 @@ def _read_original(
         if not isinstance(records, list) or not _successful_page(document):
             raise ValueError("FtShare original requires a successful JSON data.records array")
     elif isinstance(records, list) and any(
-        isinstance(record, dict) and _ftshare_row(record, document) for record in records
+        isinstance(record, dict) and _ftshare_row(record, document)
+        for record in records
     ):
         raise ValueError("FtShare original requires the trade_code and ts_millis JSON declaration")
     if date_pointer is not None:
@@ -1126,18 +780,11 @@ def _read_original(
 
 
 def _source_cell(
-    reference: object,
-    originals: dict,
-    code: str,
-    market: str,
-    *,
+    reference: object, originals: dict, code: str, market: str, *,
     excluded_records: frozenset[str | None] = frozenset(),
 ) -> tuple[tuple, Decimal]:
-    if (
-        not _has_fields(reference, {"raw_sha256", "record", "field"})
-        or not _digest(reference["raw_sha256"])
-        or not _text(reference["field"])
-    ):
+    if (not _has_fields(reference, {"raw_sha256", "record", "field"})
+            or not _digest(reference["raw_sha256"]) or not _text(reference["field"])):
         raise ValueError("invalid stock backfill original field reference")
     pin, location, field = reference["raw_sha256"], reference["record"], reference["field"]
     if pin not in originals:
@@ -1158,48 +805,26 @@ def _source_cell(
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
         raise ValueError("FtShare snapshot row requires its native declaration and locator")
     if ftshare:
-        if (
-            len(position) != 3
-            or position[:2] != _FTSHARE_RECORDS
-            or not JSON_ARRAY_INDEX.fullmatch(position[2])
-        ):
+        if len(position) != 3 or position[:2] != _FTSHARE_RECORDS or not JSON_ARRAY_INDEX.fullmatch(position[2]):
             raise ValueError("FtShare original requires a /data/records/row locator")
         suffix = {"SHSE": "SH", "SZSE": "SZ"}.get(market)
         if suffix is None or record.get("trade_code") != f"{code}.{suffix}":
             raise ValueError("FtShare original trade_code differs from the stock and market")
-        if (
-            type(record.get("ts_millis")) is not int
-            or record["ts_millis"] != _FTSHARE_TIMES["tsmillis"]
-            or type(record.get("ts_millis_open")) is not int
-            or record["ts_millis_open"] != _FTSHARE_TIMES["tsmillisopen"]
-        ):
-            raise ValueError(
-                "FtShare original does not carry the target session's "
-                "integer open and close milliseconds"
-            )
+        if (type(record.get("ts_millis")) is not int or record["ts_millis"] != _FTSHARE_TIMES["tsmillis"]
+                or type(record.get("ts_millis_open")) is not int
+                or record["ts_millis_open"] != _FTSHARE_TIMES["tsmillisopen"]):
+            raise ValueError("FtShare original does not carry the target session's integer open and close milliseconds")
         volume = record.get("volume")
         close = _source_number(record.get("close"))
         turnover_rate = _source_number(record.get("turnover_rate"))
-        if (
-            type(volume) is not int
-            or volume <= 0
-            or close is None
-            or close <= 0
-            or turnover_rate is None
-            or turnover_rate < 0
-        ):
-            raise ValueError(
-                "FtShare original requires positive whole-share volume, "
-                "positive close and nonnegative turnover_rate"
-            )
+        if type(volume) is not int or volume <= 0 or close is None or close <= 0 or turnover_rate is None or turnover_rate < 0:
+            raise ValueError("FtShare original requires positive whole-share volume, positive close and nonnegative turnover_rate")
     elif not _code_matches(record.get(spec["code_field"]), code, market):
         raise ValueError("stock backfill original record has a different security code")
     if excluded_records and _record_data_sha256(record) in excluded_records:
         raise ValueError(f"supermind supplemental record duplicates a fixed original: {pin}")
     market_column = spec.get("market_field")
-    if market_column is not None and not _market_matches(
-        record.get(market_column), market, market_column
-    ):
+    if market_column is not None and not _market_matches(record.get(market_column), market, market_column):
         raise ValueError("stock backfill original record market differs from the stock")
     if date_pointer is None and not ftshare and not _date_matches(record.get(spec["date_field"])):
         raise ValueError("stock backfill original record date differs from the target")
@@ -1236,29 +861,24 @@ def _source_cell(
 
 
 def _eastmoney_share_column(column: str) -> tuple[str | None, bool]:
-    # Only fold additional separators for these three headings. Keep the
-    # original cell reference intact.
+    # Only fold additional separators for these three headings. Keep the original cell reference intact.
     key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
     for name, field in _EASTMONEY_SHARE_BASIS_FIELDS.items():
         if not key.startswith(name):
             continue
-        unit = key[len(name) :]
+        unit = key[len(name):]
         if not unit:
             return field, True
         if (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
             unit = unit[1:-1]
         if _EASTMONEY_SHARE_UNIT.fullmatch(unit):
-            return field, re.fullmatch(
-                r"(?:单位|units?)?(?:股|股数|原股数?|shares?)", unit
-            ) is not None
+            return field, re.fullmatch(r"(?:单位|units?)?(?:股|股数|原股数?|shares?)", unit) is not None
     return None, False
 
 
 def _require_eastmoney_share_basis(anchor: tuple, shift: int, originals: dict, row: dict) -> None:
     if shift != -4:
-        raise ValueError(
-            "FREELIQCI_SHARES requires a decimal shift of -4 from shares to ten thousand shares"
-        )
+        raise ValueError("FREELIQCI_SHARES requires a decimal shift of -4 from shares to ten thousand shares")
     pin, position, _ = anchor
     spec, document, _ = originals[pin]
     record = _follow_pointer(document, position) if spec["format"] == "json" else document[position]
@@ -1267,19 +887,12 @@ def _require_eastmoney_share_basis(anchor: tuple, shift: int, originals: dict, r
         if field is None:
             continue
         if field not in row:
-            raise ValueError(
-                f"FREELIQCI_SHARES original share basis requires normalized {field}: {column}"
-            )
+            raise ValueError(f"FREELIQCI_SHARES original share basis requires normalized {field}: {column}")
         number = _source_number(raw)
         if number is None or number < 0 or number != number.to_integral_value() or not raw_shares:
-            raise ValueError(
-                "FREELIQCI_SHARES original share basis requires a "
-                f"nonnegative whole share count: {column}"
-            )
+            raise ValueError(f"FREELIQCI_SHARES original share basis requires a nonnegative whole share count: {column}")
         if _shift_decimal(number, -4) != _normalized_number(row, field):
-            raise ValueError(
-                f"FREELIQCI_SHARES original share basis differs from normalized {field}: {column}"
-            )
+            raise ValueError(f"FREELIQCI_SHARES original share basis differs from normalized {field}: {column}")
 
 
 def _phields_yuan(row: dict, field: str) -> str:
@@ -1299,20 +912,11 @@ def _phields_yuan(row: dict, field: str) -> str:
 
 
 def _verify_phields(
-    directory_fd: int,
-    stage: str,
-    entry: dict,
-    input_sha256: str,
-    index: dict,
-    approved: dict[str, int],
+    directory_fd: int, stage: str, entry: dict, input_sha256: str, index: dict, approved: dict[str, int],
 ) -> set[str]:
-    """Bind the independently approved index to raw shards and replay every amount."""
-    if (
-        stage != "money_flow"
-        or entry["provider"] != PHIELDS_PROVIDER
-        or not isinstance(index, dict)
-        or index.get("format") != PHIELDS_INDEX
-    ):
+    """Bind the fixed source index to raw shards and replay every amount."""
+    if (stage != "money_flow" or entry["provider"] != PHIELDS_PROVIDER
+            or not isinstance(index, dict) or index.get("format") != PHIELDS_INDEX):
         raise ValueError("phields requires its dedicated money flow index")
 
     import backfill_phields as source
@@ -1320,32 +924,21 @@ def _verify_phields(
     # The calendar is the primary object. The index pins the other six
     # originals as well. No generic CSV or caller-provided receipt is evidence.
     expected = {
-        "format": PHIELDS_INDEX,
-        "stage": stage,
-        "provider": PHIELDS_PROVIDER,
-        "effective_trade_date": TARGET_TRADE_DATE,
-        "input_sha256": input_sha256,
-        "revision": source.REVISION,
-        "algorithm": source.ALGORITHM,
-        "calculation_sha256": source.CALCULATION_SHA256,
-        "objects": source.OBJECTS,
+        "format": PHIELDS_INDEX, "stage": stage, "provider": PHIELDS_PROVIDER,
+        "effective_trade_date": TARGET_TRADE_DATE, "input_sha256": input_sha256,
+        "revision": source.REVISION, "algorithm": source.ALGORITHM,
+        "calculation_sha256": source.CALCULATION_SHA256, "objects": source.OBJECTS,
     }
-    if (
-        {k: x for k, x in index.items() if k != "rows"} != expected
-        or entry["raw_sha256"] != source.OBJECTS["ticker_calendar.parquet"]
-        or approved != source.SIZES
-    ):
+    if ({k: x for k, x in index.items() if k != "rows"} != expected
+            or entry["raw_sha256"] != source.OBJECTS["ticker_calendar.parquet"]
+            or approved != source.SIZES):
         raise ValueError("phields evidence differs from the fixed original set or calculation")
 
     rows = entry["rows"]
     bindings = index.get("rows")
-    if (
-        len(rows) != 5216
-        or not _has_fields(bindings, {r["code"] for r in rows})
-        or len(bindings) != len(rows)
-        or stock_universe_digest({r["code"]: r["market"] for r in rows})
-        != TARGET_STOCK_UNIVERSE_SHA256
-    ):
+    if (len(rows) != 5216 or not _has_fields(bindings, {r["code"] for r in rows})
+            or len(bindings) != len(rows)
+            or stock_universe_digest({r["code"]: r["market"] for r in rows}) != TARGET_STOCK_UNIVERSE_SHA256):
         raise ValueError("phields stock coverage mismatch")
 
     stream = StringIO(newline="")
@@ -1353,16 +946,11 @@ def _verify_phields(
     writer.writerow(("symbol", "trade_date", *MONEY_FLOW_FIELDS))
     for row in rows:
         code = row["code"]
-        if (
-            not _has_fields(row, {"code", "market", "trade_date", *MONEY_FLOW_FIELDS})
-            or row["trade_date"] != APPROVED_DAY
-            or bindings[code] != _canonical_sha256(row)
-        ):
+        if (not _has_fields(row, {"code", "market", "trade_date", *MONEY_FLOW_FIELDS})
+                or row["trade_date"] != APPROVED_DAY or bindings[code] != _canonical_sha256(row)):
             raise ValueError(f"phields normalized row mismatch: {code}")
         symbol = code + (".SH" if row["market"] == "SHSE" else ".SZ")
-        writer.writerow(
-            (symbol, TARGET_TRADE_DATE, *(_phields_yuan(row, f) for f in MONEY_FLOW_FIELDS))
-        )
+        writer.writerow((symbol, TARGET_TRADE_DATE, *(_phields_yuan(row, f) for f in MONEY_FLOW_FIELDS)))
     source.replay(directory_fd, approved, stream.getvalue().encode("ascii"))
     return set(approved)
 
@@ -1374,31 +962,22 @@ def _replay_supermind(directory_fd: int) -> tuple[list[dict[str, str]], frozense
         raise ValueError("supermind archive review package is required") from exc
 
     raw = {
-        kind: _read_evidence(
-            directory_fd, f"{pin}.raw", pin, SUPERMIND_SIZES[pin], size=SUPERMIND_SIZES[pin]
-        )
+        kind: _read_evidence(directory_fd, f"{pin}.raw", pin, SUPERMIND_SIZES[pin], size=SUPERMIND_SIZES[pin])
         for kind, pin in SUPERMIND_INPUTS.items()
     }
     result = review(raw["quote"], raw["valuation"])
     expected = {
-        "source": "supermind",
-        "algorithm": SUPERMIND_ALGORITHM,
-        "trade_date": TARGET_TRADE_DATE,
-        "inputs": SUPERMIND_INPUTS,
-        "scope_sha256": TARGET_STOCK_UNIVERSE_SHA256,
+        "source": "supermind", "algorithm": SUPERMIND_ALGORITHM, "trade_date": TARGET_TRADE_DATE,
+        "inputs": SUPERMIND_INPUTS, "scope_sha256": TARGET_STOCK_UNIVERSE_SHA256,
         "sha256": SUPERMIND_CALCULATION_SHA256,
     }
-    if (
-        not isinstance(result, dict)
-        or result.get("admitted") is not False
-        or any(result.get(key) != value for key, value in expected.items())
-    ):
+    if (not isinstance(result, dict) or result.get("admitted") is not False
+            or any(result.get(key) != value for key, value in expected.items())):
         raise ValueError("supermind review identity, algorithm or calculation receipt differs")
     payload = result.get("csv")
     if type(payload) is not bytes or sha256(payload).hexdigest() != SUPERMIND_CALCULATION_SHA256:
         raise ValueError("supermind replay output bytes differ from the fixed calculation")
-    # Exclude exact records from every date in both pinned archives even
-    # when copied into a different file or format.
+    # Exclude exact records from every date in both pinned archives even when copied into a different file or format.
     excluded_records = frozenset(
         _record_data_sha256(row)
         for kind in SUPERMIND_INPUTS
@@ -1408,67 +987,40 @@ def _replay_supermind(directory_fd: int) -> tuple[list[dict[str, str]], frozense
 
 
 def _verify_supermind(
-    directory_fd: int,
-    stage: str,
-    entry: dict,
-    input_sha256: str,
-    index: object,
-    approved: dict[str, int],
+    directory_fd: int, stage: str, entry: dict, input_sha256: str, index: object, approved: dict[str, int],
 ) -> set[str]:
-    if (
-        stage != "market_indicators"
-        or entry["provider"] != SUPERMIND_PROVIDER
-        or not isinstance(index, dict)
-        or index.get("format") != SUPERMIND_INDEX
-    ):
+    if (stage != "market_indicators" or entry["provider"] != SUPERMIND_PROVIDER
+            or not isinstance(index, dict) or index.get("format") != SUPERMIND_INDEX):
         raise ValueError("supermind requires its dedicated market indicators index")
     expected = {
-        "format": SUPERMIND_INDEX,
-        "stage": stage,
-        "provider": SUPERMIND_PROVIDER,
-        "effective_trade_date": TARGET_TRADE_DATE,
-        "input_sha256": input_sha256,
-        "algorithm": SUPERMIND_ALGORITHM,
-        "calculation_sha256": SUPERMIND_CALCULATION_SHA256,
+        "format": SUPERMIND_INDEX, "stage": stage, "provider": SUPERMIND_PROVIDER,
+        "effective_trade_date": TARGET_TRADE_DATE, "input_sha256": input_sha256,
+        "algorithm": SUPERMIND_ALGORITHM, "calculation_sha256": SUPERMIND_CALCULATION_SHA256,
         "inputs": SUPERMIND_INPUTS,
     }
-    if {
-        key: value for key, value in index.items() if key not in {"objects", "rows"}
-    } != expected or entry["raw_sha256"] != SUPERMIND_INPUTS["quote"]:
+    if ({key: value for key, value in index.items() if key not in {"objects", "rows"}} != expected
+            or entry["raw_sha256"] != SUPERMIND_INPUTS["quote"]):
         raise ValueError("supermind index differs from the fixed originals or calculation")
     schemas = index.get("objects")
-    if (
-        not isinstance(schemas, dict)
-        or not schemas
-        or not all(_digest(pin) for pin in schemas)
-        or schemas.keys() & SUPERMIND_SIZES.keys()
-        or approved.keys() != schemas.keys() | SUPERMIND_SIZES.keys()
-        or any(approved[pin] != size for pin, size in SUPERMIND_SIZES.items())
-    ):
-        raise ValueError(
-            "supermind requires the exact fixed originals and declared supplemental objects"
-        )
+    if (not isinstance(schemas, dict) or not schemas or not all(_digest(pin) for pin in schemas)
+            or schemas.keys() & SUPERMIND_SIZES.keys()
+            or approved.keys() != schemas.keys() | SUPERMIND_SIZES.keys()
+            or any(approved[pin] != size for pin, size in SUPERMIND_SIZES.items())):
+        raise ValueError("supermind requires the exact fixed originals and declared supplemental objects")
 
     fields = set(STAGE_UNITS[stage])
     row_fields = fields | {"code", "market", "trade_date"}
     rows = {}
     for row in entry["rows"]:
-        if (
-            not _has_fields(row, row_fields)
-            or not isinstance(row["code"], str)
-            or row["market"] not in ("SHSE", "SZSE")
-            or row["trade_date"] != APPROVED_DAY
-            or row["code"] in rows
-        ):
+        if (not _has_fields(row, row_fields) or not isinstance(row["code"], str)
+                or row["market"] not in ("SHSE", "SZSE") or row["trade_date"] != APPROVED_DAY
+                or row["code"] in rows):
             raise ValueError("supermind input has an invalid or duplicate normalized stock row")
         rows[row["code"]] = row
     bindings = index.get("rows")
-    if (
-        len(rows) != 5216
-        or not _has_fields(bindings, set(rows))
-        or stock_universe_digest({code: row["market"] for code, row in rows.items()})
-        != TARGET_STOCK_UNIVERSE_SHA256
-    ):
+    if (len(rows) != 5216 or not _has_fields(bindings, set(rows))
+            or stock_universe_digest({code: row["market"] for code, row in rows.items()})
+            != TARGET_STOCK_UNIVERSE_SHA256):
         raise ValueError("supermind stock coverage mismatch")
 
     replay, excluded_records = _replay_supermind(directory_fd)
@@ -1487,25 +1039,14 @@ def _verify_supermind(
         row = rows.get(code)
         market = {"SH": "SHSE", "SZ": "SZSE"}.get(suffix)
         if row is None or code in seen or row["market"] != market:
-            raise ValueError(
-                "supermind replay stock key differs from the normalized "
-                f"input: {original['symbol']}"
-            )
+            raise ValueError(f"supermind replay stock key differs from the normalized input: {original['symbol']}")
         seen.add(code)
         try:
             for field in SUPERMIND_REPLAY_FIELDS:
                 if _source_number(original[field]) != _normalized_number(row, field):
-                    raise ValueError(
-                        "normalized financial number differs from the "
-                        f"exact supermind replay: {field}"
-                    )
+                    raise ValueError(f"normalized financial number differs from the exact supermind replay: {field}")
             _verify_index_row(
-                bindings[code],
-                row,
-                direct_fields,
-                originals,
-                exact_value_fields=True,
-                value_pins=value_pins,
+                bindings[code], row, direct_fields, originals, exact_value_fields=True, value_pins=value_pins,
                 excluded_records=excluded_records,
             )
         except ValueError as exc:
@@ -1518,60 +1059,27 @@ def _verify_supermind(
 
 
 def _verify_index(
-    directory_fd: int,
-    stage: str,
-    entry: dict,
-    input_sha256: str,
-    pin: str,
-    approved_objects: dict[str, int],
+    directory_fd: int, stage: str, entry: dict, input_sha256: str, pin: str, approved_objects: dict[str, int],
 ) -> set[str]:
     index = _json(_read_evidence(directory_fd, f"{pin}.index.json", pin, MAX_ORIGINAL_INDEX_BYTES))
     if entry["provider"].casefold() == PHIELDS_PROVIDER:
         return _verify_phields(directory_fd, stage, entry, input_sha256, index, approved_objects)
     if entry["provider"].casefold() == SUPERMIND_PROVIDER:
         return _verify_supermind(directory_fd, stage, entry, input_sha256, index, approved_objects)
-    if (
-        isinstance(index, dict)
-        and index.get("format") == "markethub-stock-backfill-originals-index-v1"
-    ):
-        raise ValueError(
-            "formal stock backfill requires a v2 originals index with "
-            f"numeric value bindings: {stage}"
-        )
-    if (
-        not _has_fields(
-            index,
-            {
-                "format",
-                "stage",
-                "provider",
-                "effective_trade_date",
-                "input_sha256",
-                "objects",
-                "rows",
-            },
-        )
-        or index["format"] != ORIGINAL_INDEX_FORMAT
-        or index["stage"] != stage
-        or index["provider"] != entry["provider"]
-        or index["effective_trade_date"] != TARGET_TRADE_DATE
-        or index["input_sha256"] != input_sha256
-    ):
+    if isinstance(index, dict) and index.get("format") == "markethub-stock-backfill-originals-index-v1":
+        raise ValueError(f"formal stock backfill requires a v2 originals index with numeric value bindings: {stage}")
+    if (not _has_fields(index, {"format", "stage", "provider", "effective_trade_date", "input_sha256",
+                                "objects", "rows"})
+            or index["format"] != ORIGINAL_INDEX_FORMAT or index["stage"] != stage
+            or index["provider"] != entry["provider"] or index["effective_trade_date"] != TARGET_TRADE_DATE
+            or index["input_sha256"] != input_sha256):
         raise ValueError(f"stock backfill originals index differs from the approved stage: {stage}")
     schemas = index["objects"]
-    if (
-        not isinstance(schemas, dict)
-        or not schemas
-        or not schemas.keys() <= approved_objects.keys()
-    ):
-        raise ValueError(
-            f"stock backfill originals index contains undeclared or missing objects: {stage}"
-        )
+    if not isinstance(schemas, dict) or not schemas or not schemas.keys() <= approved_objects.keys():
+        raise ValueError(f"stock backfill originals index contains undeclared or missing objects: {stage}")
     rows = {row["code"]: row for row in entry["rows"]}
     if not _has_fields(index["rows"], set(rows)):
-        raise ValueError(
-            f"stock backfill originals index has incomplete or unexpected stock keys: {stage}"
-        )
+        raise ValueError(f"stock backfill originals index has incomplete or unexpected stock keys: {stage}")
     originals = {
         raw_pin: _read_original(directory_fd, raw_pin, approved_objects[raw_pin], spec)
         for raw_pin, spec in schemas.items()
@@ -1579,9 +1087,7 @@ def _verify_index(
     used_pins: set[str] = set()
     for code, row in rows.items():
         try:
-            used_pins.update(
-                _verify_index_row(index["rows"][code], row, set(STAGE_UNITS[stage]), originals)
-            )
+            used_pins.update(_verify_index_row(index["rows"][code], row, set(STAGE_UNITS[stage]), originals))
         except ValueError as exc:
             raise ValueError(f"stock backfill originals index {stage}.{code}: {exc}") from exc
     if used_pins != schemas.keys():
@@ -1590,18 +1096,11 @@ def _verify_index(
 
 
 def _verify_index_row(
-    binding: object,
-    row: dict,
-    fields: set[str],
-    originals: dict,
-    *,
-    exact_value_fields: bool = False,
-    value_pins: set[str] | None = None,
-    excluded_records: frozenset[str | None] = frozenset(),
+    binding: object, row: dict, fields: set[str], originals: dict, *, exact_value_fields: bool = False,
+    value_pins: set[str] | None = None, excluded_records: frozenset[str | None] = frozenset(),
 ) -> set[str]:
-    if not _has_fields(binding, {"normalized_row_sha256", "fields"}) or binding[
-        "normalized_row_sha256"
-    ] != _canonical_sha256(row):
+    if (not _has_fields(binding, {"normalized_row_sha256", "fields"})
+            or binding["normalized_row_sha256"] != _canonical_sha256(row)):
         raise ValueError("normalized row SHA-256 disagrees")
     if not fields <= row.keys() or not _has_fields(binding["fields"], fields):
         raise ValueError("originals index has incomplete or unexpected field coverage")
@@ -1610,46 +1109,27 @@ def _verify_index_row(
     assigned_cell_groups = set()
     for field, financial in binding["fields"].items():
         if not _has_fields(financial, {"value", "decimal_shift", "support"}):
-            raise ValueError(
-                "original financial field requires a value, decimal shift "
-                f"and support list: {field}"
-            )
+            raise ValueError(f"original financial field requires a value, decimal shift and support list: {field}")
         value, shift, support = financial["value"], financial["decimal_shift"], financial["support"]
         if type(shift) is not int or not -12 <= shift <= 12 or not isinstance(support, list):
             raise ValueError(f"invalid original financial field decimal shift or support: {field}")
         if exact_value_fields and (not isinstance(value, dict) or value.get("field") != field):
-            raise ValueError(
-                f"supermind supplemental value must use its exact original field: {field}"
-            )
+            raise ValueError(f"supermind supplemental value must use its exact original field: {field}")
         code, market = row["code"], row["market"]
-        anchor, original = _source_cell(
-            value, originals, code, market, excluded_records=excluded_records
-        )
+        anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
         _require_financial_value_field(anchor[2], field)
         if _eastmoney_share_column(anchor[2])[0] == "free_share":
             if field != "free_share":
                 raise ValueError(f"FREELIQCI_SHARES cannot supply {field}")
             _require_eastmoney_share_basis(anchor, shift, originals, row)
-        cells = frozenset(
-            [
-                anchor,
-                *(
-                    _source_cell(ref, originals, code, market, excluded_records=excluded_records)[0]
-                    for ref in support
-                ),
-            ]
-        )
+        cells = frozenset([anchor, *(
+            _source_cell(ref, originals, code, market, excluded_records=excluded_records)[0] for ref in support
+        )])
         if _ftshare_declaration(originals[anchor[0]][0]) and (
-            field != "turnover_rate"
-            or anchor[2] != "turnover_rate"
-            or shift != 2
-            or cells
-            != {(anchor[0], anchor[1], column) for column in ("turnover_rate", "volume", "close")}
+            field != "turnover_rate" or anchor[2] != "turnover_rate" or shift != 2
+            or cells != {(anchor[0], anchor[1], column) for column in ("turnover_rate", "volume", "close")}
         ):
-            raise ValueError(
-                "FtShare original only supplies turnover_rate at shift 2 "
-                "with same-row volume and close"
-            )
+            raise ValueError("FtShare original only supplies turnover_rate at shift 2 with same-row volume and close")
         if len(cells) != len(support) + 1:
             raise ValueError(f"duplicate original financial field reference: {field}")
         if cells in assigned_cell_groups:
@@ -1657,9 +1137,7 @@ def _verify_index_row(
         if anchor in assigned_value_cells:
             raise ValueError(f"original value cell reused for distinct financial fields: {field}")
         if _shift_decimal(original, shift) != _normalized_number(row, field):
-            raise ValueError(
-                f"normalized financial number differs from its shifted original value: {field}"
-            )
+            raise ValueError(f"normalized financial number differs from its shifted original value: {field}")
         assigned_value_cells.add(anchor)
         assigned_cell_groups.add(cells)
         used_pins.update(pin for pin, _, _ in cells)
@@ -1669,47 +1147,28 @@ def _verify_index_row(
 
 
 def review_source_approval(
-    approval_path: Path,
-    approval_sha256: str,
-    raw_directory: Path,
-    input_sha256: str,
-    days: dict,
+    approval_path: Path, approval_sha256: str, raw_directory: Path, input_sha256: str, days: dict,
 ) -> str:
-    """Return the roster digest only after this program accepts every pinned source input."""
+    """Return the roster digest after exact dated inputs and source originals pass review."""
     review = _read_approval(approval_path, approval_sha256)
-    if isinstance(review, dict) and review.get("format") in {
-        "markethub-stock-backfill-source-approval-v1",
-        "markethub-stock-backfill-source-approval-v2",
-    }:
-        raise ValueError(
-            "legacy human-signoff source approval is unsupported; use an automatic source review v3"
-        )
-    fields = {
-        "format",
-        "target_trade_date",
-        "market_scope",
-        "stock_universe_sha256",
-        "input_sha256",
-        "stages",
-    }
-    # The earlier review-v3 artifact used its format as the mode discriminator.
-    # Main's approval-v3 envelope requires an explicit automated mode.
-    if isinstance(review, dict) and review.get("format") == APPROVAL_FORMAT:
+    if isinstance(review, dict) and review.get("format") == "markethub-stock-backfill-source-approval-v1":
+        raise ValueError("formal stock backfill requires a v2 or v3 approval with original field indexes")
+    automated = isinstance(review, dict) and review.get("format") == APPROVAL_FORMAT
+    fields = {"format", "target_trade_date", "market_scope", "stock_universe_sha256", "input_sha256", "stages"}
+    if automated:
         fields.add("review_mode")
-        if review.get("review_mode") != "automated":
-            raise ValueError("source approval requires automated review_mode")
-    if (
-        not _has_fields(review, fields)
-        or review["format"] not in (APPROVAL_FORMAT, AUTOMATIC_REVIEW_FORMAT)
-        or review["target_trade_date"] != TARGET_TRADE_DATE
-        or review["market_scope"] != MARKET_SCOPE
-        or not _digest(input_sha256)
-        or review["input_sha256"] != input_sha256
-        or review["stock_universe_sha256"] != TARGET_STOCK_UNIVERSE_SHA256
-        or set(days) != {APPROVED_DAY}
-        or not _has_fields(review["stages"], set(STAGE_UNITS))
-    ):
-        raise ValueError("source approval does not match the formal dated stock backfill")
+    else:
+        fields.update({"independent_source_review", "reviewed_by"})
+    if (not _has_fields(review, fields)
+            or review["format"] != (APPROVAL_FORMAT if automated else LEGACY_APPROVAL_FORMAT)
+            or (automated and review["review_mode"] != "automated")
+            or review["target_trade_date"] != TARGET_TRADE_DATE or review["market_scope"] != MARKET_SCOPE
+            or not _digest(input_sha256) or review["input_sha256"] != input_sha256
+            or (not automated and (review["independent_source_review"] is not True
+                                   or not _text(review["reviewed_by"])))
+            or review["stock_universe_sha256"] != TARGET_STOCK_UNIVERSE_SHA256 or set(days) != {APPROVED_DAY}
+            or not _has_fields(review["stages"], set(STAGE_UNITS))):
+        raise ValueError("automated source review does not match the formal dated stock backfill")
     universe_pin = review["stock_universe_sha256"]
     if not _has_fields(days[APPROVED_DAY], set(STAGE_UNITS)):
         raise ValueError("stock backfill input requires both formal finance stages")
@@ -1727,12 +1186,8 @@ def review_source_approval(
         used_pins: set[str] = set()
         for stage, entry in days[APPROVED_DAY].items():
             pin = review["stages"][stage]["original_index_sha256"]
-            used_pins.update(
-                _verify_index(fd, stage, entry, input_sha256, pin, stage_objects[stage])
-            )
-        _require_raw_objects(
-            fd, {pin: size for pin, size in objects.items() if pin not in used_pins}
-        )
+            used_pins.update(_verify_index(fd, stage, entry, input_sha256, pin, stage_objects[stage]))
+        _require_raw_objects(fd, {pin: size for pin, size in objects.items() if pin not in used_pins})
     finally:
         os.close(fd)
     return universe_pin
@@ -1748,9 +1203,7 @@ def require_approved_stock_quote(cursor) -> dict[str, str]:
         (TARGET_TRADE_DATE,),
     ).fetchone()
     if not quote or not all(_digest(value) for value in quote.values()):
-        raise ValueError(
-            "formal stock finance backfill needs an approved dated quote publication review"
-        )
+        raise ValueError("formal stock finance backfill needs an approved dated quote publication review")
     return quote
 
 

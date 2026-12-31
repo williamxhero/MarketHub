@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from typing import Literal
-
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from quotemux.models import StockQuoteItem, StockQuotesMeta
 from quotemux.stock_scope import stock_in_scope
+
 from services.common import is_beijing_stock
 
 
@@ -132,6 +132,10 @@ class StockDailyWindowQueryPayload(BaseModel):
     cursor: str | None = Field(default=None, description="上一页返回的 opaque continuation cursor。")
     meta_detail: Literal["summary", "full"] = Field(default="full", description="full 保留逐代码 coverage；summary 仅返回汇总。")
     include_adj_factor: bool = Field(default=False, description="显式选入每行复权因子；默认 false 保持向后兼容。")
+    include_price_band: bool = Field(
+        default=False,
+        description="显式选入同交易日来源价格带及证据；缺失值保留为 null。",
+    )
     allow_incomplete: bool = Field(
         default=False,
         description="允许返回已记录缺口的历史数据，并在 meta.complete 和 coverage 中保留缺失信息。默认仍拒绝不完整窗口。",
@@ -196,6 +200,16 @@ class StockDailyWindowMeta(BaseModel):
     coverage: list[StockDailyWindowCoverage] = Field(default_factory=list)
 
 
+class StockDailyWindowItem(StockQuoteItem):
+    price_band_status: Literal["price_limits", "no_price_limit"] | None = None
+    upper_limit: float | None = None
+    lower_limit: float | None = None
+    source: str | None = None
+    source_evidence_sha256: str | None = None
+    price_band_dataset_version: str | None = None
+    daily_is_st: bool | None = None
+
+
 class StockDailyWindowQueryResponse(BaseModel):
-    items: list[StockQuoteItem] = Field(default_factory=list)
+    items: list[StockDailyWindowItem] = Field(default_factory=list)
     meta: StockDailyWindowMeta

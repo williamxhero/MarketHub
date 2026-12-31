@@ -555,6 +555,23 @@ where dataset_id='stock_bar_1m' and exists (
         )
     )
 );
+-- The daily window can return price bands. Retire tokens issued before
+-- band writes were tracked, including installations with a missing trigger.
+update audit.dataset_version_state
+set generation=generation+1,updated_at_utc=clock_timestamp()
+where dataset_id='stock_daily_1d' and (
+    not exists (
+        select 1 from audit.dataset_version_dependency
+        where dataset_id='stock_daily_1d' and source_schema='fact'
+          and source_table='stock_price_band_daily'
+    ) or (
+        to_regclass('fact.stock_price_band_daily') is not null and not exists (
+            select 1 from pg_trigger
+            where tgrelid=to_regclass('fact.stock_price_band_daily')
+              and tgname='markethub_dataset_version_bump' and not tgisinternal
+        )
+    )
+);
 delete from audit.dataset_version_dependency where managed_by='query_read_v3';
 
 insert into audit.dataset_version_dependency(dataset_id,source_schema,source_table,managed_by)
@@ -563,6 +580,7 @@ values
     ('stock_reference','ref','trade_calendar','query_read_v3'),
     ('stock_reference','fact','stock_listing_board_history','query_read_v3'),
     ('stock_daily_1d','fact','stock_daily_1d','query_read_v3'),
+    ('stock_daily_1d','fact','stock_price_band_daily','query_read_v3'),
     ('stock_daily_1d','fact','stock_suspension_history','query_read_v3'),
     ('stock_daily_1d','ref','stock','query_read_v3'),
     ('stock_daily_1d','ref','trade_calendar','query_read_v3'),
