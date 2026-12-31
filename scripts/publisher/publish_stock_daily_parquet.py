@@ -712,6 +712,17 @@ def _staged_month(
     }
 
 
+def _check_publication_path(export_root: Path, destination: Path) -> None:
+    """Check every component below the configured export root before following it."""
+    current = export_root
+    for part in destination.relative_to(export_root).parts:
+        if part == "..":
+            raise RuntimeError("stock daily publication escapes export root")
+        current = current / part
+        if current.is_symlink() or (hasattr(current, "is_junction") and current.is_junction()):
+            raise RuntimeError(f"redirected stock daily publication path: {current}")
+
+
 def _check_staging_layout(staging: Path, first: date, last: date, *, complete: bool = False) -> None:
     """Only promote the requested months. Never follow a redirected staging directory."""
     directories = {""}
@@ -996,14 +1007,16 @@ def _publish_locked(
         reviewed_days = _verify_reviewed_days(snapshot)
         if full_publication:
             _require_available_mapping(snapshot, dataset_version, market_version_start)
-        staging_parent.mkdir(parents=True, exist_ok=True)
         scope_id = "full"
         final_root = parent / dataset_version
         if not full_publication:
             range_id = f"{first}_{last}"
             final_root = parent / ".bounded" / dataset_version / range_id / market_version_start
-            final_root.parent.mkdir(parents=True, exist_ok=True)
             scope_id = f"bounded-{range_id}-{market_version_start}"
+        _check_publication_path(export_root, staging_parent)
+        _check_publication_path(export_root, final_root)
+        staging_parent.mkdir(parents=True, exist_ok=True)
+        final_root.parent.mkdir(parents=True, exist_ok=True)
         if final_root.is_dir():
             progress["phase"] = "verify_existing"
             manifest_path = final_root / "manifest.json"
