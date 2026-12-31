@@ -1,7 +1,7 @@
 """Verify formal dated stock backfill originals and automated source checks."""
 
 import csv
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from gzip import GzipFile
 from hashlib import file_digest, sha256
@@ -44,6 +44,7 @@ SUPERMIND_SIZES = {SUPERMIND_INPUTS["quote"]: 572197, SUPERMIND_INPUTS["valuatio
 SUPERMIND_REPLAY_FIELDS = {"total_share", "float_share", "total_mv", "float_mv", "turnover_rate"}
 APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
+TARGET_SOURCE_CUTOFF = datetime(2026, 11, 19, 7, 30, tzinfo=UTC)
 # FtShare's 15:00 and 09:30 Beijing session markers for the approved target day.
 _FTSHARE_TIMES = {"tsmillis": 1795071600000, "tsmillisopen": 1795051800000}
 _FTSHARE_CODE = "tradecode"
@@ -130,7 +131,8 @@ _FINANCIAL_VALUE_FIELDS = {
             ("float_mv", ("notlimitedmarketcapa", "valuationcurrentmarketcap", "circmv", "floatmarketcap",
                           "circulatingmarketcap", "流通市值", "流通a股市值", "a股流通市值")),
             (None, ("主力流入净额", "主力资金流入净额", "主力净额", "主力资金净额", "activesellamount")),
-            ("dv_ratio", ("valuationdividendrate",)),
+            # The dated SuperMind field includes current-year proposals, even before ex-date.
+            (None, ("valuationdividendrate",)),
             ("dv_ttm", ("valuationdividendrate12months",)),
         )
         for name in names
@@ -398,6 +400,36 @@ def _read_approval(path: Path, pin: str) -> dict:
     return _json(data)
 
 
+_PUBLICATION_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:[.,](?P<fraction>[0-9]+))?)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
+)
+
+
+class LatePublicationError(ValueError):
+    """A well-formed source timestamp exceeds the research cutoff."""
+
+
+def _validate_source_publication_time(stage: str, published: object) -> datetime | None:
+    if published is None:
+        return None
+    match = _PUBLICATION_TIME.fullmatch(published) if isinstance(published, str) else None
+    if not match:
+        raise ValueError(f"source publication time needs an ISO timestamp: {stage}")
+    try:
+        parsed = datetime.fromisoformat(published)
+    except ValueError as exc:
+        raise ValueError(f"source publication time needs an ISO timestamp: {stage}") from exc
+    # fromisoformat truncates fractional seconds beyond six digits.
+    remainder = (match["fraction"] or "")[6:]
+    if parsed > TARGET_SOURCE_CUTOFF or (parsed == TARGET_SOURCE_CUTOFF and remainder.strip("0")):
+        raise LatePublicationError(
+            f"source publication time is after the 15:30 Beijing cutoff: {stage}"
+        )
+    return parsed
+
+
 def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -> dict[str, int]:
     expected = {"provider", "raw_sha256", "raw_objects", "original_index_sha256",
                 "effective_trade_date", "source_published_at",
@@ -418,10 +450,7 @@ def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -
         review["provider"] != SUPERMIND_PROVIDER or stage != "market_indicators" or published is None
     ):
         raise ValueError("supermind requires its exact market indicators provider and an explicit publication time")
-    if published is not None and (
-        not _text(published) or datetime.fromisoformat(published).utcoffset() is None
-    ):
-        raise ValueError(f"source publication time needs an explicit timezone: {stage}")
+    _validate_source_publication_time(stage, published)
     fields = review["fields"]
     units = STAGE_UNITS[stage]
     if not _has_fields(fields, set(units)):
@@ -578,6 +607,9 @@ def _require_financial_value_field(column: str, field: str) -> None:
             or (ftshare_field and (not share_units or _FTSHARE_CAPITAL_FIELDS[ftshare_field] != field))):
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
     financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
+    valuation_key = financial_key.translate(_SHARE_HEADING_SEPARATORS)
+    if valuation_key in {"valuationdividendrate", "valuationdividendrate12months"}:
+        financial_key = valuation_key
     if any(_DIVIDEND_TERMS.fullmatch(name.replace(".", "")) for name in (financial_key, share_key)):
         raise ValueError(f"dividend distribution terms cannot supply {field}: {column}")
     if _FINANCIAL_VALUE_FIELDS.get(financial_key, field) != field:
