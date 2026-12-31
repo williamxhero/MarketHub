@@ -86,14 +86,16 @@ declare
     constraint_name text;
 begin
     -- Older deployments created a fixed-provider check, sometimes with a custom name.
-    -- Remove only checks that mention this column and the obsolete provider literal.
+    -- Match only the old text equality. Keep compound checks and allowlists.
     for constraint_name in
         select conname
         from pg_constraint
         where conrelid = 'readmodel.stock_catalog_version'::regclass
           and contype = 'c'
-          and pg_get_constraintdef(oid) ilike '%authority_provider%'
-          and pg_get_constraintdef(oid) ilike '%tushare%'
+          and pg_get_expr(conbin, conrelid) in (
+              '(authority_provider = ''tushare''::text)',
+              '(''tushare''::text = authority_provider)'
+          )
     loop
         execute format(
             'alter table readmodel.stock_catalog_version drop constraint %I',

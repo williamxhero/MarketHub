@@ -796,21 +796,24 @@ def publish(
 ) -> dict[str, object]:
     progress: dict[str, object] = {"phase": "publication_lock", "full": start is None and end is None}
     started = time.monotonic()
+    failure_receipt = None
     try:
         with _publication_lock():
-            result = _publish_locked(
-                export_root, compression, row_group_target_bytes, progress=progress,
-                configured_start=configured_start, start=start, end=end,
-            )
+            try:
+                result = _publish_locked(
+                    export_root, compression, row_group_target_bytes, progress=progress,
+                    configured_start=configured_start, start=start, end=end,
+                )
+            except Exception as exc:
+                # A later publisher can reuse this staging path as soon as we unlock.
+                try:
+                    failure_receipt = _write_publish_failure_receipt(progress, exc, started)
+                except OSError as receipt_error:
+                    progress["receipt_error_type"] = type(receipt_error).__name__
+                raise
             progress["phase"] = "release_lock"
             return result
     except Exception as exc:
-        # Keep diagnostics out of immutable exports and never include SQL or connection text.
-        try:
-            failure_receipt = _write_publish_failure_receipt(progress, exc, started)
-        except OSError as receipt_error:
-            failure_receipt = None
-            progress["receipt_error_type"] = type(receipt_error).__name__
         LOGGER.error("stock_daily_publish_failure %s", json.dumps({
             **progress, "elapsed_seconds": round(time.monotonic() - started, 3),
             "error_type": type(exc).__name__, "reason": _failure_reason(exc),

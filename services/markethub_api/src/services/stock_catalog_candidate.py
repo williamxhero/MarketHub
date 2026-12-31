@@ -55,7 +55,18 @@ select reconciliation.input_id, authority_input.content_sha256, authority_input.
           from audit.stock_authority_input_item member
          where member.input_id = authority_input.input_id) as candidate_count,
        reconciliation.provisional_count, reconciliation.conflict_count,
-       reconciliation.missing_count
+       -- Reconcile the unfiltered count before excluding out-of-scope identities.
+       -- An unexplained difference must still fail the audit count check.
+       (select case when count(*) = reconciliation.missing_count
+                    then count(*) filter (where {stock_market_condition("prior")})
+                    else null end
+          from ref.stock prior
+         where prior.identity_status = 'authoritative'
+           and not exists (
+               select 1 from audit.stock_authority_input_item incoming
+                where incoming.input_id = authority_input.input_id
+                  and incoming.market = prior.market and incoming.code = prior.code
+           )) as missing_count
 from audit.stock_reference_reconciliation reconciliation
 join audit.stock_authority_input authority_input
   on authority_input.input_id = reconciliation.input_id
