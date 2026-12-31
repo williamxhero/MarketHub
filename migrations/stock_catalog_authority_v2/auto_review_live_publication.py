@@ -1,8 +1,7 @@
-"""Review live catalog evidence and generate machine-bound approval inputs."""
+"""Forward command-line requests to the v3 live catalog preparation tool."""
 
 from __future__ import annotations
 
-import argparse
 import hashlib
 import importlib.util
 import json
@@ -11,7 +10,6 @@ from pathlib import Path
 import re
 import tarfile
 import sys
-import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -222,145 +220,28 @@ def _automated_review_payload(approval: dict, program_pin: str) -> dict:
 
 
 def review_and_generate(args) -> dict:
-    publisher = _load_publisher()
-    target = publisher.date.fromisoformat(args.target_trade_date)
-    if args.mode not in {"production", "rehearsal"}:
-        raise AutomatedReviewError("mode must be production or rehearsal")
-    if not args.database_name or (args.mode == "rehearsal" and not args.database_name.endswith("_rehearsal")):
-        raise AutomatedReviewError("database name does not match the selected review mode")
-    previous = args.expected_previous_catalog_version
-    if not isinstance(previous, str) or (previous and PREVIOUS_VERSION.fullmatch(previous) is None):
-        raise AutomatedReviewError("expected previous catalog version must be empty or an exact live version")
-    catalog, receipt, runtime = _load_inputs(args)
-    catalog = _catalog_approval_for_automated_review(catalog)
-    calendar_pins = _check_calendar_pin_shape(publisher, _read_json(args.calendar_approval_pins))
-    output_dir = args.output_dir
-    if output_dir.exists() or output_dir.is_symlink():
-        raise AutomatedReviewError("output directory must not already exist")
-    output_dir.parent.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix=".markethub-auto-review-", dir=output_dir.parent) as temp_name:
-        temp_dir = Path(temp_name)
-        catalog_path = temp_dir / "catalog-approval.json"
-        _write_json_exclusive(catalog_path, catalog)
-        catalog_pin = _sha256_file(catalog_path)
-        release_approval = _release_approval(publisher, args, catalog_pin, receipt, runtime)
-        release_path = temp_dir / "release-approval.json"
-        _write_json_exclusive(release_path, release_approval)
-        release_pin = _sha256_file(release_path)
-        namespace = argparse.Namespace(
-            target_trade_date=args.target_trade_date,
-            approval=catalog_path,
-            approval_sha256=catalog_pin,
-            evidence_root=args.evidence_root,
-            release_archive=args.release_archive,
-            release_receipt=args.release_receipt,
-            runtime_replay=args.runtime_replay,
-            release_approval=release_path,
-            release_approval_sha256=release_pin,
-            ordinary_facts_review=None,
-            review_dated_rehearsal=False,
-            stage_dated_rehearsal=False,
-            review_formal_dated_recovery=False,
-        )
-        lifecycle = publisher._load_reviewer(namespace)
-        release = lifecycle._review_release(
-            namespace,
-            target,
-            catalog_pin,
-            additional_members=publisher.RELEASE_MEMBERS,
-        )
-        review = lifecycle._report(
-            target, catalog_pin, catalog, args.evidence_root, require_originals=True,
-        )
-        if review.get("decision") != "evidence-verified":
-            blockers = review.get("blockers", [])
-            raise AutomatedReviewError("catalog evidence review failed: " + json.dumps(blockers, sort_keys=True))
-        calendar_reviews = publisher._read_calendar_reviews(
-            lifecycle,
-            args.calendar_evidence_root,
-            {"calendar_approval_sha256": calendar_pins},
-            release,
-        )
-        # Both venues must prove this session before we issue an approval. The
-        # publisher additionally checks freshness against the live database clock.
-        publisher._official_calendar_rows(calendar_reviews, target, target)
-
-        live_approval = {
-            "format": publisher.APPROVAL_FORMAT,
-            "target_trade_date": args.target_trade_date,
-            "mode": args.mode,
-            "expected_previous_catalog_version": previous,
-            "database_name": args.database_name,
-            "catalog_approval_sha256": catalog_pin,
-            "release_approval_sha256": release_pin,
-            "membership_sha256": review["membership_sha256"],
-            "calendar_approval_sha256": calendar_pins,
-            "independent_live_publication_review": True,
-        }
-        program_pin = _sha256_file(Path(__file__))
-        if release["publication_member_sha256"].get(publisher.AUTO_REVIEW_MEMBER) != program_pin:
-            raise AutomatedReviewError("automated reviewer differs from the candidate release archive")
-        report = _automated_review_payload(live_approval, program_pin)
-        live_approval["automated_review"] = report
-        live_approval["automated_review_sha256"] = _sha256_bytes(_canonical_bytes(report))
-        publisher._validate_automated_review(lifecycle, live_approval, release)
-        _write_json_exclusive(temp_dir / "live-approval.json", live_approval)
-        manifest = {
-            "format": "markethub-live-catalog-automated-review-manifest-v1",
-            "decision": "automated-review-approved",
-            "target_trade_date": args.target_trade_date,
-            "mode": args.mode,
-            "files": {
-                name: _sha256_file(temp_dir / name)
-                for name in ("catalog-approval.json", "release-approval.json", "live-approval.json")
-            },
-            "membership_sha256": review["membership_sha256"],
-            "row_count": len(review["membership"]),
-            "source_provenance": review["source_provenance"],
-            "production_write": False,
-        }
-        _write_json_exclusive(temp_dir / "manifest.json", manifest)
-        os.replace(temp_dir, output_dir)
-
-    return {**manifest, "output_directory": str(output_dir)}
+    """Reject unpinned legacy calls before reading evidence or creating files."""
+    raise AutomatedReviewError(
+        "The v2 approval API is retired. Use prepare_live.py with v3 evidence and pins."
+    )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target-trade-date", required=True)
-    parser.add_argument("--mode", choices=("rehearsal", "production"), required=True)
-    parser.add_argument("--database-name", required=True)
-    parser.add_argument("--expected-previous-catalog-version", required=True)
-    parser.add_argument("--catalog-approval-draft", type=Path, required=True)
-    parser.add_argument("--evidence-root", type=Path, required=True)
-    parser.add_argument("--calendar-evidence-root", type=Path, required=True)
-    parser.add_argument("--calendar-approval-pins", type=Path, required=True)
-    parser.add_argument("--release-archive", type=Path, required=True)
-    parser.add_argument("--release-receipt", type=Path, required=True)
-    parser.add_argument("--runtime-replay", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        result = review_and_generate(args)
-    except (
-        OSError,
-        ValueError,
-        ImportError,
-        tarfile.TarError,
-        json.JSONDecodeError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        IndexError,
-    ) as exc:
-        result = {
+    """Use the same isolated interpreter and validation path as prepare_live.py."""
+    import subprocess
+
+    entry = Path(__file__).resolve().with_name("prepare_live.py")
+    if not entry.is_file() or entry.is_symlink():
+        print(json.dumps({
             "decision": "no-go",
-            "blockers": [{"reason": str(exc)}],
+            "production_admission": False,
             "production_write": False,
-        }
-    print(json.dumps(result, ensure_ascii=True, sort_keys=True))
-    return 0 if result["decision"] == "automated-review-approved" else 20
+            "reason": "The v3 catalog preparation tool is unavailable.",
+        }))
+        return 20
+    return subprocess.run(
+        [sys.executable, "-IB", str(entry), *sys.argv[1:]], check=False
+    ).returncode
 
 
 if __name__ == "__main__":
