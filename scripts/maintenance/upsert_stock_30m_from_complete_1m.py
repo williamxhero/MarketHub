@@ -1,7 +1,7 @@
 """Materialize missing stock 30m days from complete real 1m facts only.
 
 This explicit derived maintenance path never replaces an existing 30m day.
-Every source code-day must have all 240 standard minutes and non-null amount.
+Every source code-day must have all 240 valid standard minutes.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from urllib.request import urlopen
 
 import psycopg
 
-from quotemux.stock_scope import dated_bar_stock_condition, stock_market_condition
+from quotemux.stock_scope import dated_bar_stock_condition, stock_market_condition, valid_stock_minute
 
 
 # Share the installed reader's canonical market/code predicate across every
@@ -148,11 +148,7 @@ def source_keys_and_integrity(connection: psycopg.Connection, trade_date: str, e
         cursor.execute(
             f"""
             select count(*),
-                   count(*) filter (where bars.amount is null),
-                   count(*) filter (where bars.bar_time <> date_trunc('minute', bars.bar_time) or not (
-                       bars.bar_time::time between time '09:31:00' and time '11:30:00'
-                       or bars.bar_time::time between time '13:01:00' and time '15:00:00'
-                   ))
+                   count(*) filter (where {valid_stock_minute("bars")} is not true)
             from fact.stock_bar_1m bars
             join {COMPLETE_SOURCE} complete
               on complete.market = bars.market
@@ -163,10 +159,10 @@ def source_keys_and_integrity(connection: psycopg.Connection, trade_date: str, e
             """,
             (trade_date, trade_date, trade_date),
         )
-        rows, null_amount, unexpected_time = cursor.fetchone()
-    if (rows, null_amount, unexpected_time) != (expected_codes * 240, 0, 0):
+        rows, invalid_minutes = cursor.fetchone()
+    if (rows, invalid_minutes) != (expected_codes * 240, 0):
         raise RuntimeError(
-            f"{trade_date}: source integrity failed rows={rows} null_amount={null_amount} unexpected_time={unexpected_time}"
+            f"{trade_date}: source integrity failed rows={rows} invalid_minutes={invalid_minutes}"
         )
     return keys
 
@@ -193,12 +189,15 @@ def materialize(
                     or len(set(staged_keys)) != expected_codes or set(staged_keys) != set(expected_keys)):
                 raise RuntimeError(f"{trade_date}: source keys changed during staging")
             cursor.execute("analyze complete_codes")
+            # Validate the actual aggregation snapshot. Retain every row in the
+            # count so an extra invalid bar cannot disappear behind a filter.
             cursor.execute(
-                """
+                f"""
                 create temporary table staged_30m on commit drop as
                 with source_rows as (
                     select bars.market, bars.code, bars.bar_time, bars.open,
                            bars.high, bars.low, bars.close, bars.volume, bars.amount,
+                           {valid_stock_minute("bars")} as valid_minute,
                            date_trunc('hour', bars.bar_time)
                              + floor(extract(minute from bars.bar_time) / 30) * interval '30 minutes' as bucket_time
                     from fact.stock_bar_1m bars
@@ -213,11 +212,7 @@ def materialize(
                        (array_agg(close order by bar_time desc))[1] as close,
                        sum(volume)::bigint as volume, sum(amount) as amount,
                        count(amount) as priced_minutes,
-                       count(distinct bar_time) filter (
-                           where bar_time = date_trunc('minute', bar_time)
-                             and (bar_time::time between time '09:31' and time '11:30'
-                               or bar_time::time between time '13:01' and time '15:00')
-                       ) as unique_minutes,
+                       count(distinct bar_time) filter (where valid_minute) as unique_minutes,
                        count(*) as source_rows
                 from source_rows
                 group by market, code, bucket_time

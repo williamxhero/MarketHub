@@ -1,7 +1,7 @@
 """Verify formal dated stock backfill originals and automated source checks."""
 
 import csv
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from gzip import GzipFile
 from hashlib import file_digest, sha256
@@ -44,6 +44,7 @@ SUPERMIND_SIZES = {SUPERMIND_INPUTS["quote"]: 572197, SUPERMIND_INPUTS["valuatio
 SUPERMIND_REPLAY_FIELDS = {"total_share", "float_share", "total_mv", "float_mv", "turnover_rate"}
 APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
+TARGET_SOURCE_CUTOFF = datetime(2026, 11, 19, 7, 30, tzinfo=UTC)
 # FtShare's 15:00 and 09:30 Beijing session markers for the approved target day.
 _FTSHARE_TIMES = {"tsmillis": 1795071600000, "tsmillisopen": 1795051800000}
 _FTSHARE_CODE = "tradecode"
@@ -130,7 +131,8 @@ _FINANCIAL_VALUE_FIELDS = {
             ("float_mv", ("notlimitedmarketcapa", "valuationcurrentmarketcap", "circmv", "floatmarketcap",
                           "circulatingmarketcap", "流通市值", "流通a股市值", "a股流通市值")),
             (None, ("主力流入净额", "主力资金流入净额", "主力净额", "主力资金净额", "activesellamount")),
-            ("dv_ratio", ("valuationdividendrate",)),
+            # The dated SuperMind field includes current-year proposals, even before ex-date.
+            (None, ("valuationdividendrate",)),
             ("dv_ttm", ("valuationdividendrate12months",)),
         )
         for name in names
@@ -398,6 +400,36 @@ def _read_approval(path: Path, pin: str) -> dict:
     return _json(data)
 
 
+_PUBLICATION_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:[.,](?P<fraction>[0-9]+))?)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
+)
+
+
+class LatePublicationError(ValueError):
+    """A well-formed source timestamp exceeds the research cutoff."""
+
+
+def _validate_source_publication_time(stage: str, published: object) -> datetime | None:
+    if published is None:
+        return None
+    match = _PUBLICATION_TIME.fullmatch(published) if isinstance(published, str) else None
+    if not match:
+        raise ValueError(f"source publication time needs an ISO timestamp: {stage}")
+    try:
+        parsed = datetime.fromisoformat(published)
+    except ValueError as exc:
+        raise ValueError(f"source publication time needs an ISO timestamp: {stage}") from exc
+    # fromisoformat truncates fractional seconds beyond six digits.
+    remainder = (match["fraction"] or "")[6:]
+    if parsed > TARGET_SOURCE_CUTOFF or (parsed == TARGET_SOURCE_CUTOFF and remainder.strip("0")):
+        raise LatePublicationError(
+            f"source publication time is after the 15:30 Beijing cutoff: {stage}"
+        )
+    return parsed
+
+
 def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -> dict[str, int]:
     expected = {"provider", "raw_sha256", "raw_objects", "original_index_sha256",
                 "effective_trade_date", "source_published_at",
@@ -418,10 +450,7 @@ def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -
         review["provider"] != SUPERMIND_PROVIDER or stage != "market_indicators" or published is None
     ):
         raise ValueError("supermind requires its exact market indicators provider and an explicit publication time")
-    if published is not None and (
-        not _text(published) or datetime.fromisoformat(published).utcoffset() is None
-    ):
-        raise ValueError(f"source publication time needs an explicit timezone: {stage}")
+    _validate_source_publication_time(stage, published)
     fields = review["fields"]
     units = STAGE_UNITS[stage]
     if not _has_fields(fields, set(units)):
@@ -578,6 +607,9 @@ def _require_financial_value_field(column: str, field: str) -> None:
             or (ftshare_field and (not share_units or _FTSHARE_CAPITAL_FIELDS[ftshare_field] != field))):
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
     financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
+    valuation_key = financial_key.translate(_SHARE_HEADING_SEPARATORS)
+    if valuation_key in {"valuationdividendrate", "valuationdividendrate12months"}:
+        financial_key = valuation_key
     if any(_DIVIDEND_TERMS.fullmatch(name.replace(".", "")) for name in (financial_key, share_key)):
         raise ValueError(f"dividend distribution terms cannot supply {field}: {column}")
     if _FINANCIAL_VALUE_FIELDS.get(financial_key, field) != field:
@@ -779,9 +811,70 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
     return spec, document, date_pointer
 
 
+_SINA_BUCKET = re.compile(r"r[0-3](?:in|out|(?:net|x?ratio)(?:3|5|10)?)?")
+_CLS_MAIN = {"mainfundin", "mainfundout", "mainfunddiff"}
+_CLS_SNAPSHOT_FIELDS = _CLS_MAIN | {
+    "superfunddiff", "largefunddiff", "mediumfunddiff", "littlefunddiff",
+    "mainfund3", "mainfund5", "mainfund10", "mainfund20", "yearupratio",
+    "yearupnum", "latestupdate", "yearavropenchange", "yearavrclosechange",
+}
+
+
+def _flow_heading(name: str) -> str:
+    key = _identity_key(unicodedata.normalize("NFKC", name))
+    return _FINANCIAL_UNIT_SUFFIX.sub("", key)
+
+
+def _check_cls_flow_cell(record: dict, names: set[str], column: str, role: str | None) -> None:
+    """CLS fundflow returns a current snapshot even for historical date requests."""
+    if not _CLS_MAIN <= names or "mintime" not in names:
+        return
+    dates = [value for name, value in record.items() if _flow_heading(name) == "date"]
+    if not dates or not all(_date_matches(value) for value in dates):
+        raise ValueError("CLS snapshot date is missing or differs from the target")
+    key = _flow_heading(column)
+    if key in {"date", "mintime"}:
+        raise ValueError("CLS snapshot date or time cannot supply a financial field")
+    if role is not None and key in _CLS_SNAPSHOT_FIELDS:
+        raise ValueError(f"CLS current snapshot cannot supply daily {role}: {column}")
+
+
+def _check_flow_cell(record: dict, column: str, role: str | None, shift: int) -> None:
+    """Check observed flow layouts without treating unrelated dates as sessions."""
+    names = {_flow_heading(name) for name in record}
+    _check_cls_flow_cell(record, names, column, role)
+    current = {"r0in", "r0out", "netamount"} <= names
+    minute = {"ticktime", "netamount"} <= names
+    dated = "opendate" in names and any(_SINA_BUCKET.fullmatch(n) and len(n) > 2 for n in names)
+    if not (current or minute or dated):
+        return
+    for name, value in record.items():
+        if _flow_heading(name) == "opendate" and not _date_matches(value):
+            raise ValueError("Sina flow record date differs from the target")
+    key = _flow_heading(column)
+    if key == "opendate":
+        raise ValueError("Sina flow date cannot supply a financial field")
+    if role is None:
+        return
+    # Bucket totals can include trades outside both directional amounts.
+    # Neither current snapshots nor intraday running sums establish daily values.
+    if key == "netamount" and dated and not (current or minute) and role == "net_inflow":
+        unit = _identity_key(unicodedata.normalize("NFKC", column))[len(key):].strip("()[]【】/")
+        if shift or unit not in {"", "元", "人民币元", "yuan", "cny", "rmb"}:
+            raise ValueError("Sina daily netamount requires unscaled yuan")
+        return
+    if _SINA_BUCKET.fullmatch(key) or key in {
+        "netamount", "inamount", "outamount", "ratioamount", "turnover", "trade", "volume",
+        "changeratio", "currcapital", "cntr0xratio", "catera", "catena", "ticktime",
+    }:
+        raise ValueError(f"Sina flow field cannot supply {role}: {column}")
+
+
 def _source_cell(
     reference: object, originals: dict, code: str, market: str, *,
     excluded_records: frozenset[str | None] = frozenset(),
+    value_role: str | None = None,
+    value_shift: int = 0,
 ) -> tuple[tuple, Decimal]:
     if (not _has_fields(reference, {"raw_sha256", "record", "field"})
             or not _digest(reference["raw_sha256"]) or not _text(reference["field"])):
@@ -800,6 +893,7 @@ def _source_cell(
         record = document[position]
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
+    _check_flow_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
     ftshare = _ftshare_declaration(spec)
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
@@ -1116,7 +1210,9 @@ def _verify_index_row(
         if exact_value_fields and (not isinstance(value, dict) or value.get("field") != field):
             raise ValueError(f"supermind supplemental value must use its exact original field: {field}")
         code, market = row["code"], row["market"]
-        anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
+        anchor, original = _source_cell(
+            value, originals, code, market, excluded_records=excluded_records, value_role=field, value_shift=shift,
+        )
         _require_financial_value_field(anchor[2], field)
         if _eastmoney_share_column(anchor[2])[0] == "free_share":
             if field != "free_share":
@@ -1148,9 +1244,12 @@ def _verify_index_row(
 
 def review_source_approval(
     approval_path: Path, approval_sha256: str, raw_directory: Path, input_sha256: str, days: dict,
+    *, for_write: bool = False,
 ) -> str:
-    """Return the roster digest after exact dated inputs and source originals pass review."""
+    """Review pinned sources. Historical read-only checks do not authorize a write."""
     review = _read_approval(approval_path, approval_sha256)
+    if for_write and (not isinstance(review, dict) or review.get("format") != APPROVAL_FORMAT):
+        raise ValueError("dated financial writes require an automated v3 source approval")
     if isinstance(review, dict) and review.get("format") == "markethub-stock-backfill-source-approval-v1":
         raise ValueError("formal stock backfill requires a v2 or v3 approval with original field indexes")
     automated = isinstance(review, dict) and review.get("format") == APPROVAL_FORMAT
@@ -1176,6 +1275,18 @@ def review_source_approval(
     objects: dict[str, int] = {}
     for stage, entry in days[APPROVED_DAY].items():
         stage_objects[stage] = _require_stage(stage, review["stages"][stage], entry, universe_pin)
+        if for_write and review["stages"][stage]["source_published_at"] is None:
+            raise ValueError(f"dated financial writes require an explicit source publication time: {stage}")
+        if for_write:
+            # Phields published the pinned shards at 11:10 UTC on Nov 19
+            # and the pinned calendar on Dec 11. A declared time cannot
+            # make these originals available by 07:30 UTC on Nov 19.
+            from backfill_phields import SIZES as phields_objects
+
+            if phields_objects.keys() & stage_objects[stage].keys():
+                raise LatePublicationError(
+                    f"the pinned Phields archive was published after the 15:30 Beijing cutoff: {stage}"
+                )
         for pin, size in stage_objects[stage].items():
             if objects.setdefault(pin, size) != size:
                 raise ValueError(f"inconsistent approved raw evidence size: {pin}")
