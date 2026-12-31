@@ -6,11 +6,23 @@
 
 自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。结构检查结果写入 `structural_decision`，可输出 `automated-evidence-verified`，并附成员清单、摘要和机器检查结果。总体验收会保留未完成的来源覆盖和定位条目，在 `admission_decision` 与 `admission_blockers` 中说明具体缺项。查看 `source_row_checks` 可按回执和分区定位未解析的引用。原件 JSON 数组使用从零开始的 `/L/0`、`/P/0`、`/D/0`、`/events/0`，转板对象使用 `/transfer`。程序对定位到的完整对象重算摘要。采集任务在候选生成前保存原始导出文件 <sha256>.raw，另存 <sha256>.inventory。清单的 format 为 markethub-dated-catalog-captures-v1，包含 scope、target_trade_date 和 captures（原件 SHA-256 到来源名的映射）。由采集作业通过 MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256 传递清单摘要。摘要只能证明与该批采集内容一致，来源可信度取决于采集端。禁止从候选反向生成清单。
 
-同日双市场快照可先运行下列命令自动生成索引、回执和清单。每份 markethub-dated-source-export-v1 原件包含 metadata（快照回执去掉 partitions 和 source_evidence_sha256）和完整 L、P、D 数组。事件导出使用 metadata 和 events，转板使用 transfer，涉及事件或转板的批次使用下方通用复核入口。空数组须由采集原件明确给出，L 不可为空。原件缺失、错源、漏行、日期不符或有未使用导出均不能通过。
+### Import a pinned acquisition batch
+
+Use the inventory digest supplied by the acquisition job in `MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256`. Never reconstruct it from a candidate. For two same-day snapshots, the default command writes indexes, receipts and the manifest into the evidence directory.
 
 ```text
 python migrations/stock_catalog_authority_v2/import_snapshots.py --target-trade-date YYYY-MM-DD --evidence-root EVIDENCE_DIRECTORY
 ```
+
+For an earlier snapshot, event segments or transfers, supply a new output directory under an existing parent. The historical import copies only pinned originals and the inventory into temporary storage. It creates the offline review directory only after the automated review passes. The command leaves the original files unchanged and refuses existing output paths.
+
+```text
+python migrations/stock_catalog_authority_v2/import_snapshots.py --target-trade-date YYYY-MM-DD --evidence-root EVIDENCE_DIRECTORY --history-output NEW_DIRECTORY
+```
+
+Each original uses `format=markethub-dated-source-export-v1`. Supply one baseline per market. Each baseline contains `metadata` and explicit `L`, `P` and `D` arrays, including empty arrays where applicable. The listed population must be nonempty. Snapshot metadata excludes `partitions` and `source_evidence_sha256`. Event exports contain `metadata` with the original count and a separate `events` array. Cover every interval through the target cutoff, including intervals with no changes. Transfer exports contain a single `transfer` object. Event and transfer sources omit the generated `source_evidence_sha256`.
+
+For independent replay, use the returned `evidence_manifest_sha256` to locate `<digest>.json` in the resulting evidence directory. Keep the same external inventory digest. Missing evidence, source mismatches, gaps, overlaps and unused exports prevent acceptance. Successful offline replay does not authorize publication.
 
 ```text
 python migrations/stock_catalog_authority_v2/lifecycle_review.py \
