@@ -818,6 +818,15 @@ _CLS_SNAPSHOT_FIELDS = _CLS_MAIN | {
     "mainfund3", "mainfund5", "mainfund10", "mainfund20", "yearupratio",
     "yearupnum", "latestupdate", "yearavropenchange", "yearavrclosechange",
 }
+_TENCENT_GROSS = {"mainin", "mainout", "retailin", "retailout"}
+_TENCENT_CURRENT = _TENCENT_GROSS | {
+    "maininrate", "mainoutrate", "retailinrate", "retailoutrate",
+    "superflow", "bigflow", "normalflow", "smallflow", "mcratio", "rank",
+}
+_TENCENT_MINUTE = {
+    "price", "mainnetinflow", "retailnetinflow", "supernetinflow", "bignetinflow",
+    "normalnetinflow", "smallnetinflow", "maininflow", "mainoutflow",
+}
 
 
 def _flow_heading(name: str) -> str:
@@ -839,10 +848,43 @@ def _check_cls_flow_cell(record: dict, names: set[str], column: str, role: str |
         raise ValueError(f"CLS current snapshot cannot supply daily {role}: {column}")
 
 
+def _check_tencent_flow_cell(record: dict, names: set[str], column: str, role: str | None) -> None:
+    """Tencent hsfundtab mixes current totals, main-only nets and intraday observations."""
+    names = {name.translate(_SHARE_HEADING_SEPARATORS) for name in names}
+    current = _TENCENT_GROSS <= names
+    history = {"mainnetin", "avgin"} <= names
+    minute = {"mainnetinflow", "retailnetinflow"} <= names and ("time" in names or "price" in names)
+    if not (current or minute or "mainnetin" in names or "fivedaymainnetin" in names):
+        return
+    if history and "date" not in names:
+        raise ValueError("Tencent flow history is missing its date")
+    if minute and "time" not in names:
+        raise ValueError("Tencent minute flow is missing its time")
+    for name, value in record.items():
+        heading = _flow_heading(name).translate(_SHARE_HEADING_SEPARATORS)
+        if heading == "date" and not _date_matches(value):
+            raise ValueError("Tencent flow date differs from the target")
+        if minute and heading == "time":
+            stamp = str(value)
+            if stamp[:8] != APPROVED_DAY or not re.fullmatch(r"(?:[01][0-9]|2[0-3])[0-5][0-9]", stamp[8:]):
+                raise ValueError("Tencent minute flow requires a valid target date and time")
+    key = _flow_heading(column).translate(_SHARE_HEADING_SEPARATORS)
+    if key in {"date", "time"}:
+        raise ValueError("Tencent flow date or time cannot supply a financial field")
+    if role is not None and (
+        key in {"mainnetin", "fivedaymainnetin"}
+        or (current and key in _TENCENT_CURRENT)
+        or (history and key in {"avgin", "price"})
+        or (minute and key in _TENCENT_MINUTE)
+    ):
+        raise ValueError(f"Tencent flow field cannot supply daily {role}: {column}")
+
+
 def _check_flow_cell(record: dict, column: str, role: str | None, shift: int) -> None:
     """Check observed flow layouts without treating unrelated dates as sessions."""
     names = {_flow_heading(name) for name in record}
     _check_cls_flow_cell(record, names, column, role)
+    _check_tencent_flow_cell(record, names, column, role)
     current = {"r0in", "r0out", "netamount"} <= names
     minute = {"ticktime", "netamount"} <= names
     dated = "opendate" in names and any(_SINA_BUCKET.fullmatch(n) and len(n) > 2 for n in names)
