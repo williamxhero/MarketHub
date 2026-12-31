@@ -3,7 +3,6 @@
 import argparse
 import io
 import json
-import os
 import sys
 import tarfile
 from pathlib import Path
@@ -14,7 +13,7 @@ if __name__ == "__main__" and sys.flags.isolated:
 
 import lifecycle_review as review
 import publish_live as live
-from import_snapshots import _save
+from import_snapshots import _promote_directory, _save
 
 
 class CatalogReviewError(review.EvidenceError):
@@ -147,8 +146,8 @@ def prepare(args):
                 raise review.EvidenceError(
                     f"{market} calendar does not establish an open target day"
                 )
-        output = args.output.resolve()
-        if output.exists():
+        output = args.output
+        if output.is_symlink() or output.exists():
             raise review.EvidenceError("output directory already exists")
         output.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(
@@ -157,11 +156,12 @@ def prepare(args):
             staging_path = Path(staging)
             _save(staging_path, release, ".json")
             _save(staging_path, approval, ".json")
-            if output.exists():
+            try:
+                _promote_directory(staging_path, output)
+            except FileExistsError as exc:
                 raise review.EvidenceError(
                     "output directory appeared during manifest preparation"
-                )
-            os.replace(staging_path, output)
+                ) from exc
     return {
         "decision": "manifests-verified",
         "mode": approval["mode"],
