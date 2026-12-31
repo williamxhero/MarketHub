@@ -939,7 +939,10 @@ def main() -> int:
         if writing and includes_approved_day(args.start_date, args.end_date) and (
             not exact_target or args.input_bundle is None or not has_approval
         ):
-            raise ValueError(f"{APPROVED_DAY} stock financial writes require a one-day bundle and independent source approval")
+            raise ValueError(
+                f"{APPROVED_DAY} stock financial writes require a one-day bundle "
+                "and automatic source review"
+            )
         if has_approval and (not exact_target or args.input_bundle is None):
             raise ValueError(f"stock financial source approval applies only to a pinned {APPROVED_DAY} one-day bundle")
         days = None

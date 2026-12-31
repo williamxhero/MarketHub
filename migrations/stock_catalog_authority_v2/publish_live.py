@@ -1,4 +1,4 @@
-"""Publish an independently approved current SHSE/SZSE catalog."""
+"""Publish an automatically reviewed current SHSE/SZSE catalog."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ DATED_SCHEMA = MIGRATION + "dated_rehearsal.sql"
 LIVE_SCHEMA = MIGRATION + "live_publication.sql"
 CALENDAR_SCHEMA = MIGRATION + "live_calendar_approval.sql"
 CALENDAR_MEMBER = "QuoteMux_Packages/packages/exchange_official/calendar.py"
+AUTO_REVIEW_MEMBER = MIGRATION + "auto_review_live_publication.py"
 CALENDAR_FORMAT = "quotemux-exchange-calendar-report-v1"
 CALENDAR_MODULE = "quotemux_packages.exchange_official.calendar"
 MARKETS = ("SHSE", "SZSE")
@@ -43,6 +44,7 @@ RELEASE_MEMBERS = frozenset(
         LIVE_SCHEMA,
         CALENDAR_SCHEMA,
         CALENDAR_MEMBER,
+        AUTO_REVIEW_MEMBER,
         *(SERVICES + name + ".py" for name in ("__init__", *MODULES)),
     }
 )
@@ -189,6 +191,8 @@ def _inspect(args, lifecycle):
             "membership_sha256",
             "calendar_approval_sha256",
             "independent_live_publication_review",
+            "automated_review",
+            "automated_review_sha256",
         },
         "live publication approval",
     )
@@ -222,7 +226,8 @@ def _inspect(args, lifecycle):
         args, target, catalog_pin, additional_members=RELEASE_MEMBERS
     )
     review = lifecycle._report(
-        target, catalog_pin, lifecycle._read_pinned(args.approval, catalog_pin), args.evidence_root
+        target, catalog_pin, lifecycle._read_pinned(args.approval, catalog_pin), args.evidence_root,
+        require_originals=True,
     )
     if review["decision"] != "evidence-verified":
         reasons = [blocker["reason"] for blocker in review["blockers"]]
@@ -232,7 +237,71 @@ def _inspect(args, lifecycle):
     if approval["membership_sha256"] != review["membership_sha256"]:
         raise LivePublicationError("live approval belongs to a different catalog membership")
     observed = lifecycle._source_observed_at(review, args.evidence_root)
-    return target, approval, live_pin, release, review, observed
+    calendar_reviews = _read_calendar_reviews(
+        lifecycle, args.calendar_evidence_root, approval, release
+    )
+    _validate_automated_review(lifecycle, approval, release)
+    return target, approval, live_pin, release, review, observed, calendar_reviews
+
+
+def _validate_automated_review(lifecycle, approval: dict, release: dict) -> None:
+    report = lifecycle._members(
+        approval["automated_review"],
+        {
+            "format",
+            "decision",
+            "reviewer",
+            "review_program_sha256",
+            "approval_payload_sha256",
+            "catalog_approval_sha256",
+            "release_approval_sha256",
+            "membership_sha256",
+            "target_trade_date",
+            "mode",
+            "database_name",
+            "expected_previous_catalog_version",
+            "calendar_approval_sha256",
+            "checks",
+        },
+        "automated live publication review",
+    )
+    checks = lifecycle._members(
+        report["checks"],
+        {
+            "catalog_evidence_verified",
+            "release_archive_verified",
+            "runtime_replay_bound",
+            "calendar_evidence_verified",
+        },
+        "automated review checks",
+    )
+    payload = {
+        key: value
+        for key, value in approval.items()
+        if key not in {"automated_review", "automated_review_sha256"}
+    }
+    expected_bindings = {
+        "catalog_approval_sha256": approval["catalog_approval_sha256"],
+        "release_approval_sha256": approval["release_approval_sha256"],
+        "membership_sha256": approval["membership_sha256"],
+        "target_trade_date": approval["target_trade_date"],
+        "mode": approval["mode"],
+        "database_name": approval["database_name"],
+        "expected_previous_catalog_version": approval["expected_previous_catalog_version"],
+        "calendar_approval_sha256": approval["calendar_approval_sha256"],
+    }
+    if (
+        report["format"] != "markethub-live-catalog-automated-review-v1"
+        or report["decision"] != "approved"
+        or report["reviewer"] != "MarketHub deterministic live catalog reviewer"
+        or report["review_program_sha256"]
+        != release["publication_member_sha256"].get(AUTO_REVIEW_MEMBER)
+        or report["approval_payload_sha256"] != lifecycle._canonical_sha256(payload)
+        or any(report.get(key) != value for key, value in expected_bindings.items())
+        or any(value is not True for value in checks.values())
+        or approval["automated_review_sha256"] != lifecycle._canonical_sha256(report)
+    ):
+        raise LivePublicationError("automated review receipt does not bind the verified publication")
 
 
 def _load_calendar_replayer(pin: str):
@@ -536,11 +605,8 @@ def _build_candidate(candidate_module, lifecycle, target, approval_pin, review, 
 
 
 def _publish(args, lifecycle):
-    target, approval, live_pin, release, review, observed = _inspect(args, lifecycle)
+    target, approval, live_pin, release, review, observed, calendar_reviews = _inspect(args, lifecycle)
     members = _read_release_members(release)
-    calendar_reviews = _read_calendar_reviews(
-        lifecycle, args.calendar_evidence_root, approval, release
-    )
     mode = approval["mode"]
     rehearsal = mode == "rehearsal"
     dsn_key = lifecycle.REHEARSAL_DSN_ENV if rehearsal else "MARKETHUB_CATALOG_V2_LIVE_DSN"

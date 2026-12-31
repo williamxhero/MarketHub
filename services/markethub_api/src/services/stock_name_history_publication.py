@@ -170,6 +170,43 @@ def build_stock_name_history_snapshot(
     )
 
 
+def verify_published_name_history(
+    connection: Any, catalog_version: str, catalog_row_count: int
+) -> None:
+    """Verify an admission retry against its frozen history, never today's ref rows."""
+    metadata = connection.execute(
+        "select content_sha256,row_count,distinct_code_count,catalog_row_count,"
+        "source_row_count,excluded_row_count,status "
+        "from only readmodel.stock_name_history_version where catalog_version=%s for share",
+        (catalog_version,),
+    ).fetchone()
+    if (
+        metadata is None
+        or metadata["status"] != "healthy"
+        or metadata["catalog_row_count"] != catalog_row_count
+        or metadata["source_row_count"] != metadata["row_count"] + metadata["excluded_row_count"]
+    ):
+        raise StockNameHistoryPublicationRejected("invalid published name history metadata")
+    rows = connection.execute(
+        "select h.market,h.code,h.name,h.start_date,h.end_date,h.ann_date,c.exchange "
+        "from only readmodel.stock_name_history_item h "
+        "left join only readmodel.stock_catalog_item c using (catalog_version,code) "
+        "where h.catalog_version=%s for share of h",
+        (catalog_version,),
+    ).fetchall()
+    if any(row["market"] != row["exchange"] for row in rows):
+        raise StockNameHistoryPublicationRejected("published name history venue mismatch")
+    snapshot = build_stock_name_history_snapshot(
+        catalog_version, rows, source_row_count=metadata["row_count"],
+        catalog_row_count=catalog_row_count,
+    )
+    if (
+        snapshot.content_sha256 != metadata["content_sha256"]
+        or snapshot.distinct_code_count != metadata["distinct_code_count"]
+    ):
+        raise StockNameHistoryPublicationRejected("published name history differs from its snapshot")
+
+
 def publish_stock_name_history_snapshot(
     connection: Any, catalog_version: str
 ) -> StockNameHistorySnapshot:

@@ -1,7 +1,7 @@
 ﻿from __future__ import annotations
 
 try:
-    from fastapi import FastAPI, HTTPException, Request
+    from fastapi import Depends, FastAPI, HTTPException, Request
     from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
     from fastapi.exceptions import RequestValidationError
     from fastapi.middleware.cors import CORSMiddleware
@@ -40,12 +40,13 @@ from routers.markets import router as markets_router
 from routers.news import router as news_router
 from routers.p0_fundamentals import router as p0_fundamentals_router
 from routers.rankings import router as rankings_router
-from routers.stocks import router as stocks_router
+from routers.stocks import api_stock_catalog, api_stock_name_history_batch, router as stocks_router
 from services import adj_factor_warmup, daily_window, live_bars, reader_packages
 from services.dataset_versions import VERSION_CONTRACT, current_dataset_publications, current_dataset_versions
 from services.versioned_object_cache import snapshot as object_cache_metrics
 from services.market_data_version import current_market_data_version
 from services.stock_catalog_publication import (
+    is_stock_catalog_projection,
     catalog_publication_readiness,
     catalog_unavailable,
     stock_catalog_read_version,
@@ -120,6 +121,38 @@ app.include_router(rankings_router)
 app.include_router(docs_router)
 app.include_router(admin_router)
 app.include_router(data_health_router)
+
+
+@app.get("/stock-identity/api/health", summary="股票身份刷新专用版本")
+def stock_identity_health() -> dict[str, str]:
+    """仅供单版本目录客户端使用。以 /stock-identity 为根路径读取目录和名称历史。"""
+    readiness = catalog_publication_readiness()
+    if not readiness.registry_active or readiness.current is None:
+        raise catalog_unavailable()
+    pin = stock_catalog_read_version(current_market_data_version())
+    if not is_stock_catalog_projection(pin):
+        raise catalog_unavailable()
+    return {"status": "ok", "data_version": pin, "stock_catalog_data_version": pin}
+
+
+async def _require_stock_identity_pin(data_version: str) -> None:
+    if not is_stock_catalog_projection(data_version):
+        raise HTTPException(status_code=409, detail={
+            "code": "CATALOG_PROJECTION_VERSION_REQUIRED",
+            "message": "请从 /stock-identity/api/health 重新读取版本并从第一页开始。",
+        })
+
+
+for _path, _handler in (
+    ("catalog", api_stock_catalog),
+    ("name-history", api_stock_name_history_batch),
+):
+    app.add_api_route(
+        f"/stock-identity/api/stocks/{_path}", _handler, methods=["GET"],
+        dependencies=[Depends(_require_stock_identity_pin)], tags=["股票身份刷新"],
+    )
+
+
 install_openapi_schema(app)
 
 
@@ -292,7 +325,7 @@ async def console_config() -> dict[str, str]:
 - `version`（`str`）：当前服务版本。
 - `updated_at`（`str`）：健康检查文案中的更新时间。
 - `data_version`（`str`）：由市场事实快照指纹实时生成；市场 reader 必须携带该值，事实变更后旧值失效。
-- `stock_catalog_data_version`（`str`）：目录注册表启用时返回，绑定当前沪深投影并用于目录查询和分页。
+- `stock_catalog_data_version`（`str`）：目录注册表启用时返回，绑定当前沪深投影，用于股票目录和名称历史的查询与分页。
 - `openapi_url`（`str`）：公开 OpenAPI JSON 的相对路径。
 - `docs_url`（`str`）：公开 Swagger UI 的相对路径。""",
 )

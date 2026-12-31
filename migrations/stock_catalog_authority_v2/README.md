@@ -2,7 +2,7 @@
 
 当前仅复核上海（`SHSE`）和深圳（`SZSE`）的普通 A 股。审批的 `markets` 必须且只能包含这两个市场，各自都须提供 `L/P/D` 三个分片。旧三市审批和回执保留归档。用于新任务时，须按沪深范围重新核验原始证据、生成名册并取得独立审批，不能直接裁剪旧审批复用。
 
-使用由独立验收人从其他渠道交付的审批文件 SHA-256。验收人需先确认原始来源、证券所属市场和 A 股普通股票口径、正式暂停上市的覆盖范围，以及归一化结果对应的截止时点。须从权威来源核实正式暂停上市的空分片。行情停牌和交易笔数用于行情覆盖校验。验收人在审批文件中固定审核过的文件摘要，并逐项确认这些检查。入口无需数据库权限或源站凭据。
+当前目录使用下文自动复核器生成的审批文件 SHA-256，无需人工签字。复核范围包括原始来源、证券所属市场和 A 股普通股票口径、正式暂停上市的覆盖范围，以及归一化结果对应的截止时点。须从权威来源核实正式暂停上市的空分片。行情停牌和交易笔数用于行情覆盖校验。自动复核器在审批文件中固定所核对的文件摘要。回执及事件时间使用 UTC，后缀为 `Z` 或 `+00:00`，秒的小数部分超过六位时仅允许多余位全为零。入口无需数据库权限或源站凭据。
 
 ```text
 python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-date YYYY-MM-DD --approval APPROVAL.json --approval-sha256 APPROVED_DIGEST --evidence-root EVIDENCE_DIRECTORY
@@ -31,9 +31,9 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 沪深两市完整覆盖目标日且核对通过时返回 0，输出规范化名册和摘要。缺 P 分片、缺批准、截止点不符、事件时间覆盖中断、跨市场身份冲突或文件摘要不符时返回 20。离线结果的 `production_admission` 为 `false`，正式发布另行执行准入审批。
 
-### 2026-11-19 原件与归一明细
+### 目录发布及 2026-11-19 定日复核的原件与归一明细
 
-2026-11-19 的目录审批须为沪深快照、每段补齐事件及涉及的转板保留原件索引。审批继续固定归一化回执及其 `source_evidence_sha256`，后者指向同目录的 `<sha256>.evidence` 索引。每份索引使用以下字段。
+自动复核器和发布入口对演练、生产的每个目标日执行相同的原件检查。2026-11-19 定日复核同样适用。须为沪深快照、每段补齐事件及涉及的转板保留原件索引。审批继续固定归一化回执及其 `source_evidence_sha256`，后者指向同目录的 `<sha256>.evidence` 索引。每份索引使用以下字段。
 
 | 字段 | 核验内容 |
 | --- | --- |
@@ -42,13 +42,13 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 | `originals` | 原件摘要到其正整数字节数的映射。每份原件在同目录以 `<sha256>.raw` 保存，按实际读取的字节核对。 |
 | `bindings` | 快照按 `L`、`P`、`D` 分列。事件段使用 `events`，转板使用 `transfer`。每项的 `coverage` 列出证实完整性或显式空集的原件摘要，`rows` 按归一回执顺序逐行列出 `row_sha256` 和 `refs`。每条 `refs` 含原件 `sha256` 及可复查的 `locator`，例如页码和行号。转板的单行是去掉来源摘要后的整份转板回执。 |
 
-规范 JSON 使用 ASCII 转义、排序对象键和紧凑分隔符 `(",", ":")`，保留数组顺序。独立审查需根据原件确认来源口径及各日期截止点的有效性。现行沪深目录的分页抓取清单和单页应答仅可作对照。零行的 P 和事件段仍须有原件支持覆盖结论。
+规范 JSON 使用 ASCII 转义、排序对象键和紧凑分隔符 `(",", ":")`，保留数组顺序。程序逐行检查摘要与原件引用。索引一致性不能单独证明原件内容、来源口径及各日期截止点的有效性。现行沪深目录的分页抓取清单和单页应答仅可作对照。零行的 P 和事件段仍须有原件支持覆盖结论。
 
 复核结果的 `source_provenance` 记录已核验的归一回执、原件索引和汇总摘要。原生定日预检输出同一份 `catalog_source_provenance_sha256`。正式恢复还验证已审核的生命周期复核器字节，并把该证明摘要与实际写入的行情和目录复核绑定。正式日线发布与金融资格从该绑定读回。
 
 ### 绑定候选发布归档
 
-从候选归档按原路径提取目录复核入口和 `MarketHub/scripts/local/verify_release_archive.py`。运行目录复核，在原有命令中同时添加以下五个参数。分别从独立验收人处取得目录审批和发布审批的 SHA-256。
+从候选归档按原路径提取目录复核入口和 `MarketHub/scripts/local/verify_release_archive.py`。运行目录复核，在原有命令中同时添加以下五个参数。从自动复核输出的 `manifest.json` 读取目录审批和发布审批的 SHA-256。
 
 ```text
 --release-archive MARKET_HUB.tgz --release-receipt native-release.json \
@@ -132,7 +132,24 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py --target-trade-
 
 从已经复核的发行包提取 `MarketHub`，用该发行的 Python 环境执行 `publish_live.py`。目录审批须覆盖沪深两市最新已完成的交易日。入口按目标数据库时钟及北京时间 15:30 确定核验截止日。在锁定 `ref.trade_calendar` 后，逐日比对两份官方日历与数据库的开休市状态，从共同最新交易日核对至截止日。事务结束前重验。发布审批沿用归档、三仓提交及已安装来源回放的绑定，并额外固定 `publish_live.py`、`live_publication.sql`、`live_calendar_approval.sql`、`dated_rehearsal.sql`、`QuoteMux_Packages/packages/exchange_official/calendar.py` 与 `services/markethub_api/src/services/` 内的 `__init__.py`、`stock_catalog_candidate.py`、`stock_catalog_publication.py`、`stock_name_history_publication.py` 和 `market_data_version.py`。日历直接从与归档字节相符的已安装模块重放。
 
-另由独立验收方交付 `markethub-live-stock-catalog-approval-v2` 及单独存放的 SHA-256。审批固定 `target_trade_date`、`database_name`、`expected_previous_catalog_version`、`catalog_approval_sha256`、`release_approval_sha256`、`membership_sha256` 和 `mode`，并明确 `independent_live_publication_review=true`。`calendar_approval_sha256` 的键为 `SHSE` 和 `SZSE`，每项是对应市场不同年份的官方日历审批摘要列表。每份日历保留独立年度公告、补充或变更公告的原文，且须审核到该年份所需的最后一日。跨年休市连续时，两个年份的证明都需提供。`--calendar-evidence-root` 指向按摘要保存这些审批与原件的目录。历史 v1 回执继续保留，新的写入要求 v2 审批。首次发布时 `expected_previous_catalog_version` 填空字符串，已有目录时填切换前的完整版本。演练用 `mode=rehearsal`，连接配置由 `MARKETHUB_CATALOG_V2_REHEARSAL_DSN` 提供，库名须以 `_rehearsal` 结尾。
+用 `auto_review_live_publication.py` 自动复核目录审批草稿、原始证据、发布归档、安装回放和两市官方日历。所有检查通过后，程序在一个新目录中原子生成 catalog、release 与 live approval，以及带完整输入摘要的自动复核回执。任一检查失败时不生成审批输出。`independent_live_publication_review=true` 和 `independent_release_review=true` 为现有 v2 存储合同字段，由自动复核器在全部检查通过后写入，不要求人工评审签字。自动复核器本身列入发布归档并由发布入口核对 SHA-256。
+
+自动复核将 `exchange_official/quotemux_package.json` 与模块源码一并绑定到发布归档，并逐市检查官方日历已复核至目标日且该日开市。发布时仍按数据库时钟检查目标日是否为最近一个已完成的交易日。
+
+示例运行：
+
+```sh
+python -IB migrations/stock_catalog_authority_v2/auto_review_live_publication.py \
+    --target-trade-date YYYY-MM-DD --mode rehearsal \
+    --database-name example_rehearsal --expected-previous-catalog-version '' \
+    --catalog-approval-draft CATALOG_DRAFT.json --evidence-root EVIDENCE_DIRECTORY \
+    --calendar-evidence-root CALENDAR_EVIDENCE_DIRECTORY \
+    --calendar-approval-pins CALENDAR_PINS.json --release-archive RELEASE.tgz \
+    --release-receipt NATIVE_RELEASE.json --runtime-replay SOURCE_REPLAY.json \
+    --output-dir AUTO_REVIEW_OUTPUT
+```
+
+`manifest.json` 返回三个审批文件的 SHA-256。`publish_live.py` 再次核验其来源、归档、回放和日历输入，并在数据库事务中检查当前前版本与最新交易日。复核器本身不访问数据库，也不写入生产。演练使用 `MARKETHUB_CATALOG_V2_REHEARSAL_DSN`，数据库名须以 `_rehearsal` 结尾。正式模式会由发布入口使用 `MARKETHUB_CATALOG_V2_LIVE_DSN`，并执行相同的事务内检查。
 
 ```sh
 python -IB migrations/stock_catalog_authority_v2/publish_live.py \
@@ -147,4 +164,4 @@ python -IB migrations/stock_catalog_authority_v2/publish_live.py \
 
 成功回执给出 `mhc-live-v2-…` 版本、`data_version`、两市日历审批摘要和 `calendar_checked_through`。目录明细、名称历史快照、审批记录、公共版本映射及当前指针同一事务生效。安装后的数据库约束只让已准入的实时 V2 或既有 V1 成为公共目录。使用 `/api/stocks/catalog` 和返回的 `data_version` 固定分页，默认包含 `L/P`，可显式查询 `D`。当前版本再次收到同一审批时读回原验收结果。演练回执记录 `production_admission=false`。
 
-正式切换须另有 `mode=production` 的独立审批和实际部署许可。在获准的服务器本机用 `MARKETHUB_CATALOG_V2_LIVE_DSN` 提供批准库的连接配置，并显式传入 `--apply-production`。连接仅接受本机套接字或数字回环地址，校验会话中的库名。定日复演版和演练审批不可用于正式切换。
+正式切换须另有 `mode=production` 的自动复核结果和实际部署许可。在获准的服务器本机用 `MARKETHUB_CATALOG_V2_LIVE_DSN` 提供批准库的连接配置，并显式传入 `--apply-production`。连接仅接受本机套接字或数字回环地址，校验会话中的库名。定日复演版和演练审批不可用于正式切换。

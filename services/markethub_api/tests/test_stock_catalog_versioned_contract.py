@@ -106,7 +106,7 @@ class _UnhealthySnapshotVersionConnection:
         return False
 
     def execute(self, sql: str, _params: object) -> _Result:
-        if "join readmodel.stock_catalog_version" in sql:
+        if "join only readmodel.stock_catalog_version" in sql and "version.status='healthy'" in sql:
             return _Result(None)
         return _Result(
             {
@@ -413,9 +413,14 @@ def test_concurrent_pages_stay_with_their_pinned_immutable_snapshot(
         ],
     )
 
+    with pytest.raises(HTTPException) as error:
+        stocks.get_catalog("", "", "", "", True, 1, 1, "mhf-v1-old")
+    assert error.value.status_code == 409
+    assert error.value.detail["code"] == "CATALOG_PROJECTION_VERSION_REQUIRED"
+
     with ThreadPoolExecutor(max_workers=3) as pool:
         old_page_one = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 0, "mhf-v1-old")
-        old_page_two = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 1, "mhf-v1-old")
+        old_page_two = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 1, stocks.stock_catalog_read_version("mhf-v1-old"))
         new_page_one = pool.submit(stocks.get_catalog, "", "", "", "", True, 1, 0, "mhf-v1-new")
 
     assert old_page_one.result()[0].name == "mhc-v1-old-page-0"

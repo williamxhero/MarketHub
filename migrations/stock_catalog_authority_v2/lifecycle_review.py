@@ -150,13 +150,18 @@ def _day(value: object, context: str) -> date:
 
 def _utc(value: object, context: str) -> datetime:
     text = _text(value, context)
+    # fromisoformat silently truncates sub-microsecond digits and can
+    # normalize fractional zero-hour offsets to UTC. Preserve exact cutoffs.
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,6}0*)?(?:Z|\+00:00)",
+        text,
+    ):
+        raise EvidenceError(f"{context} must be an ISO UTC timestamp")
     try:
-        instant = datetime.fromisoformat(text)
+        return datetime.fromisoformat(text)
     except ValueError as exc:
         raise EvidenceError(f"{context} must be an ISO UTC timestamp") from exc
-    if instant.utcoffset() != timedelta(0) or "T" not in text:
-        raise EvidenceError(f"{context} must be an ISO UTC timestamp")
-    return instant
 
 
 def _cutoff(day: date) -> datetime:
@@ -239,6 +244,8 @@ def _reject_live_original(payload: bytes, pin: str) -> None:
     def check_markers(pairs: list[tuple[str, object]]) -> None:
         for key, value in pairs:
             if ((key == "format_version" and value == "exchange-official-stock-authority-capture-v1")
+                    or (key == "historical_coverage_verified" and value is False)
+                    or (key == "format" and value == "qr791-listing-suspension-observation-v1")
                     or (key == "observation_kind" and value == "bounded_paged_observation_not_atomic_source_snapshot")):
                 raise EvidenceError(f"live directory manifest cannot serve as dated source original: {pin}")
         fields = dict(pairs)
@@ -601,7 +608,9 @@ def _verify_transfers(
     return audit
 
 
-def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
+def _report(
+    target: date, pin: str, approved: object, directory: Path, *, require_originals: bool = False,
+) -> dict:
     approval = _members(approved, {
         "format", "scope", "target_trade_date", "cutoff", "review", "markets", "transfers_sha256",
     }, "approval")
@@ -621,7 +630,7 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     market_reports = {}
     blockers = []
     output = []
-    source_indexes = {} if target == FORMAL_DATED_RECOVERY_DAY else None
+    source_indexes = {} if require_originals or target == FORMAL_DATED_RECOVERY_DAY else None
     for market in MARKETS:
         if market not in markets:
             blockers.append({"market": market, "reason": "independently approved evidence is missing"})

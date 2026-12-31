@@ -22,6 +22,7 @@ from services.stock_name_history_publication import (
 )
 from services.stock_name_history_publication import (
     publish_stock_name_history_snapshot,
+    verify_published_name_history,
 )
 
 RETAIN_HEALTHY_VERSION_FOR_HOURS = 24
@@ -34,6 +35,14 @@ CATALOG_PROJECTION_SUFFIX = ":shsz-v1"
 def stock_catalog_read_version(market_version: str) -> str:
     """Give the public catalog projection an identity separate from stored bytes."""
     return market_version + CATALOG_PROJECTION_SUFFIX if market_version else ""
+
+
+def is_stock_catalog_projection(version: str) -> bool:
+    return version.endswith(CATALOG_PROJECTION_SUFFIX) and bool(
+        _DATA_VERSION.fullmatch(version.removesuffix(CATALOG_PROJECTION_SUFFIX))
+    )
+
+
 _LIVE_CATALOG_PROVIDER = "exchange_catalog_live_v2"
 LIVE_CALENDAR_APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v2"
 
@@ -666,6 +675,7 @@ def publish_live_stock_catalog_candidate(
                 "the original live admission has no healthy data version"
             )
         _verify_catalog_items(connection, candidate)
+        verify_published_name_history(connection, candidate.version, len(candidate.items))
         return CatalogPublicationResult(
             candidate.version,
             expected_previous_catalog_version,

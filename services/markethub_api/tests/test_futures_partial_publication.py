@@ -313,7 +313,7 @@ def test_privileged_wrapper_probes_publisher_and_reader_without_writing(monkeypa
         def __enter__(self): return self
         def __exit__(self, *_args: object): return None
         def execute(self, query: str): executed.append(query)
-        def fetchone(self): return (self.user, True, self.user.endswith("publisher"), False, False, False)
+        def fetchone(self): return (self.user, True, self.user.endswith("publisher"), False, False, False, self.user == "quotemux_public_reader")
 
     class Connection:
         def __init__(self, user: str) -> None: self.user = user

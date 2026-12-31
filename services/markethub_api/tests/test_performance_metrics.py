@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import count
+from types import SimpleNamespace
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -64,7 +66,9 @@ def test_metrics_normalize_routes_and_append_server_timing() -> None:
     assert "sql;dur=1.250" in first.headers["Server-Timing"]
 
 
-def test_metrics_count_error_and_stream_completion() -> None:
+def test_metrics_count_error_and_stream_completion(monkeypatch) -> None:
+    clock = count(step=0.001)
+    monkeypatch.setattr("services.performance_metrics.time", SimpleNamespace(monotonic=clock.__next__))
     app, metrics = _build_app()
     client = TestClient(app)
 
