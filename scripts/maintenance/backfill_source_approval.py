@@ -812,24 +812,46 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
 
 
 _SINA_BUCKET = re.compile(r"r[0-3](?:in|out|(?:net|x?ratio)(?:3|5|10)?)?")
+_CLS_MAIN = {"mainfundin", "mainfundout", "mainfunddiff"}
+_CLS_SNAPSHOT_FIELDS = _CLS_MAIN | {
+    "superfunddiff", "largefunddiff", "mediumfunddiff", "littlefunddiff",
+    "mainfund3", "mainfund5", "mainfund10", "mainfund20", "yearupratio",
+    "yearupnum", "latestupdate", "yearavropenchange", "yearavrclosechange",
+}
 
 
-def _check_sina_flow_cell(record: dict, column: str, role: str | None, shift: int) -> None:
-    """Check observed MoneyFlow layouts without treating unrelated open dates as sessions."""
-    def heading(name: str) -> str:
-        key = _identity_key(unicodedata.normalize("NFKC", name))
-        return _FINANCIAL_UNIT_SUFFIX.sub("", key)
+def _flow_heading(name: str) -> str:
+    key = _identity_key(unicodedata.normalize("NFKC", name))
+    return _FINANCIAL_UNIT_SUFFIX.sub("", key)
 
-    names = {heading(name) for name in record}
+
+def _check_cls_flow_cell(record: dict, names: set[str], column: str, role: str | None) -> None:
+    """CLS fundflow returns a current snapshot even for historical date requests."""
+    if not _CLS_MAIN <= names or "mintime" not in names:
+        return
+    dates = [value for name, value in record.items() if _flow_heading(name) == "date"]
+    if not dates or not all(_date_matches(value) for value in dates):
+        raise ValueError("CLS snapshot date is missing or differs from the target")
+    key = _flow_heading(column)
+    if key in {"date", "mintime"}:
+        raise ValueError("CLS snapshot date or time cannot supply a financial field")
+    if role is not None and key in _CLS_SNAPSHOT_FIELDS:
+        raise ValueError(f"CLS current snapshot cannot supply daily {role}: {column}")
+
+
+def _check_flow_cell(record: dict, column: str, role: str | None, shift: int) -> None:
+    """Check observed flow layouts without treating unrelated dates as sessions."""
+    names = {_flow_heading(name) for name in record}
+    _check_cls_flow_cell(record, names, column, role)
     current = {"r0in", "r0out", "netamount"} <= names
     minute = {"ticktime", "netamount"} <= names
     dated = "opendate" in names and any(_SINA_BUCKET.fullmatch(n) and len(n) > 2 for n in names)
     if not (current or minute or dated):
         return
     for name, value in record.items():
-        if heading(name) == "opendate" and not _date_matches(value):
+        if _flow_heading(name) == "opendate" and not _date_matches(value):
             raise ValueError("Sina flow record date differs from the target")
-    key = heading(column)
+    key = _flow_heading(column)
     if key == "opendate":
         raise ValueError("Sina flow date cannot supply a financial field")
     if role is None:
@@ -871,7 +893,7 @@ def _source_cell(
         record = document[position]
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
-    _check_sina_flow_cell(record, field, value_role, value_shift)
+    _check_flow_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
     ftshare = _ftshare_declaration(spec)
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
