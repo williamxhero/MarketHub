@@ -150,13 +150,18 @@ def _day(value: object, context: str) -> date:
 
 def _utc(value: object, context: str) -> datetime:
     text = _text(value, context)
+    # fromisoformat truncates sub-microsecond digits and can silently treat
+    # fractional offsets under one second as UTC. Check precision first.
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,6}0*)?(?:Z|\+00:00)",
+        text,
+    ):
+        raise EvidenceError(f"{context} must be an ISO UTC timestamp")
     try:
-        instant = datetime.fromisoformat(text)
+        return datetime.fromisoformat(text)
     except ValueError as exc:
         raise EvidenceError(f"{context} must be an ISO UTC timestamp") from exc
-    if instant.utcoffset() != timedelta(0) or "T" not in text:
-        raise EvidenceError(f"{context} must be an ISO UTC timestamp")
-    return instant
 
 
 def _cutoff(day: date) -> datetime:
