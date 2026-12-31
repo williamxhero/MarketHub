@@ -922,9 +922,13 @@ _VALUATION_ROLES = {
 }
 
 
-def _valuation_heading(column: str) -> str:
+_CAPITAL_AGGREGATES = frozenset({"freeshares", "unlimitedshares"})
+_EASTMONEY_HEADINGS = (*_VALUATION_ROLES, "listedashares", *_CAPITAL_AGGREGATES)
+
+
+def _eastmoney_heading(column: str) -> str:
     key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
-    for name in _VALUATION_ROLES:
+    for name in _EASTMONEY_HEADINGS:
         if key.startswith(name):
             unit = key[len(name):]
             if unit and (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
@@ -934,14 +938,17 @@ def _valuation_heading(column: str) -> str:
     return key
 
 
-def _check_valuation_cell(record: dict, column: str, role: str | None, shift: int) -> None:
-    """RPT_VALUEANALYSIS_DET publishes individual shares and CNY, not ten-thousand units."""
+def _check_eastmoney_cell(record: dict, column: str, role: str | None, shift: int) -> None:
     if role is None:
         return
-    names = {_valuation_heading(name) for name in record}
+    names = {_eastmoney_heading(name) for name in record}
+    key = _eastmoney_heading(column)
+    # PageAjax capital history reports listed A shares separately from aggregate counts.
+    if "listedashares" in names and key in _CAPITAL_AGGREGATES:
+        raise ValueError(f"Eastmoney capital aggregate cannot supply {role}: {column}")
+    # RPT_VALUEANALYSIS_DET publishes individual shares and CNY.
     if not {"freesharesa", "notlimitedmarketcapa"} <= names:
         return
-    key = _valuation_heading(column)
     if _VALUATION_ROLES.get(key) != role:
         raise ValueError(f"Eastmoney valuation column cannot supply {role}: {column}")
     raw = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
@@ -977,7 +984,7 @@ def _source_cell(
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
     _check_flow_cell(record, field, value_role, value_shift)
-    _check_valuation_cell(record, field, value_role, value_shift)
+    _check_eastmoney_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
     ftshare = _ftshare_declaration(spec)
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
