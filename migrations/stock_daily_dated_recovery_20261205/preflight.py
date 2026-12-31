@@ -57,6 +57,8 @@ MAX_BYTES = 40 * 1024 * 1024
 # TDX change and percentage change are rounded to four decimal places.
 QUOTE_UNIT = Fraction("0.0001")
 HALF_QUOTE_UNIT = QUOTE_UNIT / 2
+# Archived TDX consideration can be rounded to the nearest whole yuan.
+HALF_YUAN = Fraction(1, 2)
 
 
 class ScopeError(ValueError):
@@ -296,6 +298,13 @@ def check_quote_values(daily: dict, bands: dict) -> None:
                 and all(real_value(row[col]) for col in ("change", "pct_chg"))
                 and row["low"] <= min(row["open"], row["close"])
                 and max(row["open"], row["close"]) <= row["high"], f"invalid daily values: {key}")
+        # Bound consideration in CNY using shares. Never infer a scale or
+        # reconstruct odd lots from a truncated volume.
+        shares = int(row["volume"])
+        amount = Fraction(str(row["amount"]))
+        require(Fraction(str(row["low"])) * shares - HALF_YUAN <= amount
+                <= Fraction(str(row["high"])) * shares + HALF_YUAN,
+                f"daily volume and amount disagree with price range: {key}")
         change, pct_chg = Fraction(str(row["change"])), Fraction(str(row["pct_chg"]))
         require(change % QUOTE_UNIT == 0 and pct_chg % QUOTE_UNIT == 0,
                 f"daily change or percentage exceeds four decimal places: {key}")
