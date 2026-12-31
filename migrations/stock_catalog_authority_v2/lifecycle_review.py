@@ -752,7 +752,8 @@ def _capture_inventory(directory: Path, target: date) -> dict:
         raise EvidenceError("invalid acquisition inventory")
     for raw_pin, source in captures.items():
         _digest(raw_pin, "acquisition original")
-        _text(source, "acquisition source")
+        if _text(source, "acquisition source").casefold() == "fixture":
+            raise EvidenceError("test fixture cannot supply acquisition evidence")
     return captures
 
 

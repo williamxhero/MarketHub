@@ -122,9 +122,7 @@ def import_history(inputs, target, output):
                 stream.write(payload)
 
         copy_original(inventory, ".inventory")
-        for pin, source in review._capture_inventory(root, target).items():
-            if source.strip().casefold() == "fixture":
-                raise review.EvidenceError("test fixture cannot supply historical acquisition evidence")
+        for pin in review._capture_inventory(root, target):
             copy_original(pin, ".raw")
         report = build(root, target, history=True)
         if report["decision"] == "evidence-verified":
