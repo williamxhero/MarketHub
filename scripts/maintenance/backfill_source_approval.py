@@ -811,9 +811,48 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
     return spec, document, date_pointer
 
 
+_SINA_BUCKET = re.compile(r"r[0-3](?:in|out|(?:net|x?ratio)(?:3|5|10)?)?")
+
+
+def _check_sina_flow_cell(record: dict, column: str, role: str | None, shift: int) -> None:
+    """Check observed MoneyFlow layouts without treating unrelated open dates as sessions."""
+    def heading(name: str) -> str:
+        key = _identity_key(unicodedata.normalize("NFKC", name))
+        return _FINANCIAL_UNIT_SUFFIX.sub("", key)
+
+    names = {heading(name) for name in record}
+    current = {"r0in", "r0out", "netamount"} <= names
+    minute = {"ticktime", "netamount"} <= names
+    dated = "opendate" in names and any(_SINA_BUCKET.fullmatch(n) and len(n) > 2 for n in names)
+    if not (current or minute or dated):
+        return
+    for name, value in record.items():
+        if heading(name) == "opendate" and not _date_matches(value):
+            raise ValueError("Sina flow record date differs from the target")
+    key = heading(column)
+    if key == "opendate":
+        raise ValueError("Sina flow date cannot supply a financial field")
+    if role is None:
+        return
+    # Bucket totals can include trades outside both directional amounts.
+    # Neither current snapshots nor intraday running sums establish daily values.
+    if key == "netamount" and dated and not (current or minute) and role == "net_inflow":
+        unit = _identity_key(unicodedata.normalize("NFKC", column))[len(key):].strip("()[]【】/")
+        if shift or unit not in {"", "元", "人民币元", "yuan", "cny", "rmb"}:
+            raise ValueError("Sina daily netamount requires unscaled yuan")
+        return
+    if _SINA_BUCKET.fullmatch(key) or key in {
+        "netamount", "inamount", "outamount", "ratioamount", "turnover", "trade", "volume",
+        "changeratio", "currcapital", "cntr0xratio", "catera", "catena", "ticktime",
+    }:
+        raise ValueError(f"Sina flow field cannot supply {role}: {column}")
+
+
 def _source_cell(
     reference: object, originals: dict, code: str, market: str, *,
     excluded_records: frozenset[str | None] = frozenset(),
+    value_role: str | None = None,
+    value_shift: int = 0,
 ) -> tuple[tuple, Decimal]:
     if (not _has_fields(reference, {"raw_sha256", "record", "field"})
             or not _digest(reference["raw_sha256"]) or not _text(reference["field"])):
@@ -832,6 +871,7 @@ def _source_cell(
         record = document[position]
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
+    _check_sina_flow_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
     ftshare = _ftshare_declaration(spec)
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
@@ -1148,7 +1188,9 @@ def _verify_index_row(
         if exact_value_fields and (not isinstance(value, dict) or value.get("field") != field):
             raise ValueError(f"supermind supplemental value must use its exact original field: {field}")
         code, market = row["code"], row["market"]
-        anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
+        anchor, original = _source_cell(
+            value, originals, code, market, excluded_records=excluded_records, value_role=field, value_shift=shift,
+        )
         _require_financial_value_field(anchor[2], field)
         if _eastmoney_share_column(anchor[2])[0] == "free_share":
             if field != "free_share":
