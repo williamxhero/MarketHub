@@ -133,6 +133,8 @@ _FINANCIAL_VALUE_FIELDS = {
             (None, ("主力流入净额", "主力资金流入净额", "主力净额", "主力资金净额", "activesellamount")),
             # The dated SuperMind field includes current-year proposals, even before ex-date.
             (None, ("valuationdividendrate",)),
+            # iWencai uses fiscal-year payments and a year-end price for this yield.
+            (None, ("股息率(股票获利率)", "股息率[股票获利率]", "股息率【股票获利率】")),
             ("dv_ttm", ("valuationdividendrate12months",)),
         )
         for name in names
