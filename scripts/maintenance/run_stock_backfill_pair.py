@@ -773,6 +773,8 @@ def _check_input(
     if approved_roster is not None:
         result["source_approval_sha256"] = identity["source_approval_sha256"]
         result["approved_stock_universe_sha256"] = approved_roster
+        result["source_review_scope"] = "read_only"
+        result["production_admission"] = False
     print(json.dumps(result, sort_keys=True))
     return 0 if valid else 1
 
@@ -963,6 +965,7 @@ def main() -> int:
                     raise ValueError("stock backfill source evidence must be distinct from the lock, receipt and worker state")
                 approved_roster = review_source_approval(
                     approval_path, args.source_approval_sha256, raw_directory, args.input_sha256, days,
+                    for_write=writing,
                 )
                 identity["source_approval_sha256"] = args.source_approval_sha256
             if args.check_input:

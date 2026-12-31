@@ -1180,9 +1180,12 @@ def _verify_index_row(
 
 def review_source_approval(
     approval_path: Path, approval_sha256: str, raw_directory: Path, input_sha256: str, days: dict,
+    *, for_write: bool = False,
 ) -> str:
-    """Return the roster digest after exact dated inputs and source originals pass review."""
+    """Review pinned sources. Historical read-only checks do not authorize a write."""
     review = _read_approval(approval_path, approval_sha256)
+    if for_write and (not isinstance(review, dict) or review.get("format") != APPROVAL_FORMAT):
+        raise ValueError("dated financial writes require an automated v3 source approval")
     if isinstance(review, dict) and review.get("format") == "markethub-stock-backfill-source-approval-v1":
         raise ValueError("formal stock backfill requires a v2 or v3 approval with original field indexes")
     automated = isinstance(review, dict) and review.get("format") == APPROVAL_FORMAT
@@ -1208,6 +1211,8 @@ def review_source_approval(
     objects: dict[str, int] = {}
     for stage, entry in days[APPROVED_DAY].items():
         stage_objects[stage] = _require_stage(stage, review["stages"][stage], entry, universe_pin)
+        if for_write and review["stages"][stage]["source_published_at"] is None:
+            raise ValueError(f"dated financial writes require an explicit source publication time: {stage}")
         for pin, size in stage_objects[stage].items():
             if objects.setdefault(pin, size) != size:
                 raise ValueError(f"inconsistent approved raw evidence size: {pin}")
