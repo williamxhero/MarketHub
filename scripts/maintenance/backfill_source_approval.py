@@ -89,10 +89,18 @@ _DIVIDEND_EVENT_DATE_COLUMNS = {
 }
 _EVENT_DATE_FORMAT = r"(?:(?:格式|format):?)?(?:yyyymmdd|yyyy/mm/dd|yyyy年mm月dd日)"
 _EVENT_DATE_SUFFIX = re.compile(rf"(?:\({_EVENT_DATE_FORMAT}\)|\[{_EVENT_DATE_FORMAT}\]|【{_EVENT_DATE_FORMAT}】)$")
+_DIVIDEND_PREFIX_ZH = r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)"
 _DIVIDEND_EVENT_DATE_ZH = re.compile(
-    r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)?"
+    rf"{_DIVIDEND_PREFIX_ZH}?"
     r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除息|除权(?:[/、,]?(?:除)?息|\((?:除)?息\))?|"
     r"派息|分红|派发|发放|支付|到账|红股上市)日期?"
+)
+# AKShare stock_fhps_detail_em labels NOTICE_DATE as 最新公告日期.
+# Match the announcement itself, not arbitrary latest or publication dates.
+_LATEST_NOTICE_DATE = re.compile(
+    rf"(?:最新{_DIVIDEND_PREFIX_ZH}?|{_DIVIDEND_PREFIX_ZH}最新)公告日期?"
+    r"|(?:latest(?:cashdividend|dividend|div)?|(?:cashdividend|dividend|div)latest)"
+    r"(?:notice|announcement|announce|ann)date"
 )
 _RQDATA_SECURITY_COLUMN = "orderbookid"
 _NATIVE_CODE_COLUMNS = {"valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN}
@@ -652,6 +660,8 @@ def _check_dividend_cell(record: dict, column: str, role: str | None) -> None:
 
 def _is_dividend_event_date(column: str) -> bool:
     key = _EVENT_DATE_SUFFIX.sub("", _event_heading(column))
+    if _LATEST_NOTICE_DATE.fullmatch(key.translate(_SHARE_HEADING_SEPARATORS)):
+        return True
     if key in _DIVIDEND_EVENT_DATE_COLUMNS or _DIVIDEND_EVENT_DATE_ZH.fullmatch(key):
         return True
     return any(
