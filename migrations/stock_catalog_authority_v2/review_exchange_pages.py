@@ -53,9 +53,38 @@ def _empty_szse_suspension(data, page):
     return [], f"/{positions['tab1']}/data", 0, 1
 
 
+def _empty_sse_suspension(data, page):
+    """Check the retained empty SSE probe without inferring cutoff coverage."""
+    require(
+        isinstance(data, dict)
+        and data.get("sqlId") == "COMMON_SSE_CP_GPJCTPZ_GPLB_GP_L"
+        and data.get("actionErrors") == []
+        and data.get("actionMessages") == []
+        and data.get("fieldErrors") == {}
+        and data.get("isPagination") == "true"
+        and data.get("result") == []
+        and isinstance(data.get("pageHelp"), dict)
+        and data["pageHelp"].get("data") == [],
+        "expected an empty, successful SSE suspension probe",
+    )
+    meta = data["pageHelp"]
+    pagination = {
+        "beginPage": 1, "endPage": 1, "pageNo": 1, "pageCount": 0,
+        "pageSize": 1, "pageSizeWithOutLimit": 1, "total": 0,
+    }
+    require(
+        type(page) is int and page == 1
+        and all(type(meta.get(k)) is int and meta[k] == v for k, v in pagination.items()),
+        "invalid SSE suspension probe pagination",
+    )
+    return [], "/result", 0, 1
+
+
 def page_rows(data, board, status, page):
     if board == "szse" and status == "P":
         return _empty_szse_suspension(data, page)
+    if board in ("sse-1", "sse-8") and status == "P":
+        return _empty_sse_suspension(data, page)
     if board.startswith("sse"):
         rows, meta = data["result"], data["pageHelp"]
         keys = ("total", "pageCount", "pageNo")
