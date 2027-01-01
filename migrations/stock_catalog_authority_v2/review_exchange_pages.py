@@ -13,7 +13,49 @@ import review_retrospective as retrospective
 from review_retrospective import local, require
 
 
+def _empty_szse_suspension(data, page):
+    """Check the retained empty probe format, without inferring cutoff coverage."""
+    # A termination query returns an empty suspension tab too. Its populated
+    # sibling distinguishes it from the retained suspension probe.
+    expected = {"tab1": ("暂停上市", "ztrq"), "tab2": ("终止上市", "zzrq")}
+    tabs = lr._list(data, "SZSE suspension response")
+    require(page == 1 and len(tabs) == 2, "expected both SZSE suspension probe tabs")
+    positions = {}
+    for index, tab in enumerate(tabs):
+        require(
+            isinstance(tab, dict)
+            and tab.get("error", True) is None
+            and tab.get("data") == []
+            and isinstance(tab.get("metadata"), dict),
+            "expected an empty, successful SZSE suspension probe",
+        )
+        meta = tab["metadata"]
+        key = meta.get("tabkey")
+        require(
+            isinstance(key, str) and key in expected and key not in positions,
+            "unexpected or duplicate SZSE suspension probe tab",
+        )
+        name, date_field = expected[key]
+        columns = meta.get("cols")
+        require(
+            meta.get("catalogid") == "1793_ssgs"
+            and meta.get("name") == name
+            and isinstance(columns, dict)
+            and set(columns) == {"zqdm", "zqjc", "ssrq", date_field},
+            "unexpected SZSE suspension probe schema",
+        )
+        pagination = {"pageno": 1, "pagesize": 20, "pagecount": 0, "recordcount": 0}
+        require(
+            all(type(meta.get(k)) is int and meta[k] == v for k, v in pagination.items()),
+            "invalid SZSE suspension probe pagination",
+        )
+        positions[key] = index
+    return [], f"/{positions['tab1']}/data", 0, 1
+
+
 def page_rows(data, board, status, page):
+    if board == "szse" and status == "P":
+        return _empty_szse_suspension(data, page)
     if board.startswith("sse"):
         rows, meta = data["result"], data["pageHelp"]
         keys = ("total", "pageCount", "pageNo")
