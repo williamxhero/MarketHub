@@ -205,6 +205,9 @@ def _transaction(*, write: bool = False):
                 cursor.execute("lock table fact.stock_price_band_daily in share row exclusive mode nowait")
             else:
                 cursor.execute("set transaction isolation level repeatable read read only")
+            # to_jsonb renders receipt timestamps in the session time zone.
+            # Preserve the full UTC checkpoint without changing the pooled session.
+            cursor.execute("set local time zone 'UTC'")
             yield cursor
     finally:
         _release_connection(connection)
