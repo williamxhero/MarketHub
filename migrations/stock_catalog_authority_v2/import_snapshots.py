@@ -3,11 +3,36 @@
 import argparse
 import json
 import os
+import sys
 import tempfile
 from hashlib import sha256
 from pathlib import Path
 
 import lifecycle_review as review
+
+
+def _promote_directory(staging: Path, output: Path) -> None:
+    """Publish only if the destination name is free at the instant of rename."""
+    if os.name == "nt":
+        # Windows rename rejects existing destinations, including empty directories.
+        os.rename(staging, output)
+        return
+    if sys.platform != "linux":
+        raise review.EvidenceError("atomic no-replace directory publication unavailable")
+    try:
+        import ctypes
+    except ImportError as exc:
+        raise review.EvidenceError("atomic no-replace publication requires ctypes") from exc
+
+    renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    if renameat2 is None:
+        raise review.EvidenceError("atomic no-replace publication requires renameat2")
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    at_fdcwd, rename_noreplace = -100, 1
+    if renameat2(at_fdcwd, os.fsencode(staging), at_fdcwd, os.fsencode(output), rename_noreplace):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), output)
 
 
 def _save(root, value, suffix):
@@ -107,7 +132,7 @@ def build(root, target, *, history=False):
 
 def import_history(inputs, target, output):
     """Stage only pinned originals. Publish the offline directory after full replay."""
-    if output.exists() or output.is_symlink():
+    if output.is_symlink() or output.exists():
         raise review.EvidenceError("history output must be a new directory")
     inventory = review._digest(os.environ.get("MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256"),
                                "independent acquisition inventory")
@@ -128,7 +153,10 @@ def import_history(inputs, target, output):
         if report["decision"] == "evidence-verified":
             if target == review.FORMAL_DATED_RECOVERY_DAY:
                 review.validate_catalog_originals_proof(report)
-            root.rename(output)
+            try:
+                _promote_directory(root, output)
+            except FileExistsError as exc:
+                raise review.EvidenceError("history output must be a new directory") from exc
         return report
 
 

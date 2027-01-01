@@ -85,14 +85,22 @@ _DIVIDEND_EVENT_DATE_COLUMNS = {
     "exdividend", "exdividenddate", "exdivdate", "exdate", "exrightsdate", "exrightdate",
     "exrightsdividenddate", "dividoperatedate", "aregdate", "adivdate", "dividenddate",
     "paydate", "paymentdate", "payabledate", "payoutdate", "dividpaydate", "divlistdate",
-    "dividstockmarketdate",
+    "dividstockmarketdate", "dateofrecord", "exentitlement/exdividenddate", "payableday",
 }
 _EVENT_DATE_FORMAT = r"(?:(?:格式|format):?)?(?:yyyymmdd|yyyy/mm/dd|yyyy年mm月dd日)"
 _EVENT_DATE_SUFFIX = re.compile(rf"(?:\({_EVENT_DATE_FORMAT}\)|\[{_EVENT_DATE_FORMAT}\]|【{_EVENT_DATE_FORMAT}】)$")
+_DIVIDEND_PREFIX_ZH = r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)"
 _DIVIDEND_EVENT_DATE_ZH = re.compile(
-    r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)?"
+    rf"{_DIVIDEND_PREFIX_ZH}?"
     r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除息|除权(?:[/、,]?(?:除)?息|\((?:除)?息\))?|"
     r"派息|分红|派发|发放|支付|到账|红股上市)日期?"
+)
+# AKShare stock_fhps_detail_em labels NOTICE_DATE as 最新公告日期.
+# Match the announcement itself, not arbitrary latest or publication dates.
+_LATEST_NOTICE_DATE = re.compile(
+    rf"(?:最新{_DIVIDEND_PREFIX_ZH}?|{_DIVIDEND_PREFIX_ZH}最新)公告日期?"
+    r"|(?:latest(?:cashdividend|dividend|div)?|(?:cashdividend|dividend|div)latest)"
+    r"(?:notice|announcement|announce|ann)date"
 )
 _RQDATA_SECURITY_COLUMN = "orderbookid"
 _NATIVE_CODE_COLUMNS = {"valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN}
@@ -133,6 +141,8 @@ _FINANCIAL_VALUE_FIELDS = {
             (None, ("主力流入净额", "主力资金流入净额", "主力净额", "主力资金净额", "activesellamount")),
             # The dated SuperMind field includes current-year proposals, even before ex-date.
             (None, ("valuationdividendrate",)),
+            # iWencai uses fiscal-year payments and a year-end price for this yield.
+            (None, ("股息率(股票获利率)", "股息率[股票获利率]", "股息率【股票获利率】")),
             ("dv_ttm", ("valuationdividendrate12months",)),
         )
         for name in names
@@ -627,10 +637,31 @@ def _require_financial_value_field(column: str, field: str) -> None:
             raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
 
 
+def _event_heading(column: str) -> str:
+    # Normalize only for classification. The original field locator remains exact.
+    return _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
+
+
+def _check_dividend_cell(record: dict, column: str, role: str | None) -> None:
+    if role is None:
+        return
+    key = _FINANCIAL_UNIT_SUFFIX.sub("", _event_heading(column))
+    if key in {"amount", "cashamount"}:
+        # Generic cash columns also occur in daily feeds. Require the paired
+        # ex-date and payment headings observed in dividend histories.
+        names = {_EVENT_DATE_SUFFIX.sub("", _event_heading(name)) for name in record}
+        if not (names & {"exdate", "exdivdate", "exdividenddate", "exentitlement/exdividenddate"}
+                and names & {"paydate", "paymentdate", "payabledate", "payableday"}):
+            return
+    elif key not in {"dividendamount", "dividendamount(change)", "dividend(per10shares)"}:
+        return
+    raise ValueError(f"dividend distribution terms cannot supply {role}: {column}")
+
+
 def _is_dividend_event_date(column: str) -> bool:
-    # Keep punctuation folding local to event names, never alter the raw column locator.
-    key = _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
-    key = _EVENT_DATE_SUFFIX.sub("", key)
+    key = _EVENT_DATE_SUFFIX.sub("", _event_heading(column))
+    if _LATEST_NOTICE_DATE.fullmatch(key.translate(_SHARE_HEADING_SEPARATORS)):
+        return True
     if key in _DIVIDEND_EVENT_DATE_COLUMNS or _DIVIDEND_EVENT_DATE_ZH.fullmatch(key):
         return True
     return any(
@@ -818,6 +849,15 @@ _CLS_SNAPSHOT_FIELDS = _CLS_MAIN | {
     "mainfund3", "mainfund5", "mainfund10", "mainfund20", "yearupratio",
     "yearupnum", "latestupdate", "yearavropenchange", "yearavrclosechange",
 }
+_TENCENT_GROSS = {"mainin", "mainout", "retailin", "retailout"}
+_TENCENT_CURRENT = _TENCENT_GROSS | {
+    "maininrate", "mainoutrate", "retailinrate", "retailoutrate",
+    "superflow", "bigflow", "normalflow", "smallflow", "mcratio", "rank",
+}
+_TENCENT_MINUTE = {
+    "price", "mainnetinflow", "retailnetinflow", "supernetinflow", "bignetinflow",
+    "normalnetinflow", "smallnetinflow", "maininflow", "mainoutflow",
+}
 
 
 def _flow_heading(name: str) -> str:
@@ -839,10 +879,43 @@ def _check_cls_flow_cell(record: dict, names: set[str], column: str, role: str |
         raise ValueError(f"CLS current snapshot cannot supply daily {role}: {column}")
 
 
+def _check_tencent_flow_cell(record: dict, names: set[str], column: str, role: str | None) -> None:
+    """Tencent hsfundtab mixes current totals, main-only nets and intraday observations."""
+    names = {name.translate(_SHARE_HEADING_SEPARATORS) for name in names}
+    current = _TENCENT_GROSS <= names
+    history = {"mainnetin", "avgin"} <= names
+    minute = {"mainnetinflow", "retailnetinflow"} <= names and ("time" in names or "price" in names)
+    if not (current or minute or "mainnetin" in names or "fivedaymainnetin" in names):
+        return
+    if history and "date" not in names:
+        raise ValueError("Tencent flow history is missing its date")
+    if minute and "time" not in names:
+        raise ValueError("Tencent minute flow is missing its time")
+    for name, value in record.items():
+        heading = _flow_heading(name).translate(_SHARE_HEADING_SEPARATORS)
+        if heading == "date" and not _date_matches(value):
+            raise ValueError("Tencent flow date differs from the target")
+        if minute and heading == "time":
+            stamp = str(value)
+            if stamp[:8] != APPROVED_DAY or not re.fullmatch(r"(?:[01][0-9]|2[0-3])[0-5][0-9]", stamp[8:]):
+                raise ValueError("Tencent minute flow requires a valid target date and time")
+    key = _flow_heading(column).translate(_SHARE_HEADING_SEPARATORS)
+    if key in {"date", "time"}:
+        raise ValueError("Tencent flow date or time cannot supply a financial field")
+    if role is not None and (
+        key in {"mainnetin", "fivedaymainnetin"}
+        or (current and key in _TENCENT_CURRENT)
+        or (history and key in {"avgin", "price"})
+        or (minute and key in _TENCENT_MINUTE)
+    ):
+        raise ValueError(f"Tencent flow field cannot supply daily {role}: {column}")
+
+
 def _check_flow_cell(record: dict, column: str, role: str | None, shift: int) -> None:
     """Check observed flow layouts without treating unrelated dates as sessions."""
     names = {_flow_heading(name) for name in record}
     _check_cls_flow_cell(record, names, column, role)
+    _check_tencent_flow_cell(record, names, column, role)
     current = {"r0in", "r0out", "netamount"} <= names
     minute = {"ticktime", "netamount"} <= names
     dated = "opendate" in names and any(_SINA_BUCKET.fullmatch(n) and len(n) > 2 for n in names)
@@ -870,6 +943,89 @@ def _check_flow_cell(record: dict, column: str, role: str | None, shift: int) ->
         raise ValueError(f"Sina flow field cannot supply {role}: {column}")
 
 
+_VALUATION_ROLES = {
+    "totalshares": "total_share",
+    "freesharesa": "float_share",
+    "totalmarketcap": "total_mv",
+    "notlimitedmarketcapa": "float_mv",
+}
+
+
+_CAPITAL_AGGREGATES = frozenset({"freeshares", "unlimitedshares"})
+# RPT_SHAREBONUS_DET mixes distribution terms and report-period metrics.
+# AKShare stock_fhps_detail_em prefixes its ratios with the type of distribution.
+# DIVIDENT_RATIO is the provider's spelling.
+_DISTRIBUTION_TERMS = {
+    "pretaxbonusrmb", "exdividenddays", "送转股份送转总比例", "送转股份送股比例", "送转股份转股比例",
+    "现金分红现金分红比例", "现金分红股息率",
+}
+_DISTRIBUTION_METRICS = {
+    "bonusitratio", "bonusratio", "itratio", "dividentratio",
+    "d10closeadjchrate", "bd10closeadjchrate", "d30closeadjchrate",
+    "basiceps", "bvps", "percapitalreserve", "perunassignprofit", "pnpyoyratio", "totalshares",
+    "每股收益", "每股净资产", "每股公积金", "每股未分配利润", "净利润同比增长", "总股本",
+}
+_DISTRIBUTION_DATES = {
+    "equityrecorddate", "exdividenddate", "plannoticedate", "noticedate",
+    "股权登记日", "除权除息日", "预案公告日", "最新公告日",
+    "股权登记日期", "除权除息日期", "预案公告日期", "最新公告日期",
+}
+# Heading normalization removes the slash in 元/股, 元/10股 and 股/10股.
+_DISTRIBUTION_UNIT = re.compile(
+    r"(?:单位|units?)?(?:(?:人民币)?元|股|cny|rmb|yuan|shares?)(?:per|每)?(?:10)?(?:股|shares?)"
+)
+_DISTRIBUTION_FIELDS = _DISTRIBUTION_TERMS | _DISTRIBUTION_METRICS
+_EASTMONEY_HEADINGS = (
+    *_VALUATION_ROLES, "listedashares", *_CAPITAL_AGGREGATES, *_DISTRIBUTION_FIELDS,
+)
+
+
+def _eastmoney_heading(column: str) -> str:
+    key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
+    for name in _EASTMONEY_HEADINGS:
+        if key.startswith(name):
+            unit = key[len(name):]
+            if unit and (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
+                unit = unit[1:-1]
+            if (_EASTMONEY_SHARE_UNIT.fullmatch(unit) or re.fullmatch(_FINANCIAL_UNIT_LABEL, unit)
+                    or (name in _DISTRIBUTION_FIELDS and _DISTRIBUTION_UNIT.fullmatch(unit))):
+                return name
+    return key
+
+
+def _check_eastmoney_cell(record: dict, column: str, role: str | None, shift: int) -> None:
+    if role is None:
+        return
+    names = {_eastmoney_heading(name) for name in record}
+    key = _eastmoney_heading(column)
+    distribution = (
+        not names.isdisjoint(_DISTRIBUTION_TERMS)
+        or not names.isdisjoint({"implplanprofile", "现金分红现金分红比例描述"})
+        or (not names.isdisjoint({"assignprogress", "方案进度"}) and any(
+            _EVENT_DATE_SUFFIX.sub("", _event_heading(name)).translate(_SHARE_HEADING_SEPARATORS)
+            in _DISTRIBUTION_DATES
+            for name in record
+        ))
+    )
+    if key in _DISTRIBUTION_TERMS or (distribution and key in _DISTRIBUTION_METRICS):
+        raise ValueError(f"Eastmoney dividend event cannot supply {role}: {column}")
+    # PageAjax capital history reports listed A shares separately from aggregate counts.
+    if "listedashares" in names and key in _CAPITAL_AGGREGATES:
+        raise ValueError(f"Eastmoney capital aggregate cannot supply {role}: {column}")
+    # RPT_VALUEANALYSIS_DET publishes individual shares and CNY.
+    if not {"freesharesa", "notlimitedmarketcapa"} <= names:
+        return
+    if _VALUATION_ROLES.get(key) != role:
+        raise ValueError(f"Eastmoney valuation column cannot supply {role}: {column}")
+    raw = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
+    if raw != key or shift != -4:
+        raise ValueError(f"Eastmoney valuation requires raw shares or CNY with decimal shift -4: {column}")
+    amount = _source_number(record.get(column))
+    if (amount is None or amount <= 0
+            or (role in {"total_share", "float_share"} and amount != amount.to_integral_value())):
+        raise ValueError(f"Eastmoney valuation requires positive amounts and whole share counts: {column}")
+
+
 def _source_cell(
     reference: object, originals: dict, code: str, market: str, *,
     excluded_records: frozenset[str | None] = frozenset(),
@@ -893,7 +1049,9 @@ def _source_cell(
         record = document[position]
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
+    _check_dividend_cell(record, field, value_role)
     _check_flow_cell(record, field, value_role, value_shift)
+    _check_eastmoney_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
     ftshare = _ftshare_declaration(spec)
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):

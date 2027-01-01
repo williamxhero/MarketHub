@@ -52,7 +52,13 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py \
 
 复核分别检查沪深两市的普通股票代码段和来源声明。快照、事件及转板两端都应用同一代码段校验。转板的两端必须分别属于沪深两个市场。存托凭证、权证和投票代码不进入普通 A 股名册。来源仍须证明代码在相关市场和日期对应所申报的证券。 [上交所代码段指南](https://www.sse.com.cn/lawandrules/guide/stock/jyglywznylc/zn/c/c_20260831_10830435.shtml) · [深交所代码区间表](https://www.szse.cn/marketServices/technicalservice/doc/P020260306733846760075.pdf)
 
-事件还包含 `action` 和 `code`。支持 `list`、`relist`、`replace_issuer`、`suspend_listing`、`resume_listing`、`terminate`、`rename` 与 `change_code`。`list` 和 `relist` 需要 `name` 及 `instrument_type`。`rename` 需要变更后的 `name`。`change_code` 需要 `new_code`。跨市场转板分别保留两地生效记录。转板两端的代码分别符合各自市场的 A 股编码范围。旧代码的终止上市记录和新代码的上市记录均保留在名册，`verified_market_transfers` 记录两者经过核验的关联。
+### Replay listing events
+
+Use `enter_delisting_period` only when an original event documents a suspended security (`P`) entering delisting trading. Keep the distinct action in the source row and supply the standard event fields only. The security returns to the listed partition (`L`) with its original listing identity. Membership alone does not establish trading eligibility. Record `terminate` on the actual removal date. Reserve `resume_listing` for a documented resumption.
+
+Replay keeps the security in `L` through later segments, renames and code changes until `terminate`. It rejects a new listing suspension during this period. To verify this rule, start from a snapshot preceding entry and include the entry event. An `L` snapshot alone cannot identify a delisting period.
+
+All events include `action` and `code`. The other actions are `list`, `relist`, `replace_issuer`, `suspend_listing`, `rename` and `change_code`. Both `list` and `relist` require `name` and `instrument_type`. Supply the new `name` for `rename` and `new_code` for `change_code`. For transfers, retain each market's effective event and both roster entries. Each code must be in its market's A-share range. See `verified_market_transfers` for the verified link.
 
 用 `replace_issuer` 回放已终止上市的证券代码被同一市场的不同发行人承接。事件记录后继发行人的 `name`、`instrument_type` 和原发行人的 `previous_issuer_delisted_date`。审批绑定的原始材料须分别支持原发行人终止上市和后继发行人承接代码。回放要求代码已为 `D`，且原发行人终止日与已重放记录一致。后继发行人生效时，名册恢复为 `L`，保留代码原上市日和已有的入场日，并以事件生效日记录 `current_issuer_listed_date`。其后可继续应用对新发行人的上市状态事件。同一发行人重新上市继续使用 `relist`。
 

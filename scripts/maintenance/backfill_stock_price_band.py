@@ -205,6 +205,9 @@ def _transaction(*, write: bool = False):
                 cursor.execute("lock table fact.stock_price_band_daily in share row exclusive mode nowait")
             else:
                 cursor.execute("set transaction isolation level repeatable read read only")
+            # to_jsonb renders receipt timestamps in the session time zone.
+            # Preserve the full UTC checkpoint without changing the pooled session.
+            cursor.execute("set local time zone 'UTC'")
             yield cursor
     finally:
         _release_connection(connection)
@@ -247,6 +250,27 @@ def _reviewed_scope(scope: dict) -> dict[str, list[Mapping]] | None:
         # A receipt that only covers archived securities does not control this market.
         return None
     return projected
+
+
+def _verify_removal(cursor, day: str, change: Mapping, *, still_listed: bool) -> None:
+    # A pending removal must have no recorded exit. An applied removal must
+    # match the notice exactly. Check every record for the key to catch duplicates.
+    effective = change["effective_date"]
+    expected_exit = None if still_listed else effective
+    cursor.execute("""
+        select s.identity_status = 'authoritative'
+               and isfinite(s.listed_date) and s.listed_date < %s::date
+               and s.delisted_date is not distinct from %s::date
+               and not exists (
+                   select 1 from fact.stock_suspension_history h
+                   where h.market=s.market and h.code=s.code and h.status='suspended'
+                     and %s::date between h.suspend_start_date and h.suspend_end_date
+               ) as verified
+        from ref.stock s where s.market=%s and s.code=%s
+    """, (effective, expected_exit, day, change["market"], change["code"]))
+    rows = cursor.fetchall()
+    if len(rows) != 1 or rows[0]["verified"] is not True:
+        raise RuntimeError(f"价格带摘牌记录与定日复核不符: {day} {change['code']}")
 
 
 def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
@@ -308,13 +332,17 @@ def _day_scope(cursor, day: str) -> tuple[dict[str, str], bytes | None]:
                 raise RuntimeError(f"定日复核名册生效日无效: {day} {change['code']}") from exc
         added = _keys([r for r in changes if r.get("action") == "listed"])
         removed = _keys([r for r in changes if r.get("action") == "delisted"])
-        if (listed != _keys(scope["baseline_active"])
+        baseline = _keys(scope["baseline_active"])
+        if (listed.items() | removed.items() != baseline.items()
                 or not _keys(scope["provisional_keys"]).items() <= added.items()
                 or halted != _keys(scope["baseline_halted"])
-                or len(added) + len(removed) != len(changes) or listed.keys() & added.keys()
-                or not removed.items() <= listed.items() or removed.keys() & halted.keys()
+                or len(added) + len(removed) != len(changes) or baseline.keys() & added.keys()
+                or removed.keys() & halted.keys()
                 or traded != _keys(scope["expected_priced"])):
             raise RuntimeError(f"价格带与定日复核名册不符: {day}")
+        for change in changes:
+            if change["action"] == "delisted":
+                _verify_removal(cursor, day, change, still_listed=change["code"] in listed)
         listed = {code: market for code, market in listed.items() if code not in removed} | added
     if not unconfirmed.items() <= added.items():
         raise RuntimeError(f"价格带存在缺上市日或未核准的证券身份: {day}")
