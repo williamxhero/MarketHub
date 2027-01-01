@@ -85,7 +85,7 @@ _DIVIDEND_EVENT_DATE_COLUMNS = {
     "exdividend", "exdividenddate", "exdivdate", "exdate", "exrightsdate", "exrightdate",
     "exrightsdividenddate", "dividoperatedate", "aregdate", "adivdate", "dividenddate",
     "paydate", "paymentdate", "payabledate", "payoutdate", "dividpaydate", "divlistdate",
-    "dividstockmarketdate",
+    "dividstockmarketdate", "dateofrecord", "exentitlement/exdividenddate", "payableday",
 }
 _EVENT_DATE_FORMAT = r"(?:(?:格式|format):?)?(?:yyyymmdd|yyyy/mm/dd|yyyy年mm月dd日)"
 _EVENT_DATE_SUFFIX = re.compile(rf"(?:\({_EVENT_DATE_FORMAT}\)|\[{_EVENT_DATE_FORMAT}\]|【{_EVENT_DATE_FORMAT}】)$")
@@ -629,10 +629,29 @@ def _require_financial_value_field(column: str, field: str) -> None:
             raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
 
 
+def _event_heading(column: str) -> str:
+    # Normalize only for classification. The original field locator remains exact.
+    return _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
+
+
+def _check_dividend_cell(record: dict, column: str, role: str | None) -> None:
+    if role is None:
+        return
+    key = _FINANCIAL_UNIT_SUFFIX.sub("", _event_heading(column))
+    if key in {"amount", "cashamount"}:
+        # Generic cash columns also occur in daily feeds. Require the paired
+        # ex-date and payment headings observed in dividend histories.
+        names = {_EVENT_DATE_SUFFIX.sub("", _event_heading(name)) for name in record}
+        if not (names & {"exdate", "exdivdate", "exdividenddate", "exentitlement/exdividenddate"}
+                and names & {"paydate", "paymentdate", "payabledate", "payableday"}):
+            return
+    elif key not in {"dividendamount", "dividendamount(change)", "dividend(per10shares)"}:
+        return
+    raise ValueError(f"dividend distribution terms cannot supply {role}: {column}")
+
+
 def _is_dividend_event_date(column: str) -> bool:
-    # Keep punctuation folding local to event names, never alter the raw column locator.
-    key = _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
-    key = _EVENT_DATE_SUFFIX.sub("", key)
+    key = _EVENT_DATE_SUFFIX.sub("", _event_heading(column))
     if key in _DIVIDEND_EVENT_DATE_COLUMNS or _DIVIDEND_EVENT_DATE_ZH.fullmatch(key):
         return True
     return any(
@@ -983,6 +1002,7 @@ def _source_cell(
         record = document[position]
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
+    _check_dividend_cell(record, field, value_role)
     _check_flow_cell(record, field, value_role, value_shift)
     _check_eastmoney_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
