@@ -975,7 +975,8 @@ def _check_eastmoney_cell(record: dict, column: str, role: str | None, shift: in
     distribution = (
         not names.isdisjoint(_DISTRIBUTION_TERMS) or "implplanprofile" in names
         or ("assignprogress" in names and any(
-            _EVENT_DATE_SUFFIX.sub("", _event_heading(name)) in {"equityrecorddate", "exdividenddate", "plannoticedate"}
+            _EVENT_DATE_SUFFIX.sub("", _event_heading(name)).translate(_SHARE_HEADING_SEPARATORS)
+            in {"equityrecorddate", "exdividenddate", "plannoticedate"}
             for name in record
         ))
     )
