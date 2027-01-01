@@ -35,7 +35,8 @@ _ORDINARY_CODES = {
 _ARCHIVED_OUTSIDE_CODES = {
     "SHSE": r"(689|900)[0-9]{3}",
     "SZSE": r"(200|201)[0-9]{3}",
-    "BJSE": r"(43|83|87|88|92)[0-9]{4}",
+    # Legacy stock catalogs also contain these two Beijing index identifiers.
+    "BJSE": r"((43|83|87|88|92)[0-9]{4}|899050|899601)",
     "HKEX": r"[0-9]{4,5}",
 }
 MONEY_FLOW_FIELDS = ("main_inflow", "main_outflow", "net_inflow", "active_buy_amount")
