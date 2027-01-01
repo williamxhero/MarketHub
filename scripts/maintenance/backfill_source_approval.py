@@ -942,7 +942,17 @@ _VALUATION_ROLES = {
 
 
 _CAPITAL_AGGREGATES = frozenset({"freeshares", "unlimitedshares"})
-_EASTMONEY_HEADINGS = (*_VALUATION_ROLES, "listedashares", *_CAPITAL_AGGREGATES)
+# RPT_SHAREBONUS_DET mixes distribution terms and report-period metrics.
+# DIVIDENT_RATIO is the provider's spelling.
+_DISTRIBUTION_TERMS = {"pretaxbonusrmb", "exdividenddays"}
+_DISTRIBUTION_METRICS = {
+    "bonusitratio", "bonusratio", "itratio", "dividentratio",
+    "d10closeadjchrate", "bd10closeadjchrate", "d30closeadjchrate",
+    "basiceps", "bvps", "percapitalreserve", "perunassignprofit", "pnpyoyratio", "totalshares",
+}
+_EASTMONEY_HEADINGS = (
+    *_VALUATION_ROLES, "listedashares", *_CAPITAL_AGGREGATES, *_DISTRIBUTION_TERMS, *_DISTRIBUTION_METRICS,
+)
 
 
 def _eastmoney_heading(column: str) -> str:
@@ -962,6 +972,12 @@ def _check_eastmoney_cell(record: dict, column: str, role: str | None, shift: in
         return
     names = {_eastmoney_heading(name) for name in record}
     key = _eastmoney_heading(column)
+    distribution = (
+        not names.isdisjoint(_DISTRIBUTION_TERMS) or "implplanprofile" in names
+        or ("assignprogress" in names and not names.isdisjoint({"equityrecorddate", "exdividenddate", "plannoticedate"}))
+    )
+    if key in _DISTRIBUTION_TERMS or (distribution and key in _DISTRIBUTION_METRICS):
+        raise ValueError(f"Eastmoney dividend event cannot supply {role}: {column}")
     # PageAjax capital history reports listed A shares separately from aggregate counts.
     if "listedashares" in names and key in _CAPITAL_AGGREGATES:
         raise ValueError(f"Eastmoney capital aggregate cannot supply {role}: {column}")
