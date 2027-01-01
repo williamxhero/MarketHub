@@ -974,7 +974,10 @@ def _check_eastmoney_cell(record: dict, column: str, role: str | None, shift: in
     key = _eastmoney_heading(column)
     distribution = (
         not names.isdisjoint(_DISTRIBUTION_TERMS) or "implplanprofile" in names
-        or ("assignprogress" in names and not names.isdisjoint({"equityrecorddate", "exdividenddate", "plannoticedate"}))
+        or ("assignprogress" in names and any(
+            _EVENT_DATE_SUFFIX.sub("", _event_heading(name)) in {"equityrecorddate", "exdividenddate", "plannoticedate"}
+            for name in record
+        ))
     )
     if key in _DISTRIBUTION_TERMS or (distribution and key in _DISTRIBUTION_METRICS):
         raise ValueError(f"Eastmoney dividend event cannot supply {role}: {column}")
