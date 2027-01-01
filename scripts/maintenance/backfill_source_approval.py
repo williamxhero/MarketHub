@@ -943,15 +943,30 @@ _VALUATION_ROLES = {
 
 _CAPITAL_AGGREGATES = frozenset({"freeshares", "unlimitedshares"})
 # RPT_SHAREBONUS_DET mixes distribution terms and report-period metrics.
+# AKShare stock_fhps_detail_em prefixes its ratios with the type of distribution.
 # DIVIDENT_RATIO is the provider's spelling.
-_DISTRIBUTION_TERMS = {"pretaxbonusrmb", "exdividenddays"}
+_DISTRIBUTION_TERMS = {
+    "pretaxbonusrmb", "exdividenddays", "送转股份送转总比例", "送转股份送股比例", "送转股份转股比例",
+    "现金分红现金分红比例", "现金分红股息率",
+}
 _DISTRIBUTION_METRICS = {
     "bonusitratio", "bonusratio", "itratio", "dividentratio",
     "d10closeadjchrate", "bd10closeadjchrate", "d30closeadjchrate",
     "basiceps", "bvps", "percapitalreserve", "perunassignprofit", "pnpyoyratio", "totalshares",
+    "每股收益", "每股净资产", "每股公积金", "每股未分配利润", "净利润同比增长", "总股本",
 }
+_DISTRIBUTION_DATES = {
+    "equityrecorddate", "exdividenddate", "plannoticedate", "noticedate",
+    "股权登记日", "除权除息日", "预案公告日", "最新公告日",
+    "股权登记日期", "除权除息日期", "预案公告日期", "最新公告日期",
+}
+# Heading normalization removes the slash in 元/股, 元/10股 and 股/10股.
+_DISTRIBUTION_UNIT = re.compile(
+    r"(?:单位|units?)?(?:(?:人民币)?元|股|cny|rmb|yuan|shares?)(?:per|每)?(?:10)?(?:股|shares?)"
+)
+_DISTRIBUTION_FIELDS = _DISTRIBUTION_TERMS | _DISTRIBUTION_METRICS
 _EASTMONEY_HEADINGS = (
-    *_VALUATION_ROLES, "listedashares", *_CAPITAL_AGGREGATES, *_DISTRIBUTION_TERMS, *_DISTRIBUTION_METRICS,
+    *_VALUATION_ROLES, "listedashares", *_CAPITAL_AGGREGATES, *_DISTRIBUTION_FIELDS,
 )
 
 
@@ -962,7 +977,8 @@ def _eastmoney_heading(column: str) -> str:
             unit = key[len(name):]
             if unit and (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
                 unit = unit[1:-1]
-            if _EASTMONEY_SHARE_UNIT.fullmatch(unit) or re.fullmatch(_FINANCIAL_UNIT_LABEL, unit):
+            if (_EASTMONEY_SHARE_UNIT.fullmatch(unit) or re.fullmatch(_FINANCIAL_UNIT_LABEL, unit)
+                    or (name in _DISTRIBUTION_FIELDS and _DISTRIBUTION_UNIT.fullmatch(unit))):
                 return name
     return key
 
@@ -973,10 +989,11 @@ def _check_eastmoney_cell(record: dict, column: str, role: str | None, shift: in
     names = {_eastmoney_heading(name) for name in record}
     key = _eastmoney_heading(column)
     distribution = (
-        not names.isdisjoint(_DISTRIBUTION_TERMS) or "implplanprofile" in names
-        or ("assignprogress" in names and any(
+        not names.isdisjoint(_DISTRIBUTION_TERMS)
+        or not names.isdisjoint({"implplanprofile", "现金分红现金分红比例描述"})
+        or (not names.isdisjoint({"assignprogress", "方案进度"}) and any(
             _EVENT_DATE_SUFFIX.sub("", _event_heading(name)).translate(_SHARE_HEADING_SEPARATORS)
-            in {"equityrecorddate", "exdividenddate", "plannoticedate"}
+            in _DISTRIBUTION_DATES
             for name in record
         ))
     )
