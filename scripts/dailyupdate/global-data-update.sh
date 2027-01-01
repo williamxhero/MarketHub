@@ -419,6 +419,56 @@ def budget_deferral(row):
     return True
 
 
+def verify_member_resume(row, expected_capability, source_id):
+    run_id, capability = run_identity(row)
+    if (capability != expected_capability or run_id <= source_id or set(row) != {
+            "id", "capability_id", "status", "planned_time", "started_at", "finished_at",
+            "row_count", "coverage_count", "error_message", "detail_json"}):
+        raise SystemExit("checkpoint resume response identity mismatch")
+    for key in ("row_count", "coverage_count"):
+        if type(row[key]) is not int or row[key] < 0:
+            raise SystemExit("invalid checkpoint row count")
+    try:
+        planned, started, finished = (datetime.strptime(row[key], "%Y-%m-%d %H:%M:%S")
+                                      for key in ("planned_time", "started_at", "finished_at"))
+    except (TypeError, ValueError):
+        raise SystemExit("invalid checkpoint timestamp")
+    if finished < started or any(
+            stamp.isoformat(" ") != row[key] for key, stamp in
+            (("planned_time", planned), ("started_at", started), ("finished_at", finished))):
+        raise SystemExit("inconsistent checkpoint timestamps")
+
+    # Accept only the terminal detail produced by a named window. A scheduled
+    # deadline stop or an in-flight progress update cannot confirm this POST.
+    detail = row["detail_json"]
+    links = ("source_run_id", "resume_source_run_id", "checkpoint_source_run_id")
+    counts = ("request_total", "request_start_index", "request_next_index", "request_limit", "completed_request_count")
+    if (not isinstance(detail, dict) or set(detail) != {
+            *links, *counts, "phase", "mode", "checkpoint_window", "request_manifest_sha256",
+            "partial_batches", "failed_batches"}
+            or detail["mode"] != "scheduled" or detail["phase"] != "后处理"
+            or detail["checkpoint_window"] is not True or detail["failed_batches"] != []
+            or any(type(detail[key]) is not int or detail[key] != source_id for key in links)):
+        raise SystemExit("invalid named checkpoint receipt")
+    # QuoteMux binds the manifest and starting index to the stored source run.
+    digest = detail["request_manifest_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit("invalid checkpoint manifest digest")
+    total, start, end, limit, completed = (detail[key] for key in counts)
+    if (any(type(detail[key]) is not int for key in counts)
+            or not 0 < start < end <= total or end != min(start + limit, total)
+            or completed != end - start):
+        raise SystemExit("inconsistent checkpoint progress")
+    partial = detail["partial_batches"]
+    if end == total:
+        if row["status"] != "success" or partial != [] or row["error_message"] != "":
+            raise SystemExit("invalid final checkpoint receipt")
+    elif (row["status"] != "partial" or row["error_message"] != "存在未解决数据缺口"
+          or partial != [{"checkpoint": "pending", "next_request_index": end, "request_total": total}]
+          or type(partial[0]["next_request_index"]) is not int or type(partial[0]["request_total"]) is not int):
+        raise SystemExit("invalid pending checkpoint receipt")
+
+
 def verify_concept_quote_terminal(row, owner, base_url):
     detail = row.get("detail_json")
     if not isinstance(detail, dict) or detail.get("due_capture_owner") != owner:
@@ -454,19 +504,7 @@ if mode in ("due", "recover") and Path(sys.argv[3]).read_bytes() != (sha256(raw)
     raise SystemExit("due response digest mismatch")
 payload = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=reject_constant)
 if mode == "resume":
-    run_id, capability = run_identity(payload)
-    expected_id = int(sys.argv[4])
-    detail = payload.get("detail_json", {})
-    if not isinstance(detail, dict):
-        raise SystemExit("invalid checkpoint detail")
-    ids = [item[key] for item in (payload, detail)
-           for key in ("source_run_id", "resume_source_run_id", "checkpoint_source_run_id") if key in item]
-    if (capability != sys.argv[3] or run_id == expected_id
-            or not ("source_run_id" in payload or "source_run_id" in detail or "resume_source_run_id" in detail)
-            or any(type(value) is not int or value != expected_id for value in ids)):
-        raise SystemExit("checkpoint resume response identity mismatch")
-    if payload.get("status") not in ("partial", "success"):
-        raise SystemExit("checkpoint resume returned invalid status")
+    verify_member_resume(payload, sys.argv[3], int(sys.argv[4]))
 elif mode == "failed":
     run_id, capability = run_identity(payload)
     expected_owner = sys.argv[3]
