@@ -19,6 +19,8 @@ from preflight import (
     MAX_BYTES,
     SHA256,
     ScopeError,
+    _ARCHIVED_RUNS,
+    _prepare_recovery,
     child,
     exact_day,
     fact_number,
@@ -57,11 +59,7 @@ _ADJACENT_EXIT = ("2026-11-12", "2026-11-13", "SZSE", "002731")
 _ADJACENT_EXIT_SCOPE_PIN = "b634b24b1af5c40eedb4007a7adbd182335947db0be89d65d059c4a34bd5b6ab"
 
 
-def _pinned_adjacent_exit(
-    cursor, day: str, neighbor_day: str, market: str, code: str, *, factor_missing: bool,
-) -> bool:
-    if (day, neighbor_day, market, code) != _ADJACENT_EXIT:
-        return False
+def _local_evidence_available(cursor, label: str, *, include_bands: bool = False) -> bool:
     relations = cursor.execute("""
         select names.name, relation.relkind,
                pg_catalog.row_security_active(relation.oid) as restricted,
@@ -78,20 +76,31 @@ def _pinned_adjacent_exit(
                    )
                    else false
                end as local_tables
-        from unnest(array['audit.stock_daily_recovery_scope', 'ref.trade_calendar',
-                          'ref.stock', 'fact.stock_daily_1d',
-                          'fact.stock_suspension_history']) names(name)
+        from unnest(%s::text[]) names(name)
         left join pg_catalog.pg_class relation
           on relation.oid = pg_catalog.to_regclass(names.name)
-        """).fetchall()
+        """, ([
+            "audit.stock_daily_recovery_scope", "ref.trade_calendar", "ref.stock",
+            "fact.stock_daily_1d", "fact.stock_suspension_history",
+        ] + (["fact.stock_price_band_daily"] if include_bands else []),)).fetchall()
     if any(row["name"] == "audit.stock_daily_recovery_scope" and row["relkind"] is None
            for row in relations):
         return False
-    label = f"reviewed adjacent exit: {market}:{code} {neighbor_day}"
     require(
         all(row["local_tables"] is True and row["restricted"] is False for row in relations),
         f"incomplete evidence visibility for {label}",
     )
+    return True
+
+
+def _pinned_adjacent_exit(
+    cursor, day: str, neighbor_day: str, market: str, code: str, *, factor_missing: bool,
+) -> bool:
+    if (day, neighbor_day, market, code) != _ADJACENT_EXIT:
+        return False
+    label = f"reviewed adjacent exit: {market}:{code} {neighbor_day}"
+    if not _local_evidence_available(cursor, label):
+        return False
     receipts = cursor.execute("""
         select reference_sha256, notice_receipt_sha256, fact_rehearsal_sha256, reviewed_changes,
                baseline_active, baseline_halted, expected_priced, provisional_keys
@@ -781,9 +790,100 @@ def _edition_session(daily, bands, stored, stored_bands):
     }
 
 
-def preview_edition(conn, manifest_path: Path, manifest_pin: str, expected_database: str) -> dict:
+# Digests of the four historical pins below, independently reconstructed from
+# the scoped applied receipts. They also allow offline readback without a DB.
+_APPLIED_IDENTITIES = {
+    "2026-11-19": "b7a8da8f3e3c2b16558efddda097fe6803fac593fa4e23b297548f16ffb46f88",
+    "2026-11-20": "02dae9237420d79663f6ddee15f43e480ab28f0523f3a12d3a01f2c029f40de2",
+}
+_APPLIED_FIELDS = (
+    "applied_coverage_scope_sha256", "applied_reference_sha256",
+    "applied_notice_receipt_sha256", "stored_fact_rehearsal_sha256",
+)
+
+
+def _applied_window(root: Path, manifest_path: Path, manifest: dict, prepared: dict) -> dict:
+    require(list(prepared) == list(_APPLIED_IDENTITIES), "unexpected applied edition dates")
+    archived = {}
+    for day in prepared:
+        folder = root / day
+        path = folder / "apply-result.json"
+        run = read_json(path, _ARCHIVED_RUNS[day])
+        args = Namespace(
+            trade_date=day, reference=folder / "reference.json", notices=folder / "notices.json",
+            facts=folder / "facts.json", reference_sha256=run["reference_sha256"],
+            notices_sha256=run["notice_receipt_sha256"], facts_sha256=run["fact_rehearsal_sha256"],
+        )
+        old, baseline, facts = _prepare_recovery(args, applied_receipt=path)
+        archived[day] = (old, baseline, *checked_payload(facts))
+
+    # The second applied observation records the complete provisional identity
+    # inserted on the first day and the authoritative pre-exit identity.
+    controls = {row["code"]: row["reference"] for row in archived["2026-11-20"][1]["controls"]}
+    listing = controls["688827"]
+    for entry in manifest["sessions"]:
+        day = entry["trade_date"]
+        report, snapshot, _, _ = prepared[day]
+        old, baseline, _, _ = archived[day]
+        expected = [x for x in baseline["active"] if x != {"market": "SZSE", "code": "002731"}]
+        order = lambda row: (row["market"], row["code"])
+        require(
+            sorted(snapshot["active"], key=order) == sorted(expected, key=order)
+            and sorted(snapshot["halted"], key=order) == sorted(baseline["halted"], key=order)
+            and snapshot["controls"] == [{"market": "SHSE", "code": "688827", "reference": listing}]
+            and report["priced"] == old["priced"] and report["suspended"] == old["suspended"]
+            and report["reviewed_changes"] == old["reviewed_changes"][:1],
+            f"unexpected change to applied scope on {day}",
+        )
+        # Compare the complete citation, including page and URL, as well as
+        # the PDF digest checked by the dated roster verifier.
+        original = read_json(root / day / "notices.json", old["notice_receipt_sha256"])
+        event, = [x for x in original["identity_differences"]
+                  if x["market"] == "SHSE" and x["code"] == "688827"]
+        notices = read_json(manifest_path.parent / entry["notices"], report["notice_receipt_sha256"])
+        facts = read_json(manifest_path.parent / entry["facts"], report["fact_rehearsal_sha256"])
+        require(
+            notices["identity_differences"] == [{**event, "production_reference": listing}]
+            and notices.get("original_sha256", old["notice_receipt_sha256"]) == old["notice_receipt_sha256"]
+            and facts.get("historical_manifest", old["fact_rehearsal_sha256"]) == old["fact_rehearsal_sha256"],
+            f"edition differs from applied source evidence on {day}",
+        )
+    return archived
+
+
+def _check_applied_catalog(cursor, archived: dict) -> None:
+    require(_local_evidence_available(cursor, "applied edition", include_bands=True),
+            "missing applied coverage schema")
+    controls = archived["2026-11-20"][1]["controls"]
+    expected = [dict(row["reference"]) for row in controls]
+    for row in expected:
+        if row["code"] == "002731":
+            row["delisted_date"] = "2026-11-13"
+    observed = cursor.execute("""
+        select market, code, listed_date::text as listed_date, delisted_date::text as delisted_date,
+               identity_status, identity_source, authority_provider, authority_input_id
+        from ref.stock where code in ('688827', '002731') order by market, code
+    """).fetchall()
+    require(observed == sorted(expected, key=lambda row: (row["market"], row["code"])),
+            "missing, ambiguous or conflicting applied stock identities")
+    conflict = cursor.execute("""
+        select exists (
+            select 1 from fact.stock_suspension_history
+            where (market, code) in (('SHSE', '688827'), ('SZSE', '002731'))
+              and (suspend_start_date is null or suspend_start_date <= date '2026-11-20')
+              and (suspend_end_date is null or suspend_end_date >= date '2026-11-19')
+        ) as conflict
+    """).fetchone()
+    require(conflict["conflict"] is False, "suspension contradicts applied stock identities")
+
+
+def preview_edition(
+    conn, manifest_path: Path, manifest_pin: str, expected_database: str, *,
+    applied_root: Path | None = None,
+) -> dict:
     """Build an isolated review artifact. No database or publication state is changed."""
-    result = _preview(conn, manifest_path, manifest_pin, expected_database, edition=True)
+    result = _preview(conn, manifest_path, manifest_pin, expected_database,
+                      edition=True, applied_root=applied_root)
     result["snapshot_sha256"] = _snapshot_digest(result)
     for session, continuity in zip(
         result["sessions"], result["factor_continuity_joint_window"], strict=True
@@ -844,6 +944,16 @@ def _validate_session(doc, session, continuity):
         and (_pin(old_pin) if session["coverage_receipt_exists"] else old_pin is None),
         "invalid stored receipt observation",
     )
+    if doc["stored_fact_receipt_verified"]:
+        require(
+            session["coverage_receipt_exists"] and session["missing_reference"] == 0
+            and session.get("empty_factor") == 0 and day in _APPLIED_IDENTITIES
+            and session.get("applied_receipt_sha256") == _ARCHIVED_RUNS[day]
+            and _digest({k: session.get(k) for k in _APPLIED_FIELDS}) == _APPLIED_IDENTITIES[day],
+            "invalid applied edition evidence",
+        )
+    else:
+        require(not any(k.startswith("applied_") for k in session), "unexpected applied evidence")
     rows = session.get("factors")
     require(isinstance(rows, list) and rows, "missing edition factors")
     sizes = dict.fromkeys(MARKET_PREFIXES, 0)
@@ -895,7 +1005,7 @@ def _validate_edition(doc):
         doc.get("format") == EDITION_FORMAT and doc.get("mode") == "isolated_review"
         and doc.get("read_only") is True and doc.get("production_admission") is False
         and type(doc.get("production_writes")) is int and doc["production_writes"] == 0
-        and doc.get("stored_fact_receipt_verified") is False
+        and type(doc.get("stored_fact_receipt_verified")) is bool
         and doc.get("external_capture_or_fetch") is False
         and doc.get("continuity_mode") == "reviewed_edition_with_stored_quotes"
         and doc.get("factor_columns") == ["market", "code", "stored", "reviewed"],
@@ -918,6 +1028,8 @@ def _validate_edition(doc):
         _validate_session(doc, session, continuity)
     require(doc["snapshot_sha256"] == _snapshot_digest(doc), "mixed edition snapshots")
     dates = [s["trade_date"] for s in sessions]
+    if doc["stored_fact_receipt_verified"]:
+        require(dates == list(_APPLIED_IDENTITIES), "invalid applied edition window")
     for i, joint_day in enumerate(joint):
         for side, step in (("previous", -1), ("next", 1)):
             edges = [row[side] for row in joint_day["markets"].values()]
@@ -964,7 +1076,9 @@ def read_edition(path: Path, file_sha256: str, edition_id: str) -> dict:
     return doc
 
 
-def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: bool) -> dict:
+def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: bool,
+             applied_root: Path | None = None) -> dict:
+    require(edition or applied_root is None, "applied evidence requires an isolated edition")
     manifest, records = read_window(manifest_path, manifest_pin)
     dates = [r[0]["target_trade_date"] for r in records]
     require(
@@ -974,6 +1088,8 @@ def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: b
     for report, snapshot, facts in records:
         daily, bands = checked_payload(facts)
         prepared[report["target_trade_date"]] = (report, snapshot, daily, bands)
+    archived = (_applied_window(applied_root, manifest_path, manifest, prepared)
+                if applied_root is not None else None)
     basis = verify_window_basis(
         child(manifest_path.parent, manifest["window_basis_approval"]),
         manifest["window_basis_approval_sha256"],
@@ -1000,6 +1116,8 @@ def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: b
             "window preflight transaction is not repeatable-read and read-only",
         )
         require(database == expected_database, "connected to a different database")
+        if archived is not None:
+            _check_applied_catalog(cursor, archived)
         first, last = date.fromisoformat(dates[0]), date.fromisoformat(dates[-1])
         calendar = cursor.execute(
             """
@@ -1047,15 +1165,37 @@ def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: b
                     f"{market} target is not an open session: {day}",
                 )
             missing_references = check_reference(cursor, snapshot, report)
-            receipt_report = _legacy_receipt(cursor, report) if edition else report
+            receipt_snapshot = snapshot
+            if archived is not None:
+                receipt_report, receipt_snapshot, old_daily, old_bands = archived[day]
+                count = cursor.execute(
+                    "select count(*) as n from audit.stock_daily_recovery_scope where trade_date=%s",
+                    (day,),
+                ).fetchone()["n"]
+                require(count == 1, f"missing or duplicate applied receipt on {day}")
+            else:
+                receipt_report = _legacy_receipt(cursor, report) if edition else report
             receipt_exists, coverage_scope, schema_ready = stored_coverage_scope(
                 cursor,
                 receipt_report,
-                snapshot,
+                receipt_snapshot,
                 apply=False,
             )
             current_daily = read_target(cursor, "stock_daily_1d", DAILY_COLUMNS, day)
             current_bands = read_target(cursor, "stock_price_band_daily", BAND_COLUMNS, day)
+            if archived is not None:
+                require(receipt_exists and current_daily == old_daily and current_bands == old_bands,
+                        f"stored facts differ from applied evidence on {day}")
+                applied_digest = _digest(coverage_scope)
+                # Only the listing control and exit have changed. The priced
+                # and halted projections were checked against both archives.
+                coverage_scope = {
+                    **coverage_scope,
+                    **{k: report[k] for k in ("reference_sha256", "notice_receipt_sha256",
+                                              "fact_rehearsal_sha256", "reviewed_changes")},
+                    "baseline_active": sorted(snapshot["active"], key=lambda row: (row["market"], row["code"])),
+                    "provisional_keys": [],
+                }
             if edition:
                 check_existing(current_bands, bands, "price bands")
                 edition_data = _edition_session(daily, bands, current_daily, current_bands)
@@ -1098,6 +1238,13 @@ def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: b
                 summary["stored_fact_rehearsal_sha256"] = (
                     receipt_report["fact_rehearsal_sha256"] if receipt_exists else None
                 )
+                if archived is not None:
+                    summary.update(
+                        applied_receipt_sha256=receipt_report["applied_receipt_sha256"],
+                        applied_reference_sha256=receipt_report["reference_sha256"],
+                        applied_notice_receipt_sha256=receipt_report["notice_receipt_sha256"],
+                        applied_coverage_scope_sha256=applied_digest,
+                    )
             else:
                 diagnostic_basis = _diagnostic_basis(basis_view, daily)
                 try:
@@ -1183,7 +1330,7 @@ def _preview(conn, manifest_path, manifest_pin, expected_database, *, edition: b
             result.update(
                 format=EDITION_FORMAT,
                 mode="isolated_review",
-                stored_fact_receipt_verified=False,
+                stored_fact_receipt_verified=archived is not None,
                 continuity_mode="reviewed_edition_with_stored_quotes",
                 manifest_sha256=manifest_pin,
                 basis_id=basis.basis_id,
@@ -1208,7 +1355,13 @@ def main() -> int:
         "--isolated-edition", action="store_true",
         help="Emit a separately pinned review artifact only. Never applies or publishes facts.",
     )
+    parser.add_argument(
+        "--applied-root", type=Path,
+        help="Verify the original applied archives for November 19 and 20, 2026 in YYYY-MM-DD subdirectories.",
+    )
     args = parser.parse_args()
+    if args.applied_root is not None and not args.isolated_edition:
+        parser.error("--applied-root requires --isolated-edition")
     try:
         with psycopg.connect(
             host=config.DB_HOST,
@@ -1220,7 +1373,8 @@ def main() -> int:
             row_factory=dict_row,
         ) as conn:
             preview = preview_edition if args.isolated_edition else preview_window
-            result = preview(conn, args.manifest, args.manifest_sha256, args.expect_database)
+            options = {"applied_root": args.applied_root} if args.applied_root is not None else {}
+            result = preview(conn, args.manifest, args.manifest_sha256, args.expect_database, **options)
         if args.isolated_edition:
             print(_encode(result).decode("ascii"))
         else:
