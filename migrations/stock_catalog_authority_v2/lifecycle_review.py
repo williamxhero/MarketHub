@@ -52,6 +52,7 @@ TRANSITIONS = {
     "replace_issuer": ("D", "L"),
     "suspend_listing": ("L", "P"),
     "resume_listing": ("P", "L"),
+    "enter_delisting_period": ("P", "L"),
 }
 _CODE = re.compile(r"[0-9]{6}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -95,6 +96,7 @@ class Security:
     delisted_date: str | None = None
     venue_entry_date: str | None = None
     current_issuer_listed_date: str | None = None
+    in_delisting_period: bool = False  # Replay only, never part of a membership row.
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict:
@@ -432,6 +434,8 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
         required, next_status = TRANSITIONS[action]
         if status != required:
             raise EvidenceError(f"{action} is incompatible with status {status} for {code}")
+        if action == "suspend_listing" and stock is not None and stock.in_delisting_period:
+            raise EvidenceError(f"cannot suspend listing during the delisting period for {code}")
         if action in ("list", "relist", "bse_selected_tier_migration"):
             _check_instrument(item["instrument_type"])
             name = _security_name(item["name"], code)
@@ -456,10 +460,11 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
             securities[code] = replace(stock, name=name, status=next_status, delisted_date=None,
                                         current_issuer_listed_date=effective_on.isoformat())
         elif stock is not None:
-            securities[code] = replace(stock, status=next_status)
+            securities[code] = replace(stock, status=next_status, in_delisting_period=action == "enter_delisting_period")
     elif stock is not None and status in ("L", "P"):
         if action == "terminate":
-            securities[code] = replace(stock, status="D", delisted_date=effective_on.isoformat())
+            securities[code] = replace(stock, status="D", delisted_date=effective_on.isoformat(),
+                                       in_delisting_period=False)
         elif action == "rename":
             new_name = _security_name(item["name"], code)
             if stock.name == new_name:
@@ -497,7 +502,7 @@ def _replay_segment(
         "list": {"name", "instrument_type"}, "relist": {"name", "instrument_type"},
         "replace_issuer": {"name", "instrument_type", "previous_issuer_delisted_date"},
         "bse_selected_tier_migration": {"name", "instrument_type", "selected_tier_listed_date"},
-        "suspend_listing": set(), "resume_listing": set(),
+        "suspend_listing": set(), "resume_listing": set(), "enter_delisting_period": set(),
         "terminate": set(), "rename": {"name"}, "change_code": {"new_code"},
     }
     for event in events:
@@ -550,6 +555,7 @@ def _reconcile_market(
     rows = []
     for _, stock in sorted(securities.items()):
         row = {"market": market, **asdict(stock)}
+        del row["in_delisting_period"]
         if stock.venue_entry_date is None:
             del row["venue_entry_date"]
         if stock.current_issuer_listed_date is None:
