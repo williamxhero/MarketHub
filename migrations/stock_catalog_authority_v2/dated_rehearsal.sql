@@ -1,10 +1,34 @@
 alter table readmodel.stock_catalog_version
-    drop constraint stock_catalog_version_catalog_version_check,
-    drop constraint stock_catalog_version_authority_provider_check,
     add constraint stock_catalog_version_provenance_check check (
         (authority_provider = 'tushare' and catalog_version ~ '^mhc-v1-[0-9a-f]{64}$')
         or (authority_provider = 'exchange_catalog_v2' and catalog_version ~ '^mhc-v2-[0-9a-f]{64}$')
     );
+
+-- Direct rehearsal can still have both v1 checks. Live preparation may
+-- already have replaced the provider equality with a nonempty check.
+-- Identify obsolete checks by expression so unrelated checks keep their names.
+do $retire_v1_checks$
+declare
+    constraint_name text;
+begin
+    for constraint_name in
+        select conname
+        from pg_catalog.pg_constraint
+        where conrelid = 'readmodel.stock_catalog_version'::pg_catalog.regclass
+          and contype = 'c'
+          and pg_catalog.pg_get_expr(conbin, conrelid) in (
+              '(catalog_version ~ ''^mhc-v1-[0-9a-f]{64}$''::text)',
+              '(authority_provider = ''tushare''::text)',
+              '(''tushare''::text = authority_provider)'
+          )
+    loop
+        execute pg_catalog.format(
+            'alter table readmodel.stock_catalog_version drop constraint %I',
+            constraint_name
+        );
+    end loop;
+end;
+$retire_v1_checks$;
 
 alter table readmodel.stock_catalog_current
     add constraint stock_catalog_current_live_version_check
