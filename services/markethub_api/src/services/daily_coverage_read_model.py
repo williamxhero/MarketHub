@@ -18,7 +18,7 @@ from services.dataset_versions import STOCK_DAILY_DATASET_ID, dataset_version_fr
 from services.request_timing import record_stage_ms
 
 
-STOCK_DAILY_COVERAGE_SCOPE = "shsz_ordinary_a_v3"
+STOCK_DAILY_COVERAGE_SCOPE = "shsz_ordinary_a_v4"
 
 
 _BUILD_STATE_SQL = f"""
@@ -95,6 +95,14 @@ _REVIEWED_MARKET_ALIASES_SQL = ", ".join(
 )
 
 
+def _daily_decimal_sql(field: str) -> str:
+    # Direct float8-to-numeric casts round to 15 digits. Use PostgreSQL's
+    # round-trip text even if the caller requested fewer display digits.
+    return f"""(case when current_setting('extra_float_digits')::int > 0
+                     then daily.{field}::text::numeric
+                     else readmodel.daily_float_decimal_v4(daily.{field}) end)"""
+
+
 _COVERAGE_STATE_SELECT_SQL = f"""
 with catalog as materialized (
     select distinct on (code) market,code,listed_date,delisted_date
@@ -146,6 +154,17 @@ select expected.market,expected.code,expected.trade_date,
            and daily.open > 0 and daily.high > 0 and daily.low > 0 and daily.close > 0 and daily.volume > 0
            and greatest(daily.open,daily.high,daily.low,daily.close,daily.volume) < 'Infinity'
            and daily.volume=trunc(daily.volume)
+           and case
+               when daily.amount is null then true
+               when daily.amount > 0 and daily.amount < 'Infinity'::float8
+                    and daily.low > 0 and daily.low <= daily.high and daily.high < 'Infinity'::float8
+                    -- Bootstrap uses float8 shares, existing stores may use bigint.
+                    and daily.volume > 0 and daily.volume < 9223372036854775808
+               then {_daily_decimal_sql('amount')} between
+                        {_daily_decimal_sql('low')} * daily.volume::bigint::numeric - 0.50
+                    and {_daily_decimal_sql('high')} * daily.volume::bigint::numeric + 0.50
+               else false
+           end
            and daily.low<=least(daily.open,daily.close) and greatest(daily.open,daily.close)<=daily.high
        )::int as valid_rows
 from expected
