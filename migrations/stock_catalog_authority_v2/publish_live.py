@@ -475,24 +475,36 @@ def _prepare_live_schema(connection, publisher, lifecycle, members, tuple_row) -
     """Reuse an installed registry under the publication locks held by _publish."""
     with connection.cursor(row_factory=tuple_row) as cursor:
         # PostgreSQL checks CREATE even for CREATE TABLE IF NOT EXISTS.
-        reuse = cursor.execute(
+        installed, can_create = cursor.execute(
             """
-            select pg_catalog.to_regclass('readmodel.stock_catalog_live_admission') is not null
-               and not pg_catalog.has_schema_privilege(
-                   pg_catalog.to_regnamespace('readmodel'), 'CREATE'
-               )
+            select pg_catalog.to_regclass('readmodel.stock_catalog_live_admission') is not null,
+                   case
+                       when pg_catalog.to_regnamespace('readmodel') is null
+                         or pg_catalog.to_regnamespace('audit') is null
+                       then pg_catalog.has_database_privilege(current_database(), 'CREATE')
+                       else pg_catalog.has_schema_privilege('readmodel', 'CREATE')
+                        and pg_catalog.has_schema_privilege('audit', 'CREATE')
+                   end
             """
-        ).fetchone()[0]
-        if reuse:
-            lifecycle._verify_live_catalog_schema(
-                cursor,
-                members[DATED_SCHEMA].decode("utf-8"),
-                members[LIVE_SCHEMA].decode("utf-8"),
-                members[REHEARSAL_SCHEMA].decode("utf-8"),
-                calendar_approval=True,
+        ).fetchone()
+        if installed:
+            try:
+                lifecycle._verify_live_catalog_schema(
+                    cursor,
+                    members[DATED_SCHEMA].decode("utf-8"),
+                    members[LIVE_SCHEMA].decode("utf-8"),
+                    members[REHEARSAL_SCHEMA].decode("utf-8"),
+                    calendar_approval=True,
+                )
+                _verify_publication_support(cursor, lifecycle)
+                return
+            except LivePublicationError:
+                if not can_create:
+                    raise
+        elif not can_create:
+            raise LivePublicationError(
+                "installed catalog schema is incomplete; CREATE is required to bootstrap"
             )
-            _verify_publication_support(cursor, lifecycle)
-            return
 
     publisher._prepare_publication(connection)
     _install_schema(connection, lifecycle, members, tuple_row)

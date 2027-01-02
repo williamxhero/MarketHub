@@ -150,6 +150,49 @@ create table if not exists audit.stock_catalog_publication_attempt (
 );
 """ + _STOCK_NAME_HISTORY_DDL
 
+_PUBLICATION_RELATIONS = (
+    "readmodel.stock_catalog_version",
+    "readmodel.stock_catalog_item",
+    "readmodel.stock_catalog_current",
+    "readmodel.stock_catalog_data_version",
+    "audit.stock_catalog_publication_attempt",
+    "readmodel.stock_name_history_version",
+    "readmodel.stock_name_history_item",
+)
+_PUBLICATION_INDEXES = {
+    "stock_catalog_item_page_idx": (
+        "stock_catalog_item",
+        ["catalog_version", "code", "exchange"],
+    ),
+    "stock_catalog_data_version_retention_idx": (
+        "stock_catalog_data_version",
+        ["status", "serve_until_utc"],
+    ),
+    "stock_name_history_item_page_idx": (
+        "stock_name_history_item",
+        ["catalog_version", "code", "start_date", "end_date", "name", "market"],
+    ),
+}
+_SCHEMA_STATE_SQL = """
+select
+    (
+        pg_catalog.to_regclass('readmodel.stock_catalog_version') is not null
+        and pg_catalog.to_regclass('readmodel.stock_catalog_item') is not null
+        and pg_catalog.to_regclass('readmodel.stock_catalog_current') is not null
+        and pg_catalog.to_regclass('readmodel.stock_catalog_data_version') is not null
+        and pg_catalog.to_regclass('audit.stock_catalog_publication_attempt') is not null
+        and pg_catalog.to_regclass('readmodel.stock_name_history_version') is not null
+        and pg_catalog.to_regclass('readmodel.stock_name_history_item') is not null
+    ) as installed,
+    case
+        when pg_catalog.to_regnamespace('readmodel') is null
+          or pg_catalog.to_regnamespace('audit') is null
+        then pg_catalog.has_database_privilege(current_database(), 'CREATE')
+        else pg_catalog.has_schema_privilege('readmodel', 'CREATE')
+         and pg_catalog.has_schema_privilege('audit', 'CREATE')
+    end as can_create
+"""
+
 
 def _connect() -> psycopg.Connection[Any]:
     return psycopg.connect(
@@ -262,12 +305,104 @@ def current_stock_catalog_version(
     return CatalogCurrentVersion(str(row["catalog_version"]), str(row["activated_at_utc"]))
 
 
+def _schema_flag(row: Any, key: str, index: int) -> bool | None:
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        value = row.get(key)
+    elif isinstance(row, (tuple, list)) and len(row) > index:
+        value = row[index]
+    else:
+        value = None
+    return None if value is None else bool(value)
+
+
+def _verify_installed_publication_schema(connection: psycopg.Connection[Any]) -> None:
+    missing = connection.execute(
+        """
+        select name
+        from pg_catalog.unnest(%s::text[]) as required(name)
+        where pg_catalog.to_regclass(name) is null
+        """,
+        (list(_PUBLICATION_RELATIONS),),
+    ).fetchall()
+    if missing:
+        raise CatalogCandidateRejected("installed catalog schema is incomplete")
+    provider_check = connection.execute(
+        """
+        select pg_catalog.pg_get_expr(conbin, conrelid) as expr
+        from pg_catalog.pg_constraint
+        where conrelid = 'readmodel.stock_catalog_version'::regclass
+          and conname = 'stock_catalog_authority_provider_check'
+        """
+    ).fetchone()
+    expr = ""
+    if isinstance(provider_check, dict):
+        expr = str(provider_check.get("expr") or "")
+    elif isinstance(provider_check, (tuple, list)) and provider_check:
+        expr = str(provider_check[0] or "")
+    if "btrim(authority_provider)" not in expr:
+        raise CatalogCandidateRejected(
+            "installed catalog requires the authority provider check"
+        )
+    indexes = connection.execute(
+        """
+        select idx.relname as index_name,
+               tbl.relname as table_name,
+               array(
+                   select pg_catalog.pg_get_indexdef(idx.oid, pos, false)
+                   from pg_catalog.generate_series(1, i.indnatts) as pos
+                   order by pos
+               ) as columns
+        from pg_catalog.pg_index i
+        join pg_catalog.pg_class idx on idx.oid = i.indexrelid
+        join pg_catalog.pg_class tbl on tbl.oid = i.indrelid
+        join pg_catalog.pg_am am on am.oid = idx.relam
+        where idx.relnamespace = 'readmodel'::regnamespace
+          and idx.relname = any(%s)
+          and am.amname = 'btree'
+          and i.indisvalid and i.indisready and i.indpred is null and i.indexprs is null
+          and i.indnkeyatts = i.indnatts and not i.indisunique
+        """,
+        (list(_PUBLICATION_INDEXES),),
+    ).fetchall()
+    actual: dict[str, tuple[str, list[str]]] = {}
+    for row in indexes:
+        if isinstance(row, dict):
+            actual[str(row["index_name"])] = (str(row["table_name"]), list(row["columns"]))
+        else:
+            actual[str(row[0])] = (str(row[1]), list(row[2]))
+    if actual != {
+        name: (table, columns) for name, (table, columns) in _PUBLICATION_INDEXES.items()
+    }:
+        raise CatalogCandidateRejected("installed catalog requires the publication indexes")
+
+
 def _prepare_publication(connection: psycopg.Connection[Any]) -> None:
     # Serialize even the first registry creation, including rejected attempts.
     connection.execute(
         "select pg_advisory_xact_lock(hashtext('markethub:stock-catalog-publication'))"
     )
+    state = connection.execute(_SCHEMA_STATE_SQL).fetchone()
+    installed = _schema_flag(state, "installed", 0)
+    can_create = _schema_flag(state, "can_create", 1)
+    if installed is None and can_create is None:
+        # Unit-test doubles that only record SQL keep the historical bootstrap path.
+        connection.execute(_DDL)
+        return
+    if installed:
+        try:
+            _verify_installed_publication_schema(connection)
+            return
+        except CatalogCandidateRejected:
+            if not can_create:
+                raise
+    elif not can_create:
+        raise CatalogCandidateRejected(
+            "catalog publication schema is not installed; CREATE is required to bootstrap"
+        )
     connection.execute(_DDL)
+    _verify_installed_publication_schema(connection)
 
 
 def _record_candidate_rejection(
