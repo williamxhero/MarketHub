@@ -471,6 +471,162 @@ def _check_freshness(
     return cutoff
 
 
+def _prepare_live_schema(connection, publisher, lifecycle, members, tuple_row) -> None:
+    """Reuse an installed registry under the publication locks held by _publish."""
+    with connection.cursor(row_factory=tuple_row) as cursor:
+        # PostgreSQL checks CREATE even for CREATE TABLE IF NOT EXISTS.
+        reuse = cursor.execute(
+            """
+            select pg_catalog.to_regclass('readmodel.stock_catalog_live_admission') is not null
+               and not pg_catalog.has_schema_privilege(
+                   pg_catalog.to_regnamespace('readmodel'), 'CREATE'
+               )
+            """
+        ).fetchone()[0]
+        if reuse:
+            lifecycle._verify_live_catalog_schema(
+                cursor,
+                members[DATED_SCHEMA].decode("utf-8"),
+                members[LIVE_SCHEMA].decode("utf-8"),
+                members[REHEARSAL_SCHEMA].decode("utf-8"),
+                calendar_approval=True,
+            )
+            _verify_publication_support(cursor, lifecycle)
+            return
+
+    publisher._prepare_publication(connection)
+    _install_schema(connection, lifecycle, members, tuple_row)
+
+
+def _verify_publication_support(cursor, lifecycle) -> None:
+    """Check the base objects normally prepared alongside the live registry."""
+    lifecycle._lock_standalone_catalog_relations(
+        cursor,
+        "readmodel.stock_name_history_version",
+        "readmodel.stock_name_history_item",
+        "audit.stock_catalog_publication_attempt",
+    )
+    _verify_history_and_audit(cursor)
+    provider_check = {
+        ("stock_catalog_version", "stock_catalog_authority_provider_check"):
+            "CHECK ((btrim(authority_provider) <> ''::text))",
+    }
+    if not lifecycle._catalog_schema_checks(cursor, provider_check):
+        raise LivePublicationError("installed catalog requires the authority provider check")
+
+    indexes = {
+        "stock_catalog_item_page_idx": ("stock_catalog_item", ["catalog_version", "code", "exchange"]),
+        "stock_catalog_data_version_retention_idx": ("stock_catalog_data_version", ["status", "serve_until_utc"]),
+        "stock_name_history_item_page_idx": (
+            "stock_name_history_item", ["catalog_version", "code", "start_date", "end_date", "name", "market"]
+        ),
+    }
+    actual = cursor.execute(
+        """
+        select idx.relname, tbl.relname,
+               array(select pg_catalog.pg_get_indexdef(idx.oid, pos, false)
+                     from pg_catalog.generate_series(1, i.indnatts) as pos order by pos)
+        from pg_catalog.pg_index i
+        join pg_catalog.pg_class idx on idx.oid = i.indexrelid
+        join pg_catalog.pg_class tbl on tbl.oid = i.indrelid
+        join pg_catalog.pg_am am on am.oid = idx.relam
+        where idx.relnamespace = 'readmodel'::pg_catalog.regnamespace
+          and idx.relname = any(%s) and am.amname = 'btree'
+          and i.indisvalid and i.indisready and i.indpred is null and i.indexprs is null
+          and i.indnkeyatts = i.indnatts and not i.indisunique
+        """, (list(indexes),),
+    ).fetchall()
+    if {name: (table, columns) for name, table, columns in actual} != indexes:
+        raise LivePublicationError("installed catalog requires the publication indexes")
+
+
+def _verify_history_and_audit(cursor) -> None:
+    # An idempotent retry does not insert a new attempt or history snapshot.
+    # Check their required columns and bindings even when those writes are skipped.
+    attempt = "audit.stock_catalog_publication_attempt"
+    version = "readmodel.stock_name_history_version"
+    item = "readmodel.stock_name_history_item"
+    required = {
+        attempt: {
+            "bigint": "attempt_id",
+            "text": "catalog_version content_sha256 authority_input_id authority_content_sha256 "
+                    "prior_catalog_version result reason",
+            "integer": "candidate_count provisional_count conflict_count",
+            "boolean": "name_gate_passed",
+            "date": "fresh_through",
+            "timestamp with time zone": "source_refreshed_at_utc created_at_utc",
+        },
+        version: {
+            "text": "catalog_version content_sha256 excluded_content_sha256 status",
+            "integer": "row_count distinct_code_count catalog_row_count source_row_count excluded_row_count",
+            "timestamp with time zone": "created_at_utc",
+        },
+        item: {"text": "catalog_version market code name", "date": "start_date end_date ann_date"},
+    }
+    nullable = {"fresh_through", "source_refreshed_at_utc", "end_date", "ann_date"}
+    expected = {
+        (table, column, kind, column not in nullable)
+        for table, types in required.items()
+        for kind, columns in types.items()
+        for column in columns.split()
+    }
+    columns = cursor.execute(
+        """
+        select t.name, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull
+        from pg_catalog.unnest(%s::text[]) t(name)
+        join pg_catalog.pg_attribute a on a.attrelid = pg_catalog.to_regclass(t.name)
+        left join pg_catalog.pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+        where a.attnum > 0 and not a.attisdropped and a.attgenerated = ''
+          and (a.attname not in ('reason', 'prior_catalog_version')
+               or pg_catalog.pg_get_expr(d.adbin, d.adrelid) = pg_catalog.quote_literal(''::text) || '::text')
+          and case a.attname
+              when 'created_at_utc' then pg_catalog.pg_get_expr(d.adbin, d.adrelid) = 'clock_timestamp()'
+              when 'attempt_id' then pg_catalog.pg_get_expr(d.adbin, d.adrelid) =
+                  'nextval(' || pg_catalog.quote_literal(
+                      pg_catalog.pg_get_serial_sequence(t.name, 'attempt_id')::pg_catalog.regclass::text
+                  ) || '::regclass)'
+              else true end
+        """, (list(required),),
+    ).fetchall()
+    if not expected.issubset(columns):
+        raise LivePublicationError("installed catalog requires the audit and name history columns and defaults")
+
+    keys = cursor.execute(
+        """
+        select t.name, c.contype, array(
+                   select a.attname::text from pg_catalog.unnest(c.conkey) with ordinality k(num, ord)
+                   join pg_catalog.pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.num
+                   order by k.ord
+               ), n.nspname || '.' || r.relname, array(
+                   select a.attname::text from pg_catalog.unnest(c.confkey) with ordinality k(num, ord)
+                   join pg_catalog.pg_attribute a on a.attrelid = c.confrelid and a.attnum = k.num
+                   order by k.ord
+               )
+        from pg_catalog.unnest(%s::text[]) t(name)
+        join pg_catalog.pg_constraint c on c.conrelid = pg_catalog.to_regclass(t.name)
+        join pg_catalog.pg_index i on i.indexrelid = c.conindid
+        left join pg_catalog.pg_class r on r.oid = c.confrelid
+        left join pg_catalog.pg_namespace n on n.oid = r.relnamespace
+        where c.contype in ('p','f') and c.convalidated and not c.condeferrable
+          and coalesce((pg_catalog.to_jsonb(c)->>'conenforced')::boolean, true)
+          and i.indisvalid and i.indisunique and i.indisready
+          and (c.contype = 'p' or (c.confupdtype = 'a' and c.confdeltype = 'a' and c.confmatchtype = 's'))
+          and not exists (select from pg_catalog.pg_trigger g
+                          where g.tgconstraint = c.oid and g.tgenabled not in ('O','A'))
+        """, (list(required),),
+    ).fetchall()
+    required_keys = [
+        (attempt, "p", ["attempt_id"], None, []),
+        (version, "p", ["catalog_version"], None, []),
+        (item, "p", ["catalog_version", "market", "code", "name", "start_date"], None, []),
+        (version, "f", ["catalog_version"], "readmodel.stock_catalog_version", ["catalog_version"]),
+        (item, "f", ["catalog_version"], version, ["catalog_version"]),
+        (item, "f", ["catalog_version", "code"], "readmodel.stock_catalog_item", ["catalog_version", "code"]),
+    ]
+    if any(key not in keys for key in required_keys):
+        raise LivePublicationError("installed catalog requires the audit and name history keys")
+
+
 def _install_schema(connection, lifecycle, members, tuple_row) -> None:
     rehearsal = members[REHEARSAL_SCHEMA].decode("utf-8")
     dated = members[DATED_SCHEMA].decode("utf-8")
@@ -590,8 +746,7 @@ def _publish(args, lifecycle):
             )
             connection.execute("lock table ref.trade_calendar in share mode")
             _check_freshness(connection, target, observed, calendar_reviews)
-            publisher._prepare_publication(connection)
-            _install_schema(connection, lifecycle, members, tuple_row)
+            _prepare_live_schema(connection, publisher, lifecycle, members, tuple_row)
             publication, created = publisher.publish_live_stock_catalog_candidate(
                 connection,
                 candidate,
