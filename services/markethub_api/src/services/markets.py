@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from fastapi import HTTPException
+
 from core.config import DEFAULT_LIMIT
 from quotemux import NextTradingDaysRequest, PreviousTradingDaysRequest, QuoteMux, TradingCalendarRequest, YearlyTradingCalendarRequest
 from quotemux.models import AuctionItem, BlockTradeItem, ConnectActiveTop10Item, ConnectCapitalFlowItem, ConnectQuotaItem, DragonTigerInstitutionItem, DragonTigerItem, HotMoneyDetailItem, HotMoneyProfileItem, MarketCapitalFlowItem, TradingCalendarItem, TradingSessionItem
+from services.calendar_publications import read_published_trading_calendar
 from services.common import ensure_limit, require_exchange
 from services.market_data_version import require_market_data_version
 
@@ -15,13 +18,23 @@ def get_main_capital_flow(trade_date: str, start_date: str, end_date: str) -> li
 
 
 def get_trading_calendar(exchange: str, start_date: str, end_date: str, is_open: bool | None, data_version: str) -> list[TradingCalendarItem]:
+    exchange = require_exchange(exchange)
+    try:
+        version = require_market_data_version(data_version)
+    except HTTPException as error:
+        if error.status_code != 409 or not data_version:
+            raise
+        published = read_published_trading_calendar(data_version, exchange, start_date, end_date, is_open)
+        if published is None:
+            raise
+        return published
     return _QUOTEMUX.markets.get_trading_calendar(
         TradingCalendarRequest(
             exchange=require_exchange(exchange),
             start_date=start_date,
             end_date=end_date,
             is_open=is_open,
-            data_version=require_market_data_version(data_version),
+            data_version=version,
         )
     )
 
