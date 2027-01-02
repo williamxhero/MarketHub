@@ -487,7 +487,10 @@ def _prepare_live_schema(connection, publisher, lifecycle, members, tuple_row) -
                    end
             """
         ).fetchone()
-        if installed:
+
+    publisher._prepare_publication(connection)
+    if installed:
+        with connection.cursor(row_factory=tuple_row) as cursor:
             try:
                 lifecycle._verify_live_catalog_schema(
                     cursor,
@@ -498,15 +501,14 @@ def _prepare_live_schema(connection, publisher, lifecycle, members, tuple_row) -
                 )
                 _verify_publication_support(cursor, lifecycle)
                 return
-            except LivePublicationError:
+            except (LivePublicationError, lifecycle.EvidenceError):
                 if not can_create:
                     raise
-        elif not can_create:
-            raise LivePublicationError(
-                "installed catalog schema is incomplete; CREATE is required to bootstrap"
-            )
+    elif not can_create:
+        raise LivePublicationError(
+            "installed catalog schema is incomplete; CREATE is required to bootstrap"
+        )
 
-    publisher._prepare_publication(connection)
     _install_schema(connection, lifecycle, members, tuple_row)
 
 
