@@ -150,6 +150,181 @@ create table if not exists audit.stock_catalog_publication_attempt (
 );
 """ + _STOCK_NAME_HISTORY_DDL
 
+_PUBLICATION_RELATIONS = (
+    "readmodel.stock_catalog_version",
+    "readmodel.stock_catalog_item",
+    "readmodel.stock_catalog_current",
+    "readmodel.stock_catalog_data_version",
+    "audit.stock_catalog_publication_attempt",
+    "readmodel.stock_name_history_version",
+    "readmodel.stock_name_history_item",
+)
+_PUBLICATION_INDEXES = {
+    "stock_catalog_item_page_idx": (
+        "stock_catalog_item",
+        ["catalog_version", "code", "exchange"],
+    ),
+    "stock_catalog_data_version_retention_idx": (
+        "stock_catalog_data_version",
+        ["status", "serve_until_utc"],
+    ),
+    "stock_name_history_item_page_idx": (
+        "stock_name_history_item",
+        ["catalog_version", "code", "start_date", "end_date", "name", "market"],
+    ),
+}
+_PUBLICATION_CONSTRAINTS = {
+    ("audit.stock_catalog_publication_attempt", "stock_catalog_publication_attempt_candidate_count_check"):
+        "CHECK ((candidate_count >= 0))",
+    ("audit.stock_catalog_publication_attempt", "stock_catalog_publication_attempt_conflict_count_check"):
+        "CHECK ((conflict_count >= 0))",
+    ("audit.stock_catalog_publication_attempt", "stock_catalog_publication_attempt_provisional_count_check"):
+        "CHECK ((provisional_count >= 0))",
+    ("audit.stock_catalog_publication_attempt", "stock_catalog_publication_attempt_result_check"):
+        "CHECK ((result = ANY (ARRAY['published'::text, 'rejected'::text])))",
+    ("audit.stock_catalog_publication_attempt", "stock_catalog_publication_attempt_pkey"):
+        "PRIMARY KEY (attempt_id)",
+    ("readmodel.stock_catalog_current", "stock_catalog_current_singleton_check"):
+        "CHECK (singleton)",
+    ("readmodel.stock_catalog_current", "stock_catalog_current_catalog_version_fkey"):
+        "FOREIGN KEY (catalog_version) REFERENCES readmodel.stock_catalog_version(catalog_version)",
+    ("readmodel.stock_catalog_current", "stock_catalog_current_pkey"):
+        "PRIMARY KEY (singleton)",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_data_version_check"):
+        "CHECK ((((status = 'healthy'::text) AND (catalog_version IS NOT NULL)) OR ((status = 'quarantined'::text) AND (catalog_version IS NULL))))",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_data_version_status_check"):
+        "CHECK ((status = ANY (ARRAY['healthy'::text, 'quarantined'::text])))",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_data_version_catalog_version_fkey"):
+        "FOREIGN KEY (catalog_version) REFERENCES readmodel.stock_catalog_version(catalog_version)",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_data_version_pkey"):
+        "PRIMARY KEY (data_version)",
+    ("readmodel.stock_catalog_item", "stock_catalog_item_check"):
+        "CHECK (((list_status <> 'D'::text) OR (delist_date IS NOT NULL)))",
+    ("readmodel.stock_catalog_item", "stock_catalog_item_code_check"):
+        "CHECK ((code ~ '^[0-9]{6}$'::text))",
+    ("readmodel.stock_catalog_item", "stock_catalog_item_list_status_check"):
+        "CHECK ((list_status = ANY (ARRAY['L'::text, 'P'::text, 'D'::text])))",
+    ("readmodel.stock_catalog_item", "stock_catalog_item_name_check"):
+        "CHECK ((btrim(name) <> ''::text))",
+    ("readmodel.stock_catalog_item", "stock_catalog_item_catalog_version_fkey"):
+        "FOREIGN KEY (catalog_version) REFERENCES readmodel.stock_catalog_version(catalog_version)",
+    ("readmodel.stock_catalog_item", "stock_catalog_item_pkey"):
+        "PRIMARY KEY (catalog_version, code)",
+    ("readmodel.stock_catalog_version", "stock_catalog_authority_provider_check"):
+        "CHECK ((btrim(authority_provider) <> ''::text))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_authority_content_sha256_check"):
+        "CHECK ((authority_content_sha256 ~ '^[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_authority_input_id_check"):
+        "CHECK ((authority_input_id ~ '^[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_catalog_version_check"):
+        "CHECK ((catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_conflict_count_check"):
+        "CHECK ((conflict_count = 0))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_content_sha256_check"):
+        "CHECK ((content_sha256 ~ '^[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_provisional_count_check"):
+        "CHECK ((provisional_count >= 0))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_row_count_check"):
+        "CHECK ((row_count > 0))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_status_check"):
+        "CHECK ((status = ANY (ARRAY['healthy'::text, 'quarantined'::text])))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_pkey"):
+        "PRIMARY KEY (catalog_version)",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_content_sha256_key"):
+        "UNIQUE (content_sha256)",
+    ("readmodel.stock_name_history_item", "stock_name_history_item_check"):
+        "CHECK (((end_date IS NULL) OR (end_date >= start_date)))",
+    ("readmodel.stock_name_history_item", "stock_name_history_item_code_check"):
+        "CHECK ((code ~ '^[0-9]{6}$'::text))",
+    ("readmodel.stock_name_history_item", "stock_name_history_item_name_check"):
+        "CHECK ((btrim(name) <> ''::text))",
+    ("readmodel.stock_name_history_item", "stock_name_history_item_catalog_version_code_fkey"):
+        "FOREIGN KEY (catalog_version, code) REFERENCES readmodel.stock_catalog_item(catalog_version, code)",
+    ("readmodel.stock_name_history_item", "stock_name_history_item_catalog_version_fkey"):
+        "FOREIGN KEY (catalog_version) REFERENCES readmodel.stock_name_history_version(catalog_version)",
+    ("readmodel.stock_name_history_item", "stock_name_history_item_pkey"):
+        "PRIMARY KEY (catalog_version, market, code, name, start_date)",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_catalog_row_count_check"):
+        "CHECK ((catalog_row_count > 0))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_check"):
+        "CHECK ((distinct_code_count <= row_count))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_check1"):
+        "CHECK ((distinct_code_count <= catalog_row_count))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_check2"):
+        "CHECK ((source_row_count = (row_count + excluded_row_count)))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_content_sha256_check"):
+        "CHECK ((content_sha256 ~ '^[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_distinct_code_count_check"):
+        "CHECK ((distinct_code_count >= 0))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_excluded_content_sha256_check"):
+        "CHECK ((excluded_content_sha256 ~ '^[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_excluded_row_count_check"):
+        "CHECK ((excluded_row_count >= 0))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_row_count_check"):
+        "CHECK ((row_count >= 0))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_source_row_count_check"):
+        "CHECK ((source_row_count >= 0))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_status_check"):
+        "CHECK ((status = ANY (ARRAY['healthy'::text, 'quarantined'::text])))",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_catalog_version_fkey"):
+        "FOREIGN KEY (catalog_version) REFERENCES readmodel.stock_catalog_version(catalog_version)",
+    ("readmodel.stock_name_history_version", "stock_name_history_version_pkey"):
+        "PRIMARY KEY (catalog_version)",
+}
+_PUBLICATION_LIVE_CONSTRAINTS = {
+    ("readmodel.stock_catalog_current", "stock_catalog_current_live_admission_fk"):
+        "FOREIGN KEY (live_admission_version) REFERENCES readmodel.stock_catalog_live_admission(catalog_version)",
+    ("readmodel.stock_catalog_current", "stock_catalog_current_live_version_check"):
+        "CHECK (((catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text) OR (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text)))",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_data_version_live_catalog_check"):
+        "CHECK (((catalog_version IS NULL) OR (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text) OR (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text)))",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_mapping_live_admission_fk"):
+        "FOREIGN KEY (live_admission_version) REFERENCES readmodel.stock_catalog_live_admission(catalog_version)",
+    ("readmodel.stock_catalog_item", "stock_catalog_item_live_exchange_check"):
+        "CHECK (((catalog_version !~ '^mhc-live-v2-[0-9a-f]{64}$'::text) OR (exchange = ANY (ARRAY['SHSE'::text, 'SZSE'::text]))))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_live_admitted_check"):
+        "CHECK (((NOT live_admitted) OR (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text)))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_provenance_check"):
+        "CHECK ((((authority_provider = 'tushare'::text) AND (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)) OR ((authority_provider = 'exchange_catalog_v2'::text) AND (catalog_version ~ '^mhc-v2-[0-9a-f]{64}$'::text)) OR ((authority_provider = 'exchange_catalog_live_v2'::text) AND (catalog_version ~ '^mhc-live-v2-[0-9a-f]{64}$'::text))))",
+}
+_DATED_PROVENANCE_CHECK = (
+    "CHECK ((((authority_provider = 'tushare'::text) AND "
+    "(catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)) OR "
+    "((authority_provider = 'exchange_catalog_v2'::text) AND "
+    "(catalog_version ~ '^mhc-v2-[0-9a-f]{64}$'::text))))"
+)
+_PUBLICATION_DATED_CONSTRAINTS = {
+    ("readmodel.stock_catalog_current", "stock_catalog_current_live_version_check"):
+        "CHECK ((catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_data_version_live_catalog_check"):
+        "CHECK (((catalog_version IS NULL) OR (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_provenance_check"):
+        _DATED_PROVENANCE_CHECK,
+}
+_CATALOG_VERSION_CHECK = (
+    "readmodel.stock_catalog_version",
+    "stock_catalog_version_catalog_version_check",
+)
+_SCHEMA_STATE_SQL = """
+select
+    (
+        pg_catalog.to_regclass('readmodel.stock_catalog_version') is not null
+        and pg_catalog.to_regclass('readmodel.stock_catalog_item') is not null
+        and pg_catalog.to_regclass('readmodel.stock_catalog_current') is not null
+        and pg_catalog.to_regclass('readmodel.stock_catalog_data_version') is not null
+        and pg_catalog.to_regclass('audit.stock_catalog_publication_attempt') is not null
+        and pg_catalog.to_regclass('readmodel.stock_name_history_version') is not null
+        and pg_catalog.to_regclass('readmodel.stock_name_history_item') is not null
+    ) as installed,
+    case
+        when pg_catalog.to_regnamespace('readmodel') is null
+          or pg_catalog.to_regnamespace('audit') is null
+        then pg_catalog.has_database_privilege(current_database(), 'CREATE')
+        else pg_catalog.has_schema_privilege('readmodel', 'CREATE')
+         and pg_catalog.has_schema_privilege('audit', 'CREATE')
+    end as can_create
+"""
+
 
 def _connect() -> psycopg.Connection[Any]:
     return psycopg.connect(
@@ -262,12 +437,150 @@ def current_stock_catalog_version(
     return CatalogCurrentVersion(str(row["catalog_version"]), str(row["activated_at_utc"]))
 
 
+def _schema_flag(row: Any, key: str, index: int) -> bool | None:
+    if row is None:
+        return None
+    if isinstance(row, dict):
+        value = row.get(key)
+    elif isinstance(row, (tuple, list)) and len(row) > index:
+        value = row[index]
+    else:
+        value = None
+    return None if value is None else bool(value)
+
+
+def _verify_installed_publication_schema(connection: psycopg.Connection[Any]) -> None:
+    missing = connection.execute(
+        """
+        select name
+        from pg_catalog.unnest(%s::text[]) as required(name)
+        where pg_catalog.to_regclass(name) is null
+        """,
+        (list(_PUBLICATION_RELATIONS),),
+    ).fetchall()
+    if missing:
+        raise CatalogCandidateRejected("installed catalog schema is incomplete")
+    constraints = connection.execute(
+        """
+        select n.nspname || '.' || rel.relname as relation,
+               con.conname as constraint_name,
+               pg_catalog.pg_get_constraintdef(con.oid) as definition,
+               con.convalidated as validated
+        from pg_catalog.pg_constraint con
+        join pg_catalog.pg_class rel on rel.oid = con.conrelid
+        join pg_catalog.pg_namespace n on n.oid = rel.relnamespace
+        where n.nspname || '.' || rel.relname = any(%s)
+          and con.contype in ('c', 'p', 'f', 'u')
+        """,
+        (list(_PUBLICATION_RELATIONS),),
+    ).fetchall()
+    actual_constraints: dict[tuple[str, str], tuple[str, bool]] = {}
+    for row in constraints:
+        if isinstance(row, dict):
+            actual_constraints[(str(row["relation"]), str(row["constraint_name"]))] = (
+                str(row["definition"]),
+                bool(row["validated"]),
+            )
+        else:
+            actual_constraints[(str(row[0]), str(row[1]))] = (str(row[2]), bool(row[3]))
+    schema_row = connection.execute(
+        """
+        select
+            pg_catalog.to_regclass('readmodel.stock_catalog_live_admission') is not null as live_installed,
+            pg_catalog.to_regclass('readmodel.stock_catalog_dated_rehearsal') is not null as dated_installed
+        """
+    ).fetchone()
+    live_installed = bool(_schema_flag(schema_row, "live_installed", 0))
+    dated_installed = bool(_schema_flag(schema_row, "dated_installed", 1))
+    upgraded = live_installed or dated_installed
+    required = {
+        key: definition
+        for key, definition in _PUBLICATION_CONSTRAINTS.items()
+        if not upgraded or key != _CATALOG_VERSION_CHECK
+    }
+    if live_installed:
+        required.update(_PUBLICATION_LIVE_CONSTRAINTS)
+    elif dated_installed:
+        required.update(_PUBLICATION_DATED_CONSTRAINTS)
+    identity_ok = actual_constraints.get(_CATALOG_VERSION_CHECK) == (
+        _PUBLICATION_CONSTRAINTS[_CATALOG_VERSION_CHECK],
+        True,
+    ) or actual_constraints.get(
+        ("readmodel.stock_catalog_version", "stock_catalog_version_provenance_check")
+    ) in {
+        (_DATED_PROVENANCE_CHECK, True),
+        (
+            _PUBLICATION_LIVE_CONSTRAINTS[
+                ("readmodel.stock_catalog_version", "stock_catalog_version_provenance_check")
+            ],
+            True,
+        ),
+    }
+    if not identity_ok or any(
+        actual_constraints.get(key) != (definition, True)
+        for key, definition in required.items()
+    ):
+        raise CatalogCandidateRejected(
+            "installed catalog requires the publication constraints"
+        )
+    indexes = connection.execute(
+        """
+        select idx.relname as index_name,
+               tbl.relname as table_name,
+               array(
+                   select pg_catalog.pg_get_indexdef(idx.oid, pos, false)
+                   from pg_catalog.generate_series(1, i.indnatts) as pos
+                   order by pos
+               ) as columns
+        from pg_catalog.pg_index i
+        join pg_catalog.pg_class idx on idx.oid = i.indexrelid
+        join pg_catalog.pg_class tbl on tbl.oid = i.indrelid
+        join pg_catalog.pg_am am on am.oid = idx.relam
+        where idx.relnamespace = 'readmodel'::regnamespace
+          and idx.relname = any(%s)
+          and am.amname = 'btree'
+          and i.indisvalid and i.indisready and i.indpred is null and i.indexprs is null
+          and i.indnkeyatts = i.indnatts and not i.indisunique
+        """,
+        (list(_PUBLICATION_INDEXES),),
+    ).fetchall()
+    actual: dict[str, tuple[str, list[str]]] = {}
+    for row in indexes:
+        if isinstance(row, dict):
+            actual[str(row["index_name"])] = (str(row["table_name"]), list(row["columns"]))
+        else:
+            actual[str(row[0])] = (str(row[1]), list(row[2]))
+    if actual != {
+        name: (table, columns) for name, (table, columns) in _PUBLICATION_INDEXES.items()
+    }:
+        raise CatalogCandidateRejected("installed catalog requires the publication indexes")
+
+
 def _prepare_publication(connection: psycopg.Connection[Any]) -> None:
     # Serialize even the first registry creation, including rejected attempts.
     connection.execute(
         "select pg_advisory_xact_lock(hashtext('markethub:stock-catalog-publication'))"
     )
+    state = connection.execute(_SCHEMA_STATE_SQL).fetchone()
+    installed = _schema_flag(state, "installed", 0)
+    can_create = _schema_flag(state, "can_create", 1)
+    if installed is None and can_create is None:
+        # Unit-test doubles that only record SQL keep the historical bootstrap path.
+        connection.execute(_DDL)
+        return
+    if installed:
+        try:
+            _verify_installed_publication_schema(connection)
+            return
+        except CatalogCandidateRejected:
+            if not can_create:
+                raise
+    elif not can_create:
+        raise CatalogCandidateRejected(
+            "catalog publication schema is not installed; CREATE is required to bootstrap"
+        )
     connection.execute(_DDL)
+    _verify_installed_publication_schema(connection)
 
 
 def _record_candidate_rejection(
