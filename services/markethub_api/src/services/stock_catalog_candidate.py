@@ -11,10 +11,14 @@ from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
-from quotemux.stock_scope import stock_market_condition
+from quotemux.stock_scope import stock_market_condition, stock_in_scope
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _CODE = re.compile(r"^[0-9]{6}$")
+_AUTHORITY_IDENTITY_SOURCE = {
+    "tushare": "tushare_catalog",
+    "exchange_official": "exchange_official_catalog",
+}
 _PUBLIC_FIELDS = (
     "code",
     "name",
@@ -148,7 +152,6 @@ def _validated_evidence(
 ) -> CatalogSourceEvidence:
     if (
         evidence.format_version == "markethub-stock-authority-bundle-v2"
-        or evidence.provider == "exchange_official"
         or evidence.scope is not None
     ):
         raise CatalogCandidateRejected(
@@ -156,8 +159,8 @@ def _validated_evidence(
         )
     if evidence.format_version != "markethub-stock-authority-bundle-v1":
         raise CatalogCandidateRejected("unsupported global authority evidence version")
-    if evidence.provider != "tushare":
-        raise CatalogCandidateRejected("authoritative provider must be tushare")
+    if evidence.provider not in _AUTHORITY_IDENTITY_SOURCE:
+        raise CatalogCandidateRejected("authoritative provider is unsupported")
     if (
         _SHA256.fullmatch(evidence.input_id) is None
         or _SHA256.fullmatch(evidence.content_sha256) is None
@@ -187,9 +190,11 @@ def _validated_evidence(
     return evidence
 
 
-def _normalize_item(row: Mapping[str, object]) -> StockCatalogItem:
+def _normalize_item(
+    row: Mapping[str, object], *, expected_identity_source: str
+) -> StockCatalogItem:
     identity_source = _text(row.get("identity_source"), "identity_source", required=True)
-    if identity_source != "tushare_catalog":
+    if identity_source != expected_identity_source:
         raise CatalogCandidateRejected("authoritative identity has an unsupported provenance")
     code = _text(row.get("code"), "code", required=True)
     if _CODE.fullmatch(code) is None:
@@ -198,8 +203,8 @@ def _normalize_item(row: Mapping[str, object]) -> StockCatalogItem:
     if name == "":
         raise CatalogCandidateRejected("name must be non-empty after Unicode trim")
     exchange = _text(row.get("market"), "market", required=True)
-    if exchange == "":
-        raise CatalogCandidateRejected("market must be non-empty")
+    if exchange not in {"SHSE", "SZSE"} or not stock_in_scope(code, exchange):
+        raise CatalogCandidateRejected("market and code must be SH/SZ ordinary A-share scope")
     listing_board = _text(row.get("listing_board"), "listing_board")
     list_status = _text(row.get("list_status"), "list_status")
     delist_date = _normalize_date(row.get("delisted_date"), "delisted_date")
@@ -239,7 +244,7 @@ def build_stock_catalog_candidate(
             continue
         if identity_status != "authoritative":
             raise CatalogCandidateRejected("identity_status must be authoritative or provisional")
-        if (
+        if source.provider != "exchange_official" and (
             row.get("authority_provider") == "exchange_official"
             or row.get("identity_source") == "exchange_official_catalog"
         ):
@@ -257,7 +262,9 @@ def build_stock_catalog_candidate(
             raise CatalogCandidateRejected(
                 "authoritative row is not covered by the selected authority input"
             )
-        item = _normalize_item(row)
+        item = _normalize_item(
+            row, expected_identity_source=_AUTHORITY_IDENTITY_SOURCE[source.provider]
+        )
         if item.code in seen_codes:
             raise CatalogCandidateRejected("authoritative catalog contains duplicate code")
         seen_codes.add(item.code)
