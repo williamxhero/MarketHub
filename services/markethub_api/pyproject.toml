@@ -13,7 +13,8 @@ dependencies = [
     "pandas==2.3.3",
     "psycopg[binary]==3.3.3",
     "pyarrow==21.0.0",
-    "quotemux @ git+https://github.com/williamxhero/QuoteMux.git@44a407df4b0bdf3f22f6b1c9913d27c0ce683353",
+    "quotemux @ git+https://github.com/williamxhero/QuoteMux.git@b3edeaad23441f5ab449f78fd46d395f3344b17e",
+    "quotemux-packages @ git+https://github.com/williamxhero/QuoteMux_Packages.git@79e63d29a2f44fb0ffcd84c7d5be09164dadb6ca",
     "uvicorn[standard]==0.35.0",
 ]
 
@@ -23,4 +24,9 @@ py-modules = ["data_threads", "main", "openapi_docs"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["core*", "routers*", "services*"]
+include = ["core*", "routers*", "services*", "static"]
+namespaces = true
+
+[tool.setuptools.package-data]
+services = ["data_health_checks.json"]
+static = ["index.html", "favicon.svg"]

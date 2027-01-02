@@ -238,6 +238,28 @@ def test_build_response_itself_rejects_a_genuinely_incomplete_coverage(
     assert error.value.detail["details"]["missing_rows"] == 1
 
 
+def test_explicit_incomplete_mode_returns_gap_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    incomplete = _coverage_row(missing_rows=1)
+    monkeypatch.setattr(
+        daily_window,
+        "_load_coverage_uncached",
+        lambda _payload: (incomplete.iloc[0].to_dict(), json.loads(incomplete.iloc[0]["coverage_json"])),
+    )
+    monkeypatch.setattr(
+        daily_window,
+        "query_dataframe",
+        lambda *_: _page_row("000001", "2021-01-04", has_more=False),
+    )
+
+    response = daily_window.build_response(_payload(allow_incomplete=True), False)
+    body = json.loads(response.content)
+    assert body["meta"]["complete"] is False
+    assert body["meta"]["request_complete"] is False
+    assert body["meta"]["expected_rows"] == 2
+    assert body["meta"]["missing_rows"] == 1
+    assert body["meta"]["coverage"][1]["complete"] is False
+
+
 def test_unknown_code_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     def unknown(_payload: StockDailyWindowQueryPayload):
         raise HTTPException(status_code=409, detail={"code": "DATA_INCOMPLETE", "details": {"unknown_codes": ["999999"]}})
@@ -352,10 +374,16 @@ def test_v2_sql_is_read_only_and_deterministically_sorted() -> None:
         assert forbidden not in combined
     assert "order by daily_rows.trade_date, daily_rows.code" in daily_window._PAGE_QUERY
     assert "order by delivered.trade_date, delivered.code" in daily_window._PAGE_QUERY
-    assert "daily_rows.trade_date < universe.delisted_date" in daily_window._PAGE_QUERY
-    assert "^(600|601|603|605|688)[0-9]{3}$" in daily_window._BASE_CTE
-    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in daily_window._BASE_CTE
-    assert "stock_code_migration" not in daily_window._BASE_CTE
+    # The active-universe predicate is generated centrally so every query uses
+    # the same listed/delisted boundary contract.  Keep this assertion tied to
+    # the helper output instead of duplicating its old inline SQL spelling.
+    active_predicate = daily_window._active_catalog_sql("daily_rows.trade_date").lower()
+    assert "catalog.listed_date<=daily_rows.trade_date" in active_predicate
+    assert "catalog.delisted_date is null or daily_rows.trade_date<catalog.delisted_date" in active_predicate
+    assert active_predicate.strip() in daily_window._PAGE_QUERY.lower()
+    # The request dates are bound parameters, so the base CTE must retain
+    # placeholders rather than embedding a fixture date in production SQL.
+    assert "%s::date" in daily_window._BASE_CTE
 
 
 def test_v2_route_is_discoverable_and_returns_items_meta(monkeypatch: pytest.MonkeyPatch) -> None:

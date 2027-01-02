@@ -36,6 +36,7 @@ from quotemux.store.default_update_policy import cache_enabled_from_ttl_days as 
 from quotemux.store.postgres import CACHE_NEVER_EXPIRE_TTL_SECONDS, _coverage_mode_for_capability, _key_fields_for_capability, _request_scope_fields_for_capability, _time_field_for_capability
 from quotemux.store.timeout_admin import QuoteMuxTimeoutAdmin
 from services.minute_coverage_read_model import finalize_stock_1m_daily_coverage_state
+from services.daily_coverage_read_model import ensure_current_stock_daily_coverage
 from services.dataset_versions import require_current
 from services.futures_repair_evidence import ManagedBackAdjustedRepairEvidenceRegistry
 from services.futures_1m_completeness import (
@@ -72,6 +73,7 @@ _CACHE_ADMIN = QuoteMuxCacheAdmin()
 _TIMEOUT_ADMIN = QuoteMuxTimeoutAdmin()
 _CAPTURE_ADMIN: QuoteMuxCaptureAdmin | None = None
 _WARMUP_RUNNER_LOCK = threading.Lock()
+_WARMUP_SCHEMA_LOCK = threading.Lock()
 
 WARMUP_TASK_STATUS_QUEUED = 'queued'
 WARMUP_TASK_STATUS_RUNNING = 'running'
@@ -89,8 +91,6 @@ WARMUP_FINISHED_ITEM_STATUSES = (WARMUP_ITEM_STATUS_SUCCESS, WARMUP_ITEM_STATUS_
 WARMUP_SCHEMA_SQL = (
     "create table if not exists admin_warmup_tasks (task_id text primary key, status text not null, created_at timestamp without time zone not null default now(), started_at timestamp without time zone, finished_at timestamp without time zone, error_message text not null default '')",
     "create table if not exists admin_warmup_items (task_id text not null references admin_warmup_tasks(task_id) on delete cascade, position integer not null, capability_id text not null, status text not null, capture_run_id bigint, started_at timestamp without time zone, finished_at timestamp without time zone, error_message text not null default '', detail_json jsonb not null default '{}'::jsonb, primary key (task_id, position))",
-    "alter table if exists admin_warmup_tasks add column if not exists created_at timestamp without time zone not null default now(), add column if not exists started_at timestamp without time zone, add column if not exists finished_at timestamp without time zone, add column if not exists error_message text not null default ''",
-    "alter table if exists admin_warmup_items add column if not exists capture_run_id bigint, add column if not exists started_at timestamp without time zone, add column if not exists finished_at timestamp without time zone, add column if not exists error_message text not null default '', add column if not exists detail_json jsonb not null default '{}'::jsonb",
     "create index if not exists idx_admin_warmup_tasks_created_at on admin_warmup_tasks (created_at desc)",
     "create index if not exists idx_admin_warmup_tasks_status on admin_warmup_tasks (status, created_at desc)",
     "create index if not exists idx_admin_warmup_items_task_position on admin_warmup_items (task_id, position asc)",
@@ -98,8 +98,7 @@ WARMUP_SCHEMA_SQL = (
 
 _WARMUP_SCHEMA_READY = False
 _WARMUP_SCHEMA_FAILED = False
-_WARMUP_SCHEMA_ERROR = ''
-_WARMUP_SCHEMA_LOCK = threading.Lock()
+_WARMUP_SCHEMA_ERROR = ""
 
 
 def _swagger_operation_href(api_path: str, openapi_schema: dict[str, object] | None) -> str:
@@ -138,24 +137,6 @@ def _api_doc_payloads(api_paths: tuple[str, ...], payloads_by_path: dict[str, di
 
 def _runtime():
     return get_config_runtime()
-
-
-def _ensure_warmup_capture_storage(capability_id: str) -> str:
-    """Initialize cache and capture policy rows before a warmup request runs."""
-    root_capability_id = get_capability_config_root(capability_id)
-    try:
-        cache_policy = _CACHE_ADMIN.get_policy(root_capability_id)
-    except Exception as exc:
-        raise RuntimeError(f'预热缓存策略存储初始化失败: {root_capability_id}: {exc}') from exc
-    if not isinstance(cache_policy, dict) or str(cache_policy.get('capability_id', '')) != root_capability_id:
-        raise RuntimeError(f'预热缓存策略缺失: {root_capability_id}')
-    try:
-        capture_policy = _capture_admin().get_policy(root_capability_id)
-    except Exception as exc:
-        raise RuntimeError(f'预热采集策略存储初始化失败: {root_capability_id}: {exc}') from exc
-    if not isinstance(capture_policy, dict) or str(capture_policy.get('capability_id', '')) != root_capability_id:
-        raise RuntimeError(f'预热采集策略缺失: {root_capability_id}')
-    return root_capability_id
 
 
 def _capture_admin():
@@ -1436,11 +1417,19 @@ def get_data_repair(repair_task_id: int) -> dict[str, object]:
     }
 
 
-def run_due_captures(due_owner: str = "") -> list[dict[str, object]]:
+def run_due_captures(due_owner: str = "", max_duration_seconds: int = 900) -> list[dict[str, object]]:
     capture_admin = _capture_admin()
-    dispatch = capture_admin.run_due_captures
-    if due_owner:
-        dispatch = partial(dispatch, due_owner=due_owner)
+
+    def dispatch() -> tuple[dict[str, object], ...]:
+        if due_owner:
+            return capture_admin.run_due_captures(
+                due_owner=due_owner,
+                max_duration_seconds=max_duration_seconds,
+            )
+        if max_duration_seconds != 900:
+            return capture_admin.run_due_captures(max_duration_seconds=max_duration_seconds)
+        return capture_admin.run_due_captures()
+
     results = list(run_with_memory_log("capture.run_due", {"source": "admin_runtime"}, dispatch))
     _finalize_capture_read_models(results)
     return results
@@ -1450,11 +1439,30 @@ def get_due_concept_quote_run(run_id: int, due_owner: str) -> dict[str, object] 
     return _capture_admin().get_due_concept_quote_run(run_id, due_owner)
 
 
+def get_due_concept_quote_failure(
+    run_id: int, due_owner: str, planned_time: datetime
+) -> dict[str, object] | None:
+    return _capture_admin().get_due_concept_quote_failure(run_id, due_owner, planned_time)
+
+
+def get_due_concept_quote_failure_for_owner(due_owner: str) -> dict[str, object] | None:
+    return _capture_admin().get_due_concept_quote_failure_for_owner(due_owner)
+
+
 def _finalize_capture_read_models(results: tuple[dict[str, object], ...] | list[dict[str, object]]) -> None:
     for result in results:
         if str(result.get("status", "")) != "success":
             continue
         capability_id = get_capability_config_root(str(result.get("capability_id", "")))
+        if capability_id == "stocks.quotes.daily":
+            # Daily-window is fail-closed on the coverage read model.  A
+            # successful daily capture or repair must therefore materialize
+            # the corresponding coverage state before callers can observe the
+            # new dataset version.
+            result["read_model_finalization"] = {
+                "stock_daily_coverage": ensure_current_stock_daily_coverage(),
+            }
+            continue
         if capability_id == "stocks.quotes.intraday":
             finalize_stock_1m_daily_coverage_state()
             return
@@ -1509,35 +1517,46 @@ def _serialize_datetime(value: object) -> str:
 
 def _ensure_warmup_schema() -> bool:
     global _WARMUP_SCHEMA_ERROR, _WARMUP_SCHEMA_FAILED, _WARMUP_SCHEMA_READY
-    if _WARMUP_SCHEMA_READY:
-        return True
     with _WARMUP_SCHEMA_LOCK:
         if _WARMUP_SCHEMA_READY:
             return True
-        # A failed attempt can be caused by a temporary connection or pool
-        # outage.  Keep the diagnostic flag, but allow the next request to
-        # retry instead of permanently disabling the warmup API for this
-        # process.
-        _WARMUP_SCHEMA_ERROR = ''
-        for position, statement in enumerate(WARMUP_SCHEMA_SQL, start=1):
+        _WARMUP_SCHEMA_ERROR = ""
+        for index, statement in enumerate(WARMUP_SCHEMA_SQL, start=1):
             try:
-                statement_ok = execute_sql(statement)
+                succeeded = execute_sql(statement)
             except Exception as exc:
-                statement_ok = False
-                _WARMUP_SCHEMA_ERROR = f'warmup schema DDL {position}/{len(WARMUP_SCHEMA_SQL)} raised {type(exc).__name__}: {exc}'
-            if not statement_ok:
-                if _WARMUP_SCHEMA_ERROR == '':
-                    _WARMUP_SCHEMA_ERROR = f'warmup schema DDL {position}/{len(WARMUP_SCHEMA_SQL)} returned false'
                 _WARMUP_SCHEMA_FAILED = True
+                _WARMUP_SCHEMA_ERROR = f"DDL {index}/{len(WARMUP_SCHEMA_SQL)} 执行失败: {exc}"
+                return False
+            if not succeeded:
+                _WARMUP_SCHEMA_FAILED = True
+                _WARMUP_SCHEMA_ERROR = f"DDL {index}/{len(WARMUP_SCHEMA_SQL)} 执行失败"
                 return False
         _WARMUP_SCHEMA_READY = True
         _WARMUP_SCHEMA_FAILED = False
-        _WARMUP_SCHEMA_ERROR = ''
         return True
 
 
 def _warmup_schema_failure_message() -> str:
-    return _WARMUP_SCHEMA_ERROR or 'warmup schema 初始化失败'
+    return _WARMUP_SCHEMA_ERROR
+
+
+def _ensure_warmup_capture_storage(capability_id: str) -> str:
+    root_capability_id = get_capability_config_root(capability_id)
+    try:
+        cache_policy = _CACHE_ADMIN.get_policy(root_capability_id)
+    except (KeyError, RuntimeError):
+        cache_policy = None
+    if cache_policy is None:
+        raise RuntimeError(f"预热缓存策略缺失: {root_capability_id}")
+    capture_admin = _capture_admin()
+    try:
+        capture_policy = capture_admin.get_policy(root_capability_id)
+    except (KeyError, RuntimeError):
+        capture_policy = None
+    if capture_policy is None:
+        raise RuntimeError(f"预热采集策略缺失: {root_capability_id}")
+    return root_capability_id
 
 
 def _normalize_warmup_capability_ids(capability_ids: tuple[str, ...]) -> tuple[str, ...]:
@@ -1646,7 +1665,7 @@ def get_warmup_task(task_id: str) -> dict[str, object]:
 def create_warmup_task(capability_ids: tuple[str, ...]) -> dict[str, object]:
     normalized_ids = _normalize_warmup_capability_ids(capability_ids)
     if not _ensure_warmup_schema():
-        raise RuntimeError(_warmup_schema_failure_message())
+        raise RuntimeError('warmup schema 初始化失败')
     active_rows = query_dataframe(
         'select task_id from admin_warmup_tasks where status in (%s, %s) order by created_at desc limit 1',
         WARMUP_ACTIVE_TASK_STATUSES,
@@ -1665,7 +1684,7 @@ def create_warmup_task(capability_ids: tuple[str, ...]) -> dict[str, object]:
 
 def run_warmup_task(task_id: str) -> dict[str, object]:
     if not _ensure_warmup_schema():
-        raise RuntimeError(_warmup_schema_failure_message())
+        raise RuntimeError('warmup schema 初始化失败')
     with _WARMUP_RUNNER_LOCK:
         execute_sql(
             'update admin_warmup_tasks set status = %s, started_at = coalesce(started_at, now()), error_message = %s where task_id = %s and status = %s',
@@ -1681,8 +1700,8 @@ def run_warmup_task(task_id: str) -> dict[str, object]:
             (WARMUP_ITEM_STATUS_RUNNING, '', task_id, int(item_row['position'])),
         )
         try:
-            root_capability_id = _ensure_warmup_capture_storage(str(item_row['capability_id']))
-            capture_result = run_capture(root_capability_id)
+            _ensure_warmup_capture_storage(str(item_row['capability_id']))
+            capture_result = run_capture(str(item_row['capability_id']))
             capture_status = str(capture_result.get('status', ''))
             item_status = WARMUP_ITEM_STATUS_SUCCESS if capture_status == 'success' else WARMUP_ITEM_STATUS_SKIPPED if capture_status == 'skipped' else WARMUP_ITEM_STATUS_FAILED
             detail_json = {

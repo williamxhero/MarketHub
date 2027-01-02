@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import anyio
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, status
 
-from services.data_health import get_data_health, run_data_health_check
+from services.data_health import (
+    get_data_health,
+    get_data_health_job,
+    run_data_health_check,
+    start_data_health_check,
+)
 
 
 router = APIRouter()
@@ -46,3 +51,24 @@ async def api_data_health() -> dict[str, object]:
 )
 async def api_data_health_run() -> dict[str, object]:
     return await anyio.to_thread.run_sync(run_data_health_check)
+
+
+@router.post(
+    "/api/data-health/run-async",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="后台执行 MarketHub 数据健康检查",
+    description="立即返回后台任务凭据，任务完成后写入与同步检查相同的 latest.json 快照。",
+)
+async def api_data_health_run_async() -> dict[str, object]:
+    return start_data_health_check()
+
+
+@router.get(
+    "/api/data-health/jobs/{job_id}",
+    summary="读取后台数据健康任务状态",
+)
+async def api_data_health_job(job_id: str) -> dict[str, object]:
+    job = get_data_health_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="data health job not found")
+    return job

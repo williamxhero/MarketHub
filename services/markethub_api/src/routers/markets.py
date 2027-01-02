@@ -2,11 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from fastapi import APIRouter, Query
-
 from data_threads import run_data_task
-from services import markets
+from fastapi import APIRouter, HTTPException, Query
 
+from services import markets
 
 router = APIRouter()
 
@@ -93,6 +92,40 @@ async def api_market_open_auctions(codes: str = Query("", description='股票代
     return await run_data_task(_dump_item_list, markets.get_open_auctions, (codes, trade_date, instrument_type))
 
 
-@router.get("/api/markets/trading/sessions", summary='返回交易时段定义', description='`GET` 返回交易时段定义。\n\n## 查询参数\n\n- `codes`（类型：`str`）：股票代码列表，逗号分隔；不传时返回默认交易时段定义。\n\n## 返回类型\n\n顶层返回 `list[TradingSessionItem]`。\n\n## 返回字段\n\n- `code`（`str`）：证券代码。\n- `session_name`（`str`）：交易时段名称，如集合竞价、连续竞价。\n- `start_time`（`str`）：开始时间。\n- `end_time`（`str`）：结束时间。\n- `timezone`（`str`）：时区标识。')
-async def api_market_sessions(codes: str = Query("", description='股票代码列表，逗号分隔；不传时返回默认交易时段定义。')) -> list[dict[str, object]]:
-    return await run_data_task(_dump_item_list, markets.get_sessions, (codes,))
+_SESSION_CODES = "沪深普通 A 股代码，多个代码用逗号分隔。省略或留空时返回 409。"
+
+
+@router.get(
+    "/api/markets/trading/sessions",
+    summary="返回交易时段定义",
+    description=(
+        "按代码读取本地已验证的交易时段。每只股票返回五个时段，按代码和开始时间排序。"
+        "重复代码只返回一份。查询不会触发采集。\n\n"
+        f"- `codes` {_SESSION_CODES}\n"
+        "- 任一股票缺少完整时段时，整个请求返回 409。包含范围外代码或市场冲突时返回 422。\n"
+        "- 每条记录包含股票代码 `code`、时段名称 `session_name`、开始时间 `start_time`、"
+        "结束时间 `end_time` 和时区 `timezone`。"
+    ),
+    responses={
+        409: {"description": "DATA_INCOMPLETE，未指定代码或本地缺少完整时段。"},
+        422: {"description": "VALIDATION_FAILED，代码无效或不属于沪深普通 A 股。"},
+    },
+)
+async def api_market_sessions(codes: str = Query("", description=_SESSION_CODES)) -> list[dict[str, object]]:
+    try:
+        return await run_data_task(_dump_item_list, markets.get_sessions, (codes,))
+    except HTTPException as exc:
+        if exc.status_code != 409 or not isinstance(exc.detail, dict) or exc.detail.get("code") != "DATA_INCOMPLETE":
+            raise
+        # The admin repair endpoint does not accept trading-session requests.
+        raw_details = exc.detail.get("details")
+        details = dict(raw_details) if isinstance(raw_details, dict) else {}
+        details.pop("repair_endpoint", None)
+        details["capability_id"] = "markets.trading.sessions"
+        message = (
+            "所请求的 codes 缺少完整交易时段，请联系数据维护人员按代码补采。"
+            if codes.strip() else "请在 codes 中指定沪深普通 A 股代码。"
+        )
+        raise HTTPException(
+            status_code=409, detail={**exc.detail, "message": message, "details": details}, headers=exc.headers,
+        ) from exc

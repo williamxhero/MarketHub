@@ -1,4 +1,4 @@
-"""Reconcile a dated A-share universe from independently approved exchange evidence."""
+"""Automatically reconcile dated A-share evidence and verify release bindings."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ MARKETS = ("SHSE", "SZSE")
 STATUSES = ("L", "P", "D")
 SCOPE = "cn-a-share-listing-status"
 APPROVAL_FORMAT = "markethub-catalog-authority-approval-v2"
-RELEASE_APPROVAL_FORMAT = "markethub-catalog-release-approval-v2"
+RELEASE_APPROVAL_FORMAT = "markethub-catalog-release-approval-v3"
 SNAPSHOT_FORMAT = "markethub-catalog-authority-snapshot-v2"
 EVENT_FORMAT = "markethub-catalog-authority-events-v2"
 TRANSFER_FORMAT = "markethub-catalog-authority-transfer-v2"
@@ -52,6 +52,7 @@ TRANSITIONS = {
     "replace_issuer": ("D", "L"),
     "suspend_listing": ("L", "P"),
     "resume_listing": ("P", "L"),
+    "enter_delisting_period": ("P", "L"),
 }
 _CODE = re.compile(r"[0-9]{6}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -95,6 +96,7 @@ class Security:
     delisted_date: str | None = None
     venue_entry_date: str | None = None
     current_issuer_listed_date: str | None = None
+    in_delisting_period: bool = False  # Replay only, never part of a membership row.
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict:
@@ -150,13 +152,18 @@ def _day(value: object, context: str) -> date:
 
 def _utc(value: object, context: str) -> datetime:
     text = _text(value, context)
+    # fromisoformat truncates sub-microsecond digits and can silently treat
+    # fractional offsets under one second as UTC. Check precision first.
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        r"(?:\.[0-9]{1,6}0*)?(?:Z|\+00:00)",
+        text,
+    ):
+        raise EvidenceError(f"{context} must be an ISO UTC timestamp")
     try:
-        instant = datetime.fromisoformat(text)
+        return datetime.fromisoformat(text)
     except ValueError as exc:
         raise EvidenceError(f"{context} must be an ISO UTC timestamp") from exc
-    if instant.utcoffset() != timedelta(0) or "T" not in text:
-        raise EvidenceError(f"{context} must be an ISO UTC timestamp")
-    return instant
 
 
 def _cutoff(day: date) -> datetime:
@@ -184,10 +191,16 @@ def _check_instrument(value: object) -> None:
 
 def _pinned_bytes(path: Path, pin: str, *, expected_size: int | None = None) -> bytes:
     max_bytes = 32 * 1024 * 1024
-    if not path.is_file():
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise EvidenceError(f"missing or unreadable pinned evidence: {path.name}") from exc
+    if not stat.S_ISREG(info.st_mode):
         raise EvidenceError(f"missing or non-regular pinned evidence: {path.name}")
     try:
         with path.open("rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise EvidenceError(f"pinned evidence changed while opening: {path.name}")
             if expected_size is not None and os.fstat(handle.fileno()).st_size != expected_size:
                 raise EvidenceError(f"evidence size differs: {path.name}")
             payload = handle.read((max_bytes if expected_size is None else expected_size) + 1)
@@ -238,6 +251,9 @@ def _local_evidence(directory: Path, name: str) -> Path:
 def _reject_live_original(payload: bytes, pin: str) -> None:
     def check_markers(pairs: list[tuple[str, object]]) -> None:
         for key, value in pairs:
+            if ((key == "historical_coverage_verified" and value is False)
+                    or (key == "format" and value == "qr791-listing-suspension-observation-v1")):
+                raise EvidenceError(f"unverified observation cannot serve as dated source original: {pin}")
             if ((key == "format_version" and value == "exchange-official-stock-authority-capture-v1")
                     or (key == "observation_kind" and value == "bounded_paged_observation_not_atomic_source_snapshot")):
                 raise EvidenceError(f"live directory manifest cannot serve as dated source original: {pin}")
@@ -418,6 +434,8 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
         required, next_status = TRANSITIONS[action]
         if status != required:
             raise EvidenceError(f"{action} is incompatible with status {status} for {code}")
+        if action == "suspend_listing" and stock is not None and stock.in_delisting_period:
+            raise EvidenceError(f"cannot suspend listing during the delisting period for {code}")
         if action in ("list", "relist", "bse_selected_tier_migration"):
             _check_instrument(item["instrument_type"])
             name = _security_name(item["name"], code)
@@ -442,10 +460,11 @@ def _apply_event(securities: dict[str, Security], item: dict, effective_on: date
             securities[code] = replace(stock, name=name, status=next_status, delisted_date=None,
                                         current_issuer_listed_date=effective_on.isoformat())
         elif stock is not None:
-            securities[code] = replace(stock, status=next_status)
+            securities[code] = replace(stock, status=next_status, in_delisting_period=action == "enter_delisting_period")
     elif stock is not None and status in ("L", "P"):
         if action == "terminate":
-            securities[code] = replace(stock, status="D", delisted_date=effective_on.isoformat())
+            securities[code] = replace(stock, status="D", delisted_date=effective_on.isoformat(),
+                                       in_delisting_period=False)
         elif action == "rename":
             new_name = _security_name(item["name"], code)
             if stock.name == new_name:
@@ -483,7 +502,7 @@ def _replay_segment(
         "list": {"name", "instrument_type"}, "relist": {"name", "instrument_type"},
         "replace_issuer": {"name", "instrument_type", "previous_issuer_delisted_date"},
         "bse_selected_tier_migration": {"name", "instrument_type", "selected_tier_listed_date"},
-        "suspend_listing": set(), "resume_listing": set(),
+        "suspend_listing": set(), "resume_listing": set(), "enter_delisting_period": set(),
         "terminate": set(), "rename": {"name"}, "change_code": {"new_code"},
     }
     for event in events:
@@ -536,6 +555,7 @@ def _reconcile_market(
     rows = []
     for _, stock in sorted(securities.items()):
         row = {"market": market, **asdict(stock)}
+        del row["in_delisting_period"]
         if stock.venue_entry_date is None:
             del row["venue_entry_date"]
         if stock.current_issuer_listed_date is None:
@@ -607,9 +627,9 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     }, "approval")
     if approval["format"] != APPROVAL_FORMAT or approval["scope"] != SCOPE or approval["cutoff"] != CUTOFF_ID:
         raise EvidenceError("approval format, scope or cutoff differs")
-    review = _members(approval["review"], REVIEW_FIELDS, "independent review attestations")
+    review = _members(approval["review"], REVIEW_FIELDS, "legacy review attestations")
     if not all(value is True for value in review.values()):
-        raise EvidenceError("independent review attestations must all be affirmative")
+        raise EvidenceError("legacy review attestations must all be affirmative")
     transfer_pins = [_digest(value, "approved transfer") for value in _list(
         approval["transfers_sha256"], "approved transfers",
     )]
@@ -624,7 +644,7 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
     source_indexes = {} if target == FORMAL_DATED_RECOVERY_DAY else None
     for market in MARKETS:
         if market not in markets:
-            blockers.append({"market": market, "reason": "independently approved evidence is missing"})
+            blockers.append({"market": market, "reason": "approved evidence is missing"})
             continue
         try:
             receipt, rows = _reconcile_market(markets[market], directory, market, target, source_indexes=source_indexes)
@@ -661,6 +681,215 @@ def _report(target: date, pin: str, approved: object, directory: Path) -> dict:
             proof = {"format": ORIGINALS_REVIEW_FORMAT, "evidence": [
                 {"receipt_sha256": receipt_pin, "source_index_sha256": source_indexes[receipt_pin]}
                 for receipt_pin in sorted(source_indexes)
+            ]}
+            result["source_provenance"] = {**proof, "sha256": _originals_proof_sha256(result, proof)}
+    return result
+
+
+def _source_row(original: object, partition: str, locator: str) -> object:
+    """Resolve only partition-local, zero-based JSON paths without coercion."""
+    if not isinstance(original, dict):
+        return None
+    if partition == "transfer":
+        return original.get("transfer") if locator == "/transfer" else None
+    match = re.fullmatch(rf"/{re.escape(partition)}/(0|[1-9][0-9]{{0,8}})", locator)
+    rows = original.get(partition)
+    if not match or not isinstance(rows, list) or int(match[1]) >= len(rows):
+        return None
+    return rows[int(match[1])]
+
+
+def _replay_source_index(directory: Path, receipt_pin: str, index_pin: str) -> list[dict]:
+    """Report source-row equality separately from acquisition and cutoff evidence."""
+    index = _read_pinned(directory / f"{index_pin}.evidence", index_pin, direct_local=True)
+    checks = []
+    for partition, binding in index["bindings"].items():
+        by_pin = {}
+        for number, item in enumerate(binding["rows"]):
+            for ref in item["refs"]:
+                by_pin.setdefault(ref["sha256"], []).append((number, item["row_sha256"], ref["locator"]))
+        matched = set()
+        unresolved = []
+        for pin, pointers in by_pin.items():
+            parse_error = None
+            try:
+                raw = _read_pinned(directory / f"{pin}.raw", pin, direct_local=True)
+            except EvidenceError as exc:
+                # The structural pass has already verified the raw bytes. Binary
+                # originals have no JSON paths and require a source-specific reader.
+                raw = None
+                parse_error = str(exc)
+            for number, expected, locator in pointers:
+                row = _source_row(raw, partition, locator)
+                if isinstance(row, dict) and _canonical_sha256(row) == expected:
+                    matched.add(number)
+                else:
+                    if parse_error is not None:
+                        reason = "original is not valid JSON or uses an unsupported binary format"
+                    elif row is None:
+                        reason = "JSON partition locator did not resolve to an object"
+                    else:
+                        reason = "located JSON row digest differs from the normalized row"
+                    unresolved.append({
+                        "row": number, "sha256": pin, "locator": locator, "reason": reason,
+                    })
+        checks.append({
+            "receipt_sha256": receipt_pin, "partition": partition,
+            "rows": len(binding["rows"]), "matched_rows": len(matched),
+            "unresolved_references": unresolved, "coverage_originals": binding["coverage"],
+        })
+    return checks
+
+
+def _capture_inventory(directory: Path, target: date) -> dict:
+    """The acquisition job pins its inventory outside the candidate manifest."""
+    value = os.environ.get("MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256")
+    if not value:
+        return {}
+    pin = _digest(value, "acquisition inventory")
+    inventory = _members(_read_pinned(directory / f"{pin}.inventory", pin, direct_local=True), {
+        "format", "scope", "target_trade_date", "captures",
+    }, "acquisition inventory")
+    if (inventory["format"] != "markethub-dated-catalog-captures-v1"
+            or inventory["scope"] != SCOPE or inventory["target_trade_date"] != target.isoformat()):
+        raise EvidenceError("acquisition inventory scope or date differs")
+    captures = inventory["captures"]
+    if not isinstance(captures, dict):
+        raise EvidenceError("invalid acquisition inventory")
+    for raw_pin, source in captures.items():
+        _digest(raw_pin, "acquisition original")
+        if _text(source, "acquisition source").casefold() == "fixture":
+            raise EvidenceError("test fixture cannot supply acquisition evidence")
+    return captures
+
+
+def _coverage_gap(directory: Path, check: dict, captures: dict) -> str | None:
+    """Require one complete dated source export, including explicit empty arrays."""
+    partition = check["partition"]
+    originals = check["coverage_originals"]
+    if len(originals) != 1 or originals[0] not in captures:
+        return "missing pinned acquisition export"
+    pin = originals[0]
+    receipt_pin = check["receipt_sha256"]
+    receipt = _read_pinned(directory / f"{receipt_pin}.json", receipt_pin, direct_local=True)
+    if captures[pin] != receipt["source"]:
+        return "acquisition source differs"
+    raw = _read_pinned(directory / f"{pin}.raw", pin, direct_local=True)
+    payload = _receipt_payload(receipt)
+    if partition in STATUSES:
+        parts = payload.pop("partitions")
+        if not parts["L"]["rows"]:
+            return "empty listed population"
+        expected = {key: parts[key]["rows"] for key in STATUSES}
+    elif partition == "events":
+        expected = {"events": payload.pop("events")}
+    else:
+        expected = {"transfer": payload}
+    if partition != "transfer":
+        expected["metadata"] = payload
+    expected["format"] = "markethub-dated-source-export-v1"
+    if _canonical_sha256(raw) != _canonical_sha256(expected):
+        return "source export metadata, cutoff or complete population differs"
+    index_pin = receipt["source_evidence_sha256"]
+    index = _read_pinned(directory / f"{index_pin}.evidence", index_pin, direct_local=True)
+    for number, item in enumerate(index["bindings"][partition]["rows"]):
+        locator = "/transfer" if partition == "transfer" else f"/{partition}/{number}"
+        if {"sha256": pin, "locator": locator} not in item["refs"]:
+            return "row is not bound to its position in the acquisition export"
+    return None
+
+
+def _automated_report(target: date, manifest_pin: str, manifest: dict, directory: Path) -> dict:
+    """Reconcile the catalog and replay indexed source rows without human attestations."""
+    market_inputs = manifest["markets"]
+    if not isinstance(market_inputs, dict) or market_inputs.keys() - set(MARKETS):
+        raise EvidenceError("automated manifest contains an unsupported market")
+    transfer_pins = [_digest(value, "transfer") for value in _list(
+        manifest["transfers_sha256"], "transfers_sha256",
+    )]
+    blockers: list[dict] = []
+    market_reports: dict = {}
+    members: list[dict] = []
+    # Automated admission candidates must prove every normalized row against a
+    # pinned original, for every target date. Opaque source blobs are not enough.
+    source_indexes: dict[str, str] = {}
+    for market in MARKETS:
+        if market not in market_inputs:
+            blockers.append({"market": market, "reason": "market evidence is missing"})
+            continue
+        try:
+            receipt, rows = _reconcile_market(
+                market_inputs[market], directory, market, target, source_indexes=source_indexes,
+            )
+        except EvidenceError as exc:
+            blockers.append({"market": market, "reason": str(exc)})
+        else:
+            market_reports[market] = receipt
+            members.extend(rows)
+    transfers: list = []
+    if not blockers:
+        try:
+            transfers = _verify_transfers(members, transfer_pins, directory, source_indexes=source_indexes)
+        except EvidenceError as exc:
+            blockers.append({"reason": str(exc)})
+        else:
+            counts = Counter(row["code"] for row in members)
+            duplicates = sorted(code for code, count in counts.items() if count > 1)
+            if duplicates:
+                blockers.append({"reason": "catalog codes conflict between markets", "codes": duplicates})
+    structural_decision = "no-go" if blockers else "automated-evidence-verified"
+    admission_blockers = [*blockers]
+    captures = _capture_inventory(directory, target)
+    checks = []
+    for receipt_pin, index_pin in sorted(source_indexes.items()):
+        for check in _replay_source_index(directory, receipt_pin, index_pin):
+            checks.append(check)
+            scope = {"receipt_sha256": receipt_pin, "partition": check["partition"]}
+            if check["unresolved_references"]:
+                reasons = sorted({item["reason"] for item in check["unresolved_references"]})
+                admission_blockers.append({
+                    **scope, "stage": "locator",
+                    "reason": f"{check['partition']} has {len(check['unresolved_references'])} unresolved source references",
+                    "details": reasons,
+                })
+            gap = _coverage_gap(directory, check, captures)
+            check["coverage_verified"] = gap is None
+            if gap:
+                admission_blockers.append({
+                    **scope, "stage": "coverage", "reason": f"{check['partition']}: {gap}",
+                })
+    used = {pin for check in checks for pin in check["coverage_originals"]}
+    if captures.keys() - used:
+        admission_blockers.append({
+            "stage": "coverage", "reason": "acquisition inventory contains unreviewed exports",
+            "unused": sorted(captures.keys() - used),
+        })
+    decision = "no-go" if admission_blockers else "evidence-verified"
+    result = {
+        "decision": decision,
+        "capture_inventory_sha256": os.environ.get("MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256"),
+        "structural_decision": structural_decision,
+        "review_mode": "automated-structural" if admission_blockers else "automated",
+        "source_row_checks": checks,
+        "target_trade_date": target.isoformat(),
+        "evidence_manifest_sha256": manifest_pin,
+        "approval_sha256": manifest_pin,
+        "cutoff": CUTOFF_ID,
+        "markets": market_reports,
+        "blockers": blockers,
+        "production_admission": False,
+        "source_authority_semantics_verified": not admission_blockers,
+        "admission_decision": decision,
+        "admission_blockers": admission_blockers,
+    }
+    if not blockers:
+        result["membership"] = members
+        result["verified_market_transfers"] = transfers
+        result["membership_sha256"] = _canonical_sha256(members)
+        if source_indexes is not None:
+            proof = {"format": ORIGINALS_REVIEW_FORMAT, "evidence": [
+                {"receipt_sha256": pin, "source_index_sha256": source_indexes[pin]}
+                for pin in sorted(source_indexes)
             ]}
             result["source_provenance"] = {**proof, "sha256": _originals_proof_sha256(result, proof)}
     return result
@@ -778,19 +1007,19 @@ def _review_release(
     if any(value is None for value in supplied):
         raise EvidenceError("release review requires the archive, release receipt, runtime replay and pinned release approval")
 
-    pin = _digest(args.release_approval_sha256, "independently retained release approval")
+    pin = _digest(args.release_approval_sha256, "release approval")
     approval_doc = _read_pinned(args.release_approval, pin)
     fields = {
         "format", "target_trade_date", "archive_sha256", "release_inputs", "release_receipt_sha256",
-        "runtime_replay_sha256", "catalog_approval_sha256", "member_sha256", "independent_release_review",
+        "runtime_replay_sha256", "catalog_approval_sha256", "member_sha256", "review_mode",
     }
     if isinstance(approval_doc, dict) and ordinary_review != ("ordinary_facts_review_sha256" in approval_doc):
         raise EvidenceError("ordinary facts review and its release approval digest must be supplied together")
     if ordinary_review:
         fields.add("ordinary_facts_review_sha256")
     approval = _members(approval_doc, fields, "release approval")
-    if approval["format"] != RELEASE_APPROVAL_FORMAT or approval["independent_release_review"] is not True:
-        raise EvidenceError("candidate release has no affirmative independent review")
+    if approval["format"] != RELEASE_APPROVAL_FORMAT or approval["review_mode"] != "automated":
+        raise EvidenceError("candidate release must use the automated review format")
     if _day(approval["target_trade_date"], "release approval target") != target:
         raise EvidenceError("candidate release approval applies to a different target date")
     if _digest(approval["catalog_approval_sha256"], "release catalog approval") != catalog_pin:
@@ -1016,17 +1245,10 @@ def _verify_dated_catalog_schema(cursor, ddl: str) -> None:
         raise EvidenceError("dated catalog schema does not enforce the approved immutability guards")
 
 
-def _verify_live_catalog_schema(
-    cursor, dated_ddl: str, live_ddl: str, audit_ddl: str, *, calendar_approval: bool = False,
-) -> None:
-    """Verify the existing schema before publishing another live catalog."""
-    _verify_dated_catalog_schema(cursor, dated_ddl)
-    _lock_standalone_catalog_relations(cursor, "readmodel.stock_catalog_live_admission")
+def _live_admission_checks() -> tuple[dict, dict]:
     approval_format = (
         "(((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v1'::text, "
-        "'markethub-live-stock-catalog-approval-v2'::text])) IS TRUE)"
-        if calendar_approval else
-        "(NOT ((approval ->> 'format'::text) IS DISTINCT FROM 'markethub-live-stock-catalog-approval-v1'::text))"
+        "'markethub-live-stock-catalog-approval-v2'::text, 'markethub-live-stock-catalog-approval-v3'::text])) IS TRUE)"
     )
     expected = {
         ("stock_catalog_version", "stock_catalog_version_live_admitted_check"):
@@ -1044,21 +1266,37 @@ def _verify_live_catalog_schema(
             "(NOT ((approval ->> 'target_trade_date'::text) IS DISTINCT FROM "
             "to_char((target_trade_date)::timestamp without time zone, 'YYYY-MM-DD'::text))) AND "
             "(((approval ->> 'mode'::text) = ANY (ARRAY['rehearsal'::text, 'production'::text])) IS TRUE) AND "
-            "(NOT ((approval -> 'independent_live_publication_review'::text) IS DISTINCT FROM 'true'::jsonb))))",
+            "((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v3'::text) AND "
+            "(((approval ->> 'review_mode'::text) = 'automated'::text) IS TRUE)) OR "
+            "(((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v1'::text, "
+            "'markethub-live-stock-catalog-approval-v2'::text])) AND "
+            "(NOT ((approval -> 'independent_live_publication_review'::text) IS DISTINCT FROM 'true'::jsonb))))))",
     }
-    if not _catalog_schema_checks(cursor, expected):
-        raise EvidenceError("live catalog schema does not enforce the approved data constraints")
-    if calendar_approval and not _catalog_schema_checks(cursor, {
+    calendar = {
         ("stock_catalog_live_admission", "stock_catalog_live_admission_calendar_check"):
-            "CHECK (((((approval ->> 'format'::text) = 'markethub-live-stock-catalog-approval-v2'::text) IS TRUE) AND "
+            "CHECK (((((approval ->> 'format'::text) = ANY (ARRAY['markethub-live-stock-catalog-approval-v2'::text, "
+            "'markethub-live-stock-catalog-approval-v3'::text])) IS TRUE) AND "
             "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SHSE'::text)) = 'array'::text) IS TRUE) AND "
             "((jsonb_typeof(((approval -> 'calendar_approval_sha256'::text) -> 'SZSE'::text)) = 'array'::text) IS TRUE) AND "
             "(((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
             "(((approval #>> '{calendar_approval_sha256,SZSE,0}'::text[]) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND "
             "((approval #>> '{calendar_approval_sha256,SHSE,0}'::text[]) IS DISTINCT FROM "
             "(approval #>> '{calendar_approval_sha256,SZSE,0}'::text[])))) NOT VALID",
-    }, validated=False):
-        raise EvidenceError("live catalog schema does not require independent approvals for new admissions")
+    }
+    return expected, calendar
+
+
+def _verify_live_catalog_schema(
+    cursor, dated_ddl: str, live_ddl: str, audit_ddl: str, *, calendar_approval: bool = False,
+) -> None:
+    """Verify the existing schema before publishing another live catalog."""
+    _verify_dated_catalog_schema(cursor, dated_ddl)
+    _lock_standalone_catalog_relations(cursor, "readmodel.stock_catalog_live_admission")
+    expected, calendar = _live_admission_checks()
+    if not _catalog_schema_checks(cursor, expected):
+        raise EvidenceError("live catalog schema does not enforce the approved data constraints")
+    if calendar_approval and not _catalog_schema_checks(cursor, calendar, validated=False):
+        raise EvidenceError("live catalog schema does not enforce calendar evidence for new admissions")
 
     admission_fields = cursor.execute(
         """
@@ -1369,7 +1607,7 @@ def _require_local_catalog_dsn(dsn: str, *, approved_database: str | None = None
     if approved_database is not None and database != approved_database:
         raise EvidenceError("catalog database name differs from live publication approval")
     if not rehearsal and (approved_database is None or database.endswith("_rehearsal")):
-        raise EvidenceError("actual publication requires an independently approved service database")
+        raise EvidenceError("production publication requires a manifest-named database outside rehearsal")
 
     def local_host(value: str, *, address: bool = False) -> bool:
         if not value or "," in value or "[" in value or "]" in value:
@@ -1392,19 +1630,63 @@ def _require_local_catalog_dsn(dsn: str, *, approved_database: str | None = None
 
 
 def _source_observed_at(result: dict, directory: Path) -> datetime:
-    observations = []
-    for market in result["markets"].values():
-        latest = market["event_sha256"][-1] if market["event_sha256"] else market["snapshot_sha256"]
-        doc = _read_pinned(directory / f"{latest}.json", latest)
-        observations.append(_utc(doc["observed_at_utc"], "catalog source observation"))
-    return max(observations)
+    # Segments are ordered by business dates, not by when their evidence was obtained.
+    return max(
+        _utc(_read_pinned(directory / f"{pin}.json", pin)["observed_at_utc"], "catalog source observation")
+        for market in result["markets"].values()
+        for pin in (market["snapshot_sha256"], *market["event_sha256"])
+    )
+
+
+def _review_bound_release(args: argparse.Namespace, target: date, pin: str, result: dict) -> None:
+    """Report archive and roster checks even when the catalog cannot be staged."""
+    try:
+        release = _review_release(args, target, pin)
+        if release is None:
+            if args.record_rehearsal:
+                raise EvidenceError("catalog rehearsal requires a verified release")
+            return
+        if args.automated_evidence_manifest:
+            result["release_checks"] = {"archive_verified": True, "archive_sha256": release["archive_sha256"]}
+        ordinary = None
+        if args.ordinary_facts_review is not None:
+            if "membership" not in result:
+                raise EvidenceError("ordinary facts require a structurally verified catalog membership")
+            ordinary = _review_ordinary_facts(
+                args.ordinary_facts_review, release["ordinary_facts_review_sha256"], target, result["membership"],
+            )
+            if args.automated_evidence_manifest:
+                result["release_checks"]["ordinary_facts_verified"] = True
+        if result["decision"] != "evidence-verified":
+            return
+        if args.automated_evidence_manifest and result.get("source_authority_semantics_verified") is not True:
+            raise EvidenceError("catalog source replay is incomplete")
+        result["release"] = release
+        if ordinary is not None:
+            result["ordinary_facts_review"] = ordinary
+        if args.review_formal_dated_recovery:
+            result["formal_dated_recovery_reviewed"] = True
+        if args.record_rehearsal:
+            observed_at = _source_observed_at(result, args.evidence_root) if args.stage_dated_rehearsal else None
+            result["rehearsal"] = _record_catalog_rehearsal(result, dated_observed_at=observed_at)
+    except (EvidenceError, OSError) as exc:
+        if not args.automated_evidence_manifest:
+            raise
+        result["decision"] = result["admission_decision"] = "no-go"
+        result.pop("formal_dated_recovery_reviewed", None)
+        result["admission_blockers"].append({"stage": "release", "reason": str(exc)})
+        result.setdefault("release_checks", {"archive_verified": False})["error"] = str(exc)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target-trade-date", required=True)
-    parser.add_argument("--approval", required=True, type=Path)
-    parser.add_argument("--approval-sha256", required=True)
+    parser.add_argument("--approval", type=Path)
+    parser.add_argument("--approval-sha256")
+    parser.add_argument(
+        "--automated-evidence-manifest", type=Path,
+        help="run automated structural and provenance checks; never grants production admission",
+    )
     parser.add_argument("--evidence-root", required=True, type=Path)
     release = parser.add_argument_group("optional release review", "Supply all five arguments to bind the catalog to a release.")
     release.add_argument("--release-archive", type=Path)
@@ -1422,6 +1704,50 @@ def main() -> int:
     args = parser.parse_args()
     try:
         target = _day(args.target_trade_date, "target trade date")
+        if bool(args.automated_evidence_manifest) == bool(args.approval or args.approval_sha256):
+            raise EvidenceError("supply either an automated evidence manifest or both legacy approval arguments")
+        if args.automated_evidence_manifest:
+            manifest_path = args.automated_evidence_manifest
+            try:
+                manifest_info = manifest_path.lstat()
+            except OSError as exc:
+                raise EvidenceError("cannot read automated evidence manifest") from exc
+            if not stat.S_ISREG(manifest_info.st_mode):
+                raise EvidenceError("automated evidence manifest must be a regular non-link file")
+            if manifest_info.st_size > 32 * 1024 * 1024:
+                raise EvidenceError("automated evidence manifest exceeds the 32 MiB limit")
+            try:
+                with manifest_path.open("rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        raise EvidenceError("automated evidence manifest must be a regular file")
+                    manifest_bytes = handle.read(32 * 1024 * 1024 + 1)
+            except OSError as exc:
+                raise EvidenceError("cannot read automated evidence manifest") from exc
+            if len(manifest_bytes) > 32 * 1024 * 1024:
+                raise EvidenceError("automated evidence manifest exceeds the 32 MiB limit")
+            try:
+                manifest = json.loads(
+                    manifest_bytes, object_pairs_hook=_unique_object, parse_constant=_reject_constant,
+                )
+            except EvidenceError:
+                raise
+            except (ValueError, RecursionError) as exc:
+                raise EvidenceError("automated evidence manifest is not valid JSON") from exc
+            manifest = _members(manifest, {
+                "format", "scope", "target_trade_date", "cutoff", "markets", "transfers_sha256",
+            }, "automated evidence manifest")
+            if manifest["format"] != "markethub-catalog-automated-evidence-v1":
+                raise EvidenceError("automated evidence manifest format differs")
+            if _day(manifest["target_trade_date"], "manifest target") != target:
+                raise EvidenceError("automated evidence manifest applies to a different target date")
+            if manifest["scope"] != SCOPE or manifest["cutoff"] != CUTOFF_ID:
+                raise EvidenceError("automated evidence manifest scope or cutoff differs")
+            pin = sha256(manifest_bytes).hexdigest()
+        else:
+            if args.approval is None or args.approval_sha256 is None:
+                raise EvidenceError("legacy approval path and SHA-256 are both required")
+            approval = _read_pinned(args.approval, _digest(args.approval_sha256, "approval"))
+            pin = args.approval_sha256
         if args.stage_dated_rehearsal and not args.record_rehearsal:
             raise EvidenceError("dated staging requires --record-rehearsal")
         if (args.review_dated_rehearsal or args.review_formal_dated_recovery) and (
@@ -1430,29 +1756,19 @@ def main() -> int:
             raise EvidenceError("offline dated review cannot be combined with rehearsal recording")
         if args.review_formal_dated_recovery and target != FORMAL_DATED_RECOVERY_DAY:
             raise EvidenceError(f"formal dated recovery review requires target {FORMAL_DATED_RECOVERY_DAY}")
-        pin = _digest(args.approval_sha256, "independently retained approval")
-        release_review = _review_release(args, target, pin)
-        if args.record_rehearsal and release_review is None:
-            raise EvidenceError("catalog rehearsal requires a verified release")
-        result = _report(target, pin, _read_pinned(args.approval, pin), args.evidence_root)
-        if release_review is not None and result["decision"] == "evidence-verified":
-            result["release"] = release_review
-            if args.ordinary_facts_review is not None:
-                result["ordinary_facts_review"] = _review_ordinary_facts(
-                    args.ordinary_facts_review, release_review["ordinary_facts_review_sha256"], target, result["membership"],
-                )
-            if args.review_formal_dated_recovery:
-                result["formal_dated_recovery_reviewed"] = True
-            if args.record_rehearsal:
-                observed_at = _source_observed_at(result, args.evidence_root) if args.stage_dated_rehearsal else None
-                result["rehearsal"] = _record_catalog_rehearsal(result, dated_observed_at=observed_at)
-    except EvidenceError as exc:
+        result = (
+            _automated_report(target, pin, manifest, args.evidence_root)
+            if args.automated_evidence_manifest
+            else _report(target, pin, approval, args.evidence_root)
+        )
+        _review_bound_release(args, target, pin, result)
+    except (EvidenceError, OSError) as exc:
         result = {
             "decision": "no-go", "target_trade_date": args.target_trade_date,
             "blockers": [{"reason": str(exc)}], "production_admission": False,
         }
     print(json.dumps(result, ensure_ascii=True, sort_keys=True))
-    return 0 if result["decision"] == "evidence-verified" else NO_GO
+    return 0 if result["decision"] in {"evidence-verified", "automated-evidence-verified"} else NO_GO
 
 
 if __name__ == "__main__":

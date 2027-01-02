@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from typing import Literal
-
 from datetime import date
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from quotemux.models import StockQuoteItem, StockQuotesMeta
+from quotemux.stock_scope import stock_in_scope
+
 from services.common import is_beijing_stock
 
 
@@ -110,13 +111,20 @@ class CurrentStockQuotesQueryResult(BaseModel):
     diagnostics: list[dict[str, object]] = Field(default_factory=list, description="validator、fallback 等不改变主结果语义的诊断信息。")
 
 
+def is_daily_window_code(code: object) -> bool:
+    return (
+        isinstance(code, str) and len(code) == 6 and code.isascii() and code.isdigit()
+        and code != "000000" and stock_in_scope(code)
+    )
+
+
 class StockDailyWindowQueryPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     data_version: str = Field(default="", description="兼容字段：/api/health 返回的全局市场事实版本。")
     dataset_version: str = Field(default="", description="推荐字段：/api/health.dataset_versions.stock_daily_1d。")
     freq: Literal["1d"] = Field(default="1d", description="固定为 1d。")
-    universe: Literal["codes", "all_a"] = Field(description="沪深精确代码集合或沪深全 A。")
+    universe: Literal["codes", "all_a"] = Field(description="沪深普通 A 股精确代码集合或全量。")
     codes: list[str] = Field(default_factory=list, description="universe=codes 时提交六位裸代码集合；不设代码数量上限。")
     start_date: str = Field(description="起始交易日，YYYY-MM-DD，闭区间。")
     end_date: str = Field(description="结束交易日，YYYY-MM-DD，闭区间。")
@@ -124,6 +132,14 @@ class StockDailyWindowQueryPayload(BaseModel):
     cursor: str | None = Field(default=None, description="上一页返回的 opaque continuation cursor。")
     meta_detail: Literal["summary", "full"] = Field(default="full", description="full 保留逐代码 coverage；summary 仅返回汇总。")
     include_adj_factor: bool = Field(default=False, description="显式选入每行复权因子；默认 false 保持向后兼容。")
+    include_price_band: bool = Field(
+        default=False,
+        description="显式选入同交易日来源价格带及证据；缺失值保留为 null。",
+    )
+    allow_incomplete: bool = Field(
+        default=False,
+        description="允许返回已记录缺口的历史数据，并在 meta.complete 和 coverage 中保留缺失信息。默认仍拒绝不完整窗口。",
+    )
 
     @field_validator("codes")
     @classmethod
@@ -132,8 +148,8 @@ class StockDailyWindowQueryPayload(BaseModel):
         seen: set[str] = set()
         for value in values:
             code = value.strip()
-            if len(code) != 6 or not code.isascii() or not code.isdigit() or is_beijing_stock(code):
-                raise ValueError("codes 只接受沪深六位裸股票代码")
+            if not is_daily_window_code(code):
+                raise ValueError("codes 只接受沪深普通 A 股六位裸股票代码")
             if code not in seen:
                 normalized.append(code)
                 seen.add(code)
@@ -178,9 +194,22 @@ class StockDailyWindowMeta(BaseModel):
     universe_kind: Literal["codes", "all_a"]
     universe_size: int
     page_size: int
+    expected_rows: int = 0
+    missing_rows: int = 0
+    duplicate_rows: int = 0
     coverage: list[StockDailyWindowCoverage] = Field(default_factory=list)
 
 
+class StockDailyWindowItem(StockQuoteItem):
+    price_band_status: Literal["price_limits", "no_price_limit"] | None = None
+    upper_limit: float | None = None
+    lower_limit: float | None = None
+    source: str | None = None
+    source_evidence_sha256: str | None = None
+    price_band_dataset_version: str | None = None
+    daily_is_st: bool | None = None
+
+
 class StockDailyWindowQueryResponse(BaseModel):
-    items: list[StockQuoteItem] = Field(default_factory=list)
+    items: list[StockDailyWindowItem] = Field(default_factory=list)
     meta: StockDailyWindowMeta

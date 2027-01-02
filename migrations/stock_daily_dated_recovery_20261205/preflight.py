@@ -21,8 +21,31 @@ import stat
 from urllib.parse import urlsplit
 
 
-MARKET_PREFIXES = {"SHSE": ("6",), "SZSE": ("0", "3")}
-HISTORICAL_BEIJING_MARKETS = ("BJSE", "BSE", "BJ")
+MARKET_PREFIXES = {
+    "SHSE": ("600", "601", "603", "605", "688"),
+    "SZSE": ("000", "001", "002", "003", "300", "301", "302"),
+}
+MARKET_ALIASES = {
+    "SHSE": ("SHSE", "SH", "SSE", "XSHG"),
+    "SZSE": ("SZSE", "SZ", "XSHE"),
+    "BJSE": ("BJSE", "BSE", "BJ", "XBEI", "XBSE", "BEIJING", "北交所", "北京证券交易所"),
+    "HKEX": ("HKEX", "HK", "HKSE", "SEHK", "XHKG", "香港", "港股", "港交所", "香港交易所"),
+}
+HISTORICAL_OUTSIDE = {
+    "SHSE": "(689|900)[0-9]{3}",
+    "SZSE": "(200|201)[0-9]{3}",
+    "BJSE": "(43|83|87|88|92)[0-9]{4}",
+    "HKEX": "[0-9]{4,5}",
+}
+# The original #90 recovery was reviewed against this exact three-market bundle.
+HISTORICAL_RECOVERY_PINS = frozenset({
+    (
+        "2026-11-19",
+        "e2156f91dba11b8efe91ab1890d0e686307e99ed769d77a127d2a480b40ae4cb",
+        "a1fd232541e3e55fbfbca900e0064f7b1a11437e69f2106d37a297b4a120c109",
+        "8c47fd142763efa50394c25bd3b053ef266bf24447fc5ee1c55e6ce009bf9f4a",
+    ),
+})
 AUTHORITY_HOSTS = {
     "SHSE": {"www.sse.com.cn", "static.sse.com.cn", "static.cninfo.com.cn"},
     "SZSE": {"www.szse.cn", "disc.static.szse.cn", "static.cninfo.com.cn"},
@@ -34,6 +57,8 @@ MAX_BYTES = 40 * 1024 * 1024
 # TDX change and percentage change are rounded to four decimal places.
 QUOTE_UNIT = Fraction("0.0001")
 HALF_QUOTE_UNIT = QUOTE_UNIT / 2
+# Archived TDX consideration can be rounded to the nearest whole yuan.
+HALF_YUAN = Fraction(1, 2)
 
 
 class ScopeError(ValueError):
@@ -131,11 +156,59 @@ def exact_day(value: str) -> date:
     return day
 
 
+def ordinary_a_share(market: object, code: object) -> bool:
+    return (
+        isinstance(market, str) and market in MARKET_PREFIXES and isinstance(code, str)
+        and re.fullmatch(r"[0-9]{6}", code) is not None and code != "000000"
+        and code.startswith(MARKET_PREFIXES[market])
+    )
+
+
+def _confirmed_outside(market: object, code: object) -> bool:
+    return isinstance(code, str) and any(
+        market in MARKET_ALIASES[venue] and re.fullmatch(pattern, code) is not None
+        for venue, pattern in HISTORICAL_OUTSIDE.items()
+    )
+
+
+def legacy_scope_sql(market: str, code: str) -> str:
+    """Filter known archived security classes. Leave unknown rows for strict validation."""
+    outside = []
+    for venue, pattern in HISTORICAL_OUTSIDE.items():
+        aliases = ", ".join(f"'{alias}'" for alias in MARKET_ALIASES[venue])
+        outside.append(f"({market} in ({aliases}) and {code} ~ '^{pattern}$')")
+    return "(" + " or ".join(outside) + ") is not true"
+
+
+def _check_identity_aliases(row: dict, label: str) -> None:
+    market, code = row.get("market"), row.get("code")
+    aliases = next((group for group in MARKET_ALIASES.values() if market in group), ())
+    for field in ("exchange", "stock_market"):
+        value = row.get(field)
+        if value not in (None, ""):
+            require(isinstance(value, str) and value.strip().upper() in aliases,
+                    f"conflicting {label} {field}: {market}:{code}")
+    ts_code = row.get("ts_code")
+    if ts_code not in (None, ""):
+        require(isinstance(ts_code, str) and (
+            ts_code.strip().upper() == code
+            or any(ts_code.strip().upper() in {f"{venue}.{code}", f"{code}.{venue}"} for venue in aliases)
+        ), f"conflicting {label} ts_code: {market}:{code}")
+
+
 def scoped_rows(rows: list[dict], label: str) -> list[dict]:
-    """Project historical inputs without letting excluded rows affect scope checks."""
+    """Project pinned historical inputs after checking their original identities."""
     require(isinstance(rows, list), f"{label} is not a row list")
-    require(all(isinstance(row, dict) for row in rows), f"invalid {label} row")
-    return [row for row in rows if row.get("market") not in HISTORICAL_BEIJING_MARKETS]
+    selected = []
+    for row in rows:
+        require(isinstance(row, dict), f"invalid {label} row")
+        _check_identity_aliases(row, label)
+        market, code = row.get("market"), row.get("code")
+        if _confirmed_outside(market, code):
+            continue
+        require(ordinary_a_share(market, code), f"invalid {label} A-share identity: {market}:{code}")
+        selected.append(row)
+    return selected
 
 
 def rows_by_key(rows: list[dict], label: str) -> dict[tuple[str, str], dict]:
@@ -144,10 +217,8 @@ def rows_by_key(rows: list[dict], label: str) -> dict[tuple[str, str], dict]:
     for row in rows:
         require(isinstance(row, dict), f"invalid {label} row")
         market, code = row.get("market"), row.get("code")
-        require(isinstance(market, str) and market in MARKET_PREFIXES and isinstance(code, str)
-                and re.fullmatch(r"[0-9]{6}", code) is not None and code != "000000",
-                f"invalid {label} A-share identity")
-        require(code.startswith(MARKET_PREFIXES[market]), f"invalid {label} stock market or code: {market}:{code}")
+        require(ordinary_a_share(market, code), f"invalid {label} A-share identity: {market}:{code}")
+        _check_identity_aliases(row, label)
         key = market, code
         require(key not in result, f"duplicate {label} identity: {market}:{code}")
         result[key] = row
@@ -227,6 +298,13 @@ def check_quote_values(daily: dict, bands: dict) -> None:
                 and all(real_value(row[col]) for col in ("change", "pct_chg"))
                 and row["low"] <= min(row["open"], row["close"])
                 and max(row["open"], row["close"]) <= row["high"], f"invalid daily values: {key}")
+        # Bound consideration in CNY using shares. Never infer a scale or
+        # reconstruct odd lots from a truncated volume.
+        shares = int(row["volume"])
+        amount = Fraction(str(row["amount"]))
+        require(Fraction(str(row["low"])) * shares - HALF_YUAN <= amount
+                <= Fraction(str(row["high"])) * shares + HALF_YUAN,
+                f"daily volume and amount disagree with price range: {key}")
         change, pct_chg = Fraction(str(row["change"])), Fraction(str(row["pct_chg"]))
         require(change % QUOTE_UNIT == 0 and pct_chg % QUOTE_UNIT == 0,
                 f"daily change or percentage exceeds four decimal places: {key}")
@@ -243,23 +321,35 @@ def check_quote_values(daily: dict, bands: dict) -> None:
                     f"daily prices outside price band: {key}")
 
 
-def checked_facts(target: date, manifest: dict, directory: Path, *, project_legacy: bool = False) -> dict:
+def _fact_artifact_rows(target: date, directory: Path, kind: str, item: dict) -> list[dict]:
+    require(type(item["bytes"]) is int and type(item["row_count"]) is int,
+            f"invalid {kind} file receipt")
+    file = child(directory, item["file"])
+    data = read_json(file, item["sha256"], size=item["bytes"], parse_float=FactNumberToken)
+    require(data["trade_date"] == target.isoformat(), f"wrong trade date for {kind}")
+    rows = data["rows"]
+    require(isinstance(rows, list) and len(rows) == item["row_count"], f"wrong row count for {kind}")
+    return rows
+
+
+def checked_facts(
+    target: date, manifest: dict, directory: Path, *, project_legacy: bool = False,
+    archived_cdr: dict[str, set[tuple[str, str]]] | None = None,
+) -> dict:
     artifacts = manifest["facts"]["input_artifacts"]
     require(set(artifacts) == set(ARTIFACTS), "rehearsal must contain all three fact files")
     facts = {}
     for kind in ARTIFACTS:
-        item = artifacts[kind]
-        require(type(item["bytes"]) is int and type(item["row_count"]) is int,
-                f"invalid {kind} file receipt")
-        file = child(directory, item["file"])
-        data = read_json(file, item["sha256"], size=item["bytes"], parse_float=FactNumberToken)
-        require(data["trade_date"] == target.isoformat(), f"wrong trade date for {kind}")
-        raw_rows = data["rows"]
-        require(isinstance(raw_rows, list) and len(raw_rows) == item["row_count"], f"wrong row count for {kind}")
+        raw_rows = _fact_artifact_rows(target, directory, kind, artifacts[kind])
         selected = scoped_rows(raw_rows, kind) if project_legacy else raw_rows
-        rows = rows_by_key(decode_fact_numbers(selected), kind)
+        if archived_cdr is not None:
+            archived_cdr[kind] = {
+                ("SHSE", row["code"]) for row in raw_rows
+                if row.get("market") == "SHSE" and re.fullmatch(r"689[0-9]{3}", str(row.get("code")))
+            }
+        rows = {key: decode_fact_numbers(row) for key, row in rows_by_key(selected, kind).items()}
         require(rows, f"no scoped {kind} rows")
-        require(all(row.get("trade_date", data["trade_date"]) == data["trade_date"] for row in rows.values()),
+        require(all(row.get("trade_date", target.isoformat()) == target.isoformat() for row in rows.values()),
                 f"wrong row trade date for {kind}")
         facts[kind] = rows
     check_quote_values(facts["daily"], facts["price_bands"])
@@ -272,8 +362,54 @@ def checked_facts(target: date, manifest: dict, directory: Path, *, project_lega
     return facts
 
 
+# Immutable applied run receipts for historical inspection only. Never extend
+# HISTORICAL_RECOVERY_PINS from these or accept a caller-supplied receipt hash.
+_ARCHIVED_RUNS = {
+    "2026-11-13": "3e87a0bc4cddd928e275d19bbcaa6069de2be01c39e746d3f133d957440408c0",
+    "2026-11-16": "080843ed414372b3cb2d7db19964f935c9cf0625d7493eb7704f626f779c1218",
+    "2026-11-17": "cc4ad9b9a49f92a8fc9e8672da07a9a3b81a3f1c054aeed56e04efdaa9b2b056",
+    "2026-11-18": "9685c84959b60cbd1345945ea7e2e2eab3e6b1b311cb6d990b024f174b02516e",
+    "2026-11-19": "d05a0ff52db6ad8b6f695b3dacfc91824737e6c5b70daa984bd99ada5e837a25",
+    "2026-11-20": "66f48549b79a83db2d914c8be76e760d34f0c7be2a11d396b027c119948d065c",
+    "2026-11-23": "c69ef83cb946f16fcb2e5edb2c91621179089007919ca5d33f6ff31afc5b65fd",
+    "2026-11-24": "219b29008f5beb94cc8474f6a56c0996a3fc2adcd9357acb366f2142f482fd7c",
+    "2026-11-25": "b8b0fda394727079e11e7a72bdebbab558f5859305978b829d11316779ca40b0",
+    "2026-11-26": "7ce4351307c65cff30d110a3a48b7632d4a780ac9cfe97a6eda2390754a49282",
+    "2026-11-27": "93dc3c353ea11fdefe3c59323d2a312635b954da5f89558cc284879f1ffa823c",
+    "2026-11-30": "4477d3780d26ce3d3d9e3f04a06d89bdcebcd6afaf72ed36c8c9a3fa3d5c15cd",
+    "2026-12-01": "1f747c0f2bcccba74798a92bf36a12ec74e74589bc9e2ac04a9a9aaa4640bcb3",
+    "2026-12-02": "54fda5cbef15df14208cdbe19bff9de8d3b36edd528d0cf6b82ade4895b86e2a",
+    "2026-12-03": "5df4568231f929629fd3b4a0feefcc968681fa68a7d3b47c7480451d45423e7b",
+    "2026-12-04": "ff51e51bdad7739c2c55117cc50821f08cf50339dbefe70ee782f7f07009335b",
+}
+
+
+def _verify_applied_run(args: argparse.Namespace, path: Path) -> str:
+    pin = _ARCHIVED_RUNS.get(args.trade_date)
+    require(pin is not None, "no archived run for this trade date")
+    run = read_json(path, pin)
+    require(run["format"] == "markethub-dated-stock-recovery-run-v1"
+            and run["mode"] == "applied"
+            and run["coverage_receipt_written"] is True
+            and run["coverage_receipt_present"] is True
+            and run["target_trade_date"] == args.trade_date,
+            "expected the applied run for this date")
+    require(run["reference_sha256"] == args.reference_sha256
+            and run["notice_receipt_sha256"] == args.notices_sha256
+            and run["fact_rehearsal_sha256"] == args.facts_sha256,
+            "evidence does not match the archived run")
+    return pin
+
+
 def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
+    return _prepare_recovery(args, applied_receipt=None)
+
+
+def _prepare_recovery(
+    args: argparse.Namespace, *, applied_receipt: Path | None,
+) -> tuple[dict, dict, dict]:
     target = exact_day(args.trade_date)
+    run_pin = _verify_applied_run(args, applied_receipt) if applied_receipt is not None else None
     snapshot = read_json(args.reference, args.reference_sha256)
     receipt = read_json(args.notices, args.notices_sha256)
     manifest = read_json(args.facts, args.facts_sha256)
@@ -286,10 +422,18 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
     require(receipt.get("catalog_population_complete") is False and receipt.get("production_writes") == 0
             and manifest.get("format") == "markethub-dated-stock-data-rehearsal-v1"
             and manifest.get("production_writes") == 0, "inputs must be scoped recovery evidence")
-    snapshot = {**snapshot, **{key: scoped_rows(snapshot[key], key) for key in ("active", "halted", "controls")}}
-    receipt = {**receipt, "identity_differences": scoped_rows(receipt["identity_differences"], "notice evidence")}
+    project_legacy = run_pin is not None or (
+        args.trade_date, args.reference_sha256, args.notices_sha256, args.facts_sha256,
+    ) in HISTORICAL_RECOVERY_PINS
+    if project_legacy:
+        snapshot = {**snapshot, **{key: scoped_rows(snapshot[key], key) for key in ("active", "halted", "controls")}}
+        receipt = {**receipt, "identity_differences": scoped_rows(receipt["identity_differences"], "notice evidence")}
     listed, halted, changes = reviewed_roster(target, snapshot, receipt, args.notices.parent)
-    facts = checked_facts(target, manifest, args.facts.parent, project_legacy=True)
+    archived_cdr = {}
+    facts = checked_facts(
+        target, manifest, args.facts.parent, project_legacy=project_legacy,
+        archived_cdr=archived_cdr if project_legacy else None,
+    )
     compare_keys(set(facts["daily"]), listed - halted, "daily")
     compare_keys(set(facts["price_bands"]), listed, "price bands")
     compare_keys(set(facts["adjustment_factors"]), listed - halted, "adjustment factors")
@@ -307,13 +451,48 @@ def prepare_recovery(args: argparse.Namespace) -> tuple[dict, dict, dict]:
                                   "priced": sum(entry[0] == market for entry in listed - halted)}
                          for market in MARKET_PREFIXES},
         "reviewed_changes": changes,
+        "archived_cdr_keys": sorted(set.intersection(*archived_cdr.values())) if archived_cdr else [],
         "priced": sorted(listed - halted),
         "suspended": sorted(halted),
         "catalog_authority_granted": False,
         "production_admission": False,
         "production_writes": 0,
     }
+    if run_pin is not None:
+        report.update(
+            format="markethub-archived-stock-review-v1",
+            decision="historical_review_only",
+            applied_receipt_sha256=run_pin,
+        )
     return report, snapshot, facts
+
+
+def _projection_digest(rows: list) -> str:
+    payload = json.dumps(
+        rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+    )
+    return sha256(payload.encode("ascii")).hexdigest()
+
+
+def review_archived_day(args: argparse.Namespace, applied_receipt: Path) -> dict:
+    """Compare a pinned historical run without producing a recovery input."""
+    require(applied_receipt is not None, "an archived run receipt is required")
+    report, _, facts = _prepare_recovery(args, applied_receipt=applied_receipt)
+    return {
+        key: report[key] for key in (
+            "format", "decision", "target_trade_date", "applied_receipt_sha256",
+            "reference_sha256", "notice_receipt_sha256", "fact_rehearsal_sha256",
+            "native_release_archive_sha256", "baseline_release", "scope_counts",
+            "catalog_authority_granted", "production_admission", "production_writes",
+        )
+    } | {
+        "projection_sha256": {
+            "listed": _projection_digest(sorted(facts["price_bands"])),
+            "halted": _projection_digest(report["suspended"]),
+            **{kind: _projection_digest([rows[key] for key in sorted(rows)])
+               for kind, rows in facts.items()},
+        },
+    }
 
 
 def preflight(args: argparse.Namespace) -> dict:
@@ -322,9 +501,9 @@ def preflight(args: argparse.Namespace) -> dict:
 
 
 def review_ordinary_facts(args: argparse.Namespace, *, broad: dict | None = None) -> dict:
-    """Verify the ordinary A-share projection of a checked broader recovery."""
-    if broad is None:
-        _, _, broad = prepare_recovery(args)
+    """Compare the approved draft with the checked ordinary A-share projection."""
+    report, _, projected = prepare_recovery(args)
+    require(broad is None or broad == projected, "ordinary draft differs from the verified recovery inputs")
     original = read_json(args.facts, args.facts_sha256)
     draft = read_json(args.ordinary_facts, args.ordinary_facts_sha256)
     require(draft.get("format") == ORDINARY_DRAFT_FORMAT and draft["target_trade_date"] == args.trade_date
@@ -351,24 +530,23 @@ def review_ordinary_facts(args: argparse.Namespace, *, broad: dict | None = None
             "unexpected depositary receipt notice origin")
     read_verified(evidence / f"{code}-sse-listing.html", exclusion["sha256"])
     excluded = market, code
-    require(all(excluded in rows for rows in broad.values()),
-            "depositary receipt is missing from the broader priced facts")
+    require(excluded in report["archived_cdr_keys"], "depositary receipt is missing from the original broader priced facts")
 
     manifests = draft["artifacts"]
     require(isinstance(manifests, dict) and set(manifests) == set(ARTIFACTS),
             "ordinary draft must contain all three fact files")
     for kind in ARTIFACTS:
-        projected, old = manifests[kind], original["facts"]["input_artifacts"][kind]
-        require(isinstance(projected, dict)
-                and (projected["input_file"], projected["input_sha256"], projected["input_rows"])
+        member, old = manifests[kind], original["facts"]["input_artifacts"][kind]
+        require(isinstance(member, dict)
+                and (member["input_file"], member["input_sha256"], member["input_rows"])
                 == (old["file"], old["sha256"], old["row_count"]),
                 f"ordinary {kind} does not identify its checked broader file")
     ordinary = checked_facts(exact_day(args.trade_date), {
         "facts": {"input_artifacts": manifests}, "source_inputs": draft["fact_sources"],
     }, directory)
     for kind, rows in ordinary.items():
-        expected = broad[kind]
-        compare_keys(set(rows), expected.keys() - {excluded}, f"ordinary {kind}")
+        expected = projected[kind]
+        compare_keys(set(rows), expected.keys(), f"ordinary {kind}")
         for key, row in rows.items():
             require(json.dumps(row, sort_keys=True) == json.dumps(expected[key], sort_keys=True),
                     f"ordinary {kind} changes a broader fact: {key}")
@@ -412,13 +590,20 @@ def add_evidence_arguments(parser: argparse.ArgumentParser) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     add_evidence_arguments(parser)
-    parser.add_argument("--ordinary-facts", type=Path, help="review an ordinary A-share draft alongside the broader files")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--applied-receipt", type=Path,
+                      help="inspect a pinned historical run (read only)")
+    mode.add_argument("--ordinary-facts", type=Path,
+                      help="review an ordinary A-share draft alongside the broader files")
     parser.add_argument("--ordinary-facts-sha256", help="expected digest of the ordinary A-share draft manifest")
     args = parser.parse_args()
     try:
         require((args.ordinary_facts is None) == (args.ordinary_facts_sha256 is None),
                 "ordinary facts path and SHA-256 must be supplied together")
-        result = preflight(args) if args.ordinary_facts is None else review_ordinary_facts(args)
+        if args.applied_receipt is not None:
+            result = review_archived_day(args, args.applied_receipt)
+        else:
+            result = preflight(args) if args.ordinary_facts is None else review_ordinary_facts(args)
         print(json.dumps(result, sort_keys=True))
     except (OSError, TypeError, KeyError, ValueError, OverflowError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")

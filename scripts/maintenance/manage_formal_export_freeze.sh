@@ -62,6 +62,19 @@ system_systemctl() {
     sudo -n systemctl "$@"
 }
 
+disable_unit_if_present() {
+    local scope="$1" unit="$2" load_state
+    load_state="$(unit_property "$scope" "$unit" LoadState)"
+    if [ "$load_state" = not-found ] || [ -z "$load_state" ]; then
+        return 0
+    fi
+    if [ "$scope" = user ]; then
+        systemctl --user disable --now "$unit"
+    else
+        system_systemctl disable --now "$unit"
+    fi
+}
+
 require_systemctl_privilege() {
     system_systemctl show --property=Version --value >/dev/null
 }
@@ -180,10 +193,10 @@ freeze() {
     assert_services_idle system "${SYSTEM_SERVICES[@]}"
 
     for unit in "${USER_TIMERS[@]}"; do
-        systemctl --user disable --now "$unit"
+        disable_unit_if_present user "$unit"
     done
     for unit in "${SYSTEM_TIMERS[@]}"; do
-        system_systemctl disable --now "$unit"
+        disable_unit_if_present system "$unit"
     done
 
     for unit in "${USER_TIMERS[@]}"; do
@@ -221,10 +234,10 @@ reconcile() {
     done
 
     for unit in "${USER_TIMERS[@]}"; do
-        systemctl --user disable --now "$unit"
+        disable_unit_if_present user "$unit"
     done
     for unit in "${SYSTEM_TIMERS[@]}"; do
-        system_systemctl disable --now "$unit"
+        disable_unit_if_present system "$unit"
     done
 
     for unit in "${USER_TIMERS[@]}"; do

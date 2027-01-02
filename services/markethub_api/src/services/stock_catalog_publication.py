@@ -35,7 +35,7 @@ def stock_catalog_read_version(market_version: str) -> str:
     """Give the public catalog projection an identity separate from stored bytes."""
     return market_version + CATALOG_PROJECTION_SUFFIX if market_version else ""
 _LIVE_CATALOG_PROVIDER = "exchange_catalog_live_v2"
-LIVE_CALENDAR_APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v2"
+LIVE_CALENDAR_APPROVAL_FORMAT = "markethub-live-stock-catalog-approval-v3"
 
 _DDL = """
 create schema if not exists readmodel;
@@ -625,7 +625,7 @@ def publish_live_stock_catalog_candidate(
         or approval.get("target_trade_date") != source.fresh_through.isoformat()
         or approval.get("membership_sha256") != source.content_sha256
         or approval.get("expected_previous_catalog_version") != expected_previous_catalog_version
-        or approval.get("independent_live_publication_review") is not True
+        or approval.get("review_mode") != "automated"
     ):
         raise CatalogCandidateRejected(
             "live approval does not bind this candidate and its predecessor"

@@ -8,23 +8,17 @@ from services import daily_coverage_read_model as read_model
 
 
 def test_coverage_builder_serializes_with_stock_fact_writers() -> None:
-    source = __import__("inspect").getsource(read_model._build_current_stock_daily_coverage_once)
-    assert "with _stock_fact_publication_lock()" in source
-    lock_source = __import__("inspect").getsource(read_model._stock_fact_publication_lock)
-    assert "pg_advisory_lock(hashtext('markethub:stock-fact-publication'))" in lock_source
+    source = __import__("inspect").getsource(read_model._stock_fact_publication_lock)
+    builder = __import__("inspect").getsource(read_model._build_current_stock_daily_coverage_once)
+    assert "pg_advisory_lock(hashtext('markethub:stock-fact-publication'))" in source
+    assert "with _stock_fact_publication_lock()" in builder
 
 
-def test_coverage_universe_excludes_non_ordinary_a_share_identities() -> None:
-    assert "ref.stock_code_migration migration" not in read_model._CREATE_STATE_SQL
+def test_coverage_universe_requires_auditable_bse_identity() -> None:
+    assert "identity_status='authoritative'" in read_model._CREATE_STATE_SQL
+    assert "market = 'SHSE'" in read_model._CREATE_STATE_SQL
+    assert "market = 'SZSE'" in read_model._CREATE_STATE_SQL
     assert "920" not in read_model._CREATE_STATE_SQL
-    assert "^(600|601|603|605|688)[0-9]{3}$" in read_model._CREATE_STATE_SQL
-    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in read_model._CREATE_STATE_SQL
-
-
-def test_coverage_universe_is_limited_to_ordinary_shsz_a_share_ranges() -> None:
-    assert "^(600|601|603|605|688)[0-9]{3}$" in read_model._CREATE_STATE_SQL
-    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in read_model._CREATE_STATE_SQL
-    assert "left(code,1)='6'" not in read_model._CREATE_STATE_SQL
 
 
 def test_daily_read_model_builder_materializes_sparse_gaps_and_day_summaries() -> None:
@@ -33,7 +27,7 @@ def test_daily_read_model_builder_materializes_sparse_gaps_and_day_summaries() -
     assert "readmodel.stock_daily_coverage_day" in read_model._INSERT_DAY_SQL
     assert "readmodel.stock_daily_coverage_gap" in read_model._INSERT_GAP_SQL
     assert "for each row" not in read_model._CREATE_STATE_SQL.lower()
-    assert "suspended_daily.is_suspended" in read_model._CREATE_STATE_SQL
+    assert "fact.stock_suspension_history suspension" in read_model._CREATE_STATE_SQL
 
 
 def test_daily_read_model_uses_common_market_fact_horizon() -> None:
