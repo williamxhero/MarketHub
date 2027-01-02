@@ -1,4 +1,6 @@
 fastapi==0.116.1
+# FastAPI 0.116.1 uses the pre-1.0 Starlette Router API.
+starlette>=0.46,<0.48
 uvicorn[standard]==0.35.0
 pandas==2.3.3
 pyarrow==21.0.0

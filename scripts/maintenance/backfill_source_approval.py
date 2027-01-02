@@ -1,7 +1,7 @@
 """Verify formal dated stock backfill originals and automated source checks."""
 
 import csv
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from gzip import GzipFile
 from hashlib import file_digest, sha256
@@ -44,6 +44,7 @@ SUPERMIND_SIZES = {SUPERMIND_INPUTS["quote"]: 572197, SUPERMIND_INPUTS["valuatio
 SUPERMIND_REPLAY_FIELDS = {"total_share", "float_share", "total_mv", "float_mv", "turnover_rate"}
 APPROVED_DAY = "20261119"
 TARGET_TRADE_DATE = "2026-11-19"
+TARGET_SOURCE_CUTOFF = datetime(2026, 11, 19, 7, 30, tzinfo=UTC)
 # FtShare's 15:00 and 09:30 Beijing session markers for the approved target day.
 _FTSHARE_TIMES = {"tsmillis": 1795071600000, "tsmillisopen": 1795051800000}
 _FTSHARE_CODE = "tradecode"
@@ -84,14 +85,22 @@ _DIVIDEND_EVENT_DATE_COLUMNS = {
     "exdividend", "exdividenddate", "exdivdate", "exdate", "exrightsdate", "exrightdate",
     "exrightsdividenddate", "dividoperatedate", "aregdate", "adivdate", "dividenddate",
     "paydate", "paymentdate", "payabledate", "payoutdate", "dividpaydate", "divlistdate",
-    "dividstockmarketdate",
+    "dividstockmarketdate", "dateofrecord", "exentitlement/exdividenddate", "payableday",
 }
 _EVENT_DATE_FORMAT = r"(?:(?:格式|format):?)?(?:yyyymmdd|yyyy/mm/dd|yyyy年mm月dd日)"
 _EVENT_DATE_SUFFIX = re.compile(rf"(?:\({_EVENT_DATE_FORMAT}\)|\[{_EVENT_DATE_FORMAT}\]|【{_EVENT_DATE_FORMAT}】)$")
+_DIVIDEND_PREFIX_ZH = r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)"
 _DIVIDEND_EVENT_DATE_ZH = re.compile(
-    r"(?:(?:现金)?(?:分红|红利|股息|股利)|权益分派)?"
+    rf"{_DIVIDEND_PREFIX_ZH}?"
     r"(?:公告|预案公告|实施公告|登记|股权登记|权益登记|除息|除权(?:[/、,]?(?:除)?息|\((?:除)?息\))?|"
     r"派息|分红|派发|发放|支付|到账|红股上市)日期?"
+)
+# AKShare stock_fhps_detail_em labels NOTICE_DATE as 最新公告日期.
+# Match the announcement itself, not arbitrary latest or publication dates.
+_LATEST_NOTICE_DATE = re.compile(
+    rf"(?:最新{_DIVIDEND_PREFIX_ZH}?|{_DIVIDEND_PREFIX_ZH}最新)公告日期?"
+    r"|(?:latest(?:cashdividend|dividend|div)?|(?:cashdividend|dividend|div)latest)"
+    r"(?:notice|announcement|announce|ann)date"
 )
 _RQDATA_SECURITY_COLUMN = "orderbookid"
 _NATIVE_CODE_COLUMNS = {"valuationsymbol", "quotesymbol", _RQDATA_SECURITY_COLUMN}
@@ -130,7 +139,10 @@ _FINANCIAL_VALUE_FIELDS = {
             ("float_mv", ("notlimitedmarketcapa", "valuationcurrentmarketcap", "circmv", "floatmarketcap",
                           "circulatingmarketcap", "流通市值", "流通a股市值", "a股流通市值")),
             (None, ("主力流入净额", "主力资金流入净额", "主力净额", "主力资金净额", "activesellamount")),
-            ("dv_ratio", ("valuationdividendrate",)),
+            # The dated SuperMind field includes current-year proposals, even before ex-date.
+            (None, ("valuationdividendrate",)),
+            # iWencai uses fiscal-year payments and a year-end price for this yield.
+            (None, ("股息率(股票获利率)", "股息率[股票获利率]", "股息率【股票获利率】")),
             ("dv_ttm", ("valuationdividendrate12months",)),
         )
         for name in names
@@ -398,6 +410,36 @@ def _read_approval(path: Path, pin: str) -> dict:
     return _json(data)
 
 
+_PUBLICATION_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:[.,](?P<fraction>[0-9]+))?)?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
+)
+
+
+class LatePublicationError(ValueError):
+    """A well-formed source timestamp exceeds the research cutoff."""
+
+
+def _validate_source_publication_time(stage: str, published: object) -> datetime | None:
+    if published is None:
+        return None
+    match = _PUBLICATION_TIME.fullmatch(published) if isinstance(published, str) else None
+    if not match:
+        raise ValueError(f"source publication time needs an ISO timestamp: {stage}")
+    try:
+        parsed = datetime.fromisoformat(published)
+    except ValueError as exc:
+        raise ValueError(f"source publication time needs an ISO timestamp: {stage}") from exc
+    # fromisoformat truncates fractional seconds beyond six digits.
+    remainder = (match["fraction"] or "")[6:]
+    if parsed > TARGET_SOURCE_CUTOFF or (parsed == TARGET_SOURCE_CUTOFF and remainder.strip("0")):
+        raise LatePublicationError(
+            f"source publication time is after the 15:30 Beijing cutoff: {stage}"
+        )
+    return parsed
+
+
 def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -> dict[str, int]:
     expected = {"provider", "raw_sha256", "raw_objects", "original_index_sha256",
                 "effective_trade_date", "source_published_at",
@@ -418,10 +460,7 @@ def _require_stage(stage: str, review: object, entry: dict, universe_pin: str) -
         review["provider"] != SUPERMIND_PROVIDER or stage != "market_indicators" or published is None
     ):
         raise ValueError("supermind requires its exact market indicators provider and an explicit publication time")
-    if published is not None and (
-        not _text(published) or datetime.fromisoformat(published).utcoffset() is None
-    ):
-        raise ValueError(f"source publication time needs an explicit timezone: {stage}")
+    _validate_source_publication_time(stage, published)
     fields = review["fields"]
     units = STAGE_UNITS[stage]
     if not _has_fields(fields, set(units)):
@@ -578,6 +617,9 @@ def _require_financial_value_field(column: str, field: str) -> None:
             or (ftshare_field and (not share_units or _FTSHARE_CAPITAL_FIELDS[ftshare_field] != field))):
         raise ValueError(f"stock backfill original share field cannot supply {field}: {column}")
     financial_key = _FINANCIAL_UNIT_SUFFIX.sub("", key)
+    valuation_key = financial_key.translate(_SHARE_HEADING_SEPARATORS)
+    if valuation_key in {"valuationdividendrate", "valuationdividendrate12months"}:
+        financial_key = valuation_key
     if any(_DIVIDEND_TERMS.fullmatch(name.replace(".", "")) for name in (financial_key, share_key)):
         raise ValueError(f"dividend distribution terms cannot supply {field}: {column}")
     if _FINANCIAL_VALUE_FIELDS.get(financial_key, field) != field:
@@ -595,10 +637,31 @@ def _require_financial_value_field(column: str, field: str) -> None:
             raise ValueError(f"stock backfill original financial field has an excluded stock class: {column}")
 
 
+def _event_heading(column: str) -> str:
+    # Normalize only for classification. The original field locator remains exact.
+    return _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
+
+
+def _check_dividend_cell(record: dict, column: str, role: str | None) -> None:
+    if role is None:
+        return
+    key = _FINANCIAL_UNIT_SUFFIX.sub("", _event_heading(column))
+    if key in {"amount", "cashamount"}:
+        # Generic cash columns also occur in daily feeds. Require the paired
+        # ex-date and payment headings observed in dividend histories.
+        names = {_EVENT_DATE_SUFFIX.sub("", _event_heading(name)) for name in record}
+        if not (names & {"exdate", "exdivdate", "exdividenddate", "exentitlement/exdividenddate"}
+                and names & {"paydate", "paymentdate", "payabledate", "payableday"}):
+            return
+    elif key not in {"dividendamount", "dividendamount(change)", "dividend(per10shares)"}:
+        return
+    raise ValueError(f"dividend distribution terms cannot supply {role}: {column}")
+
+
 def _is_dividend_event_date(column: str) -> bool:
-    # Keep punctuation folding local to event names, never alter the raw column locator.
-    key = _identity_key(unicodedata.normalize("NFKC", column)).replace(".", "")
-    key = _EVENT_DATE_SUFFIX.sub("", key)
+    key = _EVENT_DATE_SUFFIX.sub("", _event_heading(column))
+    if _LATEST_NOTICE_DATE.fullmatch(key.translate(_SHARE_HEADING_SEPARATORS)):
+        return True
     if key in _DIVIDEND_EVENT_DATE_COLUMNS or _DIVIDEND_EVENT_DATE_ZH.fullmatch(key):
         return True
     return any(
@@ -779,9 +842,195 @@ def _read_original(directory_fd: int, pin: str, size: int, spec: object) -> tupl
     return spec, document, date_pointer
 
 
+_SINA_BUCKET = re.compile(r"r[0-3](?:in|out|(?:net|x?ratio)(?:3|5|10)?)?")
+_CLS_MAIN = {"mainfundin", "mainfundout", "mainfunddiff"}
+_CLS_SNAPSHOT_FIELDS = _CLS_MAIN | {
+    "superfunddiff", "largefunddiff", "mediumfunddiff", "littlefunddiff",
+    "mainfund3", "mainfund5", "mainfund10", "mainfund20", "yearupratio",
+    "yearupnum", "latestupdate", "yearavropenchange", "yearavrclosechange",
+}
+_TENCENT_GROSS = {"mainin", "mainout", "retailin", "retailout"}
+_TENCENT_CURRENT = _TENCENT_GROSS | {
+    "maininrate", "mainoutrate", "retailinrate", "retailoutrate",
+    "superflow", "bigflow", "normalflow", "smallflow", "mcratio", "rank",
+}
+_TENCENT_MINUTE = {
+    "price", "mainnetinflow", "retailnetinflow", "supernetinflow", "bignetinflow",
+    "normalnetinflow", "smallnetinflow", "maininflow", "mainoutflow",
+}
+
+
+def _flow_heading(name: str) -> str:
+    key = _identity_key(unicodedata.normalize("NFKC", name))
+    return _FINANCIAL_UNIT_SUFFIX.sub("", key)
+
+
+def _check_cls_flow_cell(record: dict, names: set[str], column: str, role: str | None) -> None:
+    """CLS fundflow returns a current snapshot even for historical date requests."""
+    if not _CLS_MAIN <= names or "mintime" not in names:
+        return
+    dates = [value for name, value in record.items() if _flow_heading(name) == "date"]
+    if not dates or not all(_date_matches(value) for value in dates):
+        raise ValueError("CLS snapshot date is missing or differs from the target")
+    key = _flow_heading(column)
+    if key in {"date", "mintime"}:
+        raise ValueError("CLS snapshot date or time cannot supply a financial field")
+    if role is not None and key in _CLS_SNAPSHOT_FIELDS:
+        raise ValueError(f"CLS current snapshot cannot supply daily {role}: {column}")
+
+
+def _check_tencent_flow_cell(record: dict, names: set[str], column: str, role: str | None) -> None:
+    """Tencent hsfundtab mixes current totals, main-only nets and intraday observations."""
+    names = {name.translate(_SHARE_HEADING_SEPARATORS) for name in names}
+    current = _TENCENT_GROSS <= names
+    history = {"mainnetin", "avgin"} <= names
+    minute = {"mainnetinflow", "retailnetinflow"} <= names and ("time" in names or "price" in names)
+    if not (current or minute or "mainnetin" in names or "fivedaymainnetin" in names):
+        return
+    if history and "date" not in names:
+        raise ValueError("Tencent flow history is missing its date")
+    if minute and "time" not in names:
+        raise ValueError("Tencent minute flow is missing its time")
+    for name, value in record.items():
+        heading = _flow_heading(name).translate(_SHARE_HEADING_SEPARATORS)
+        if heading == "date" and not _date_matches(value):
+            raise ValueError("Tencent flow date differs from the target")
+        if minute and heading == "time":
+            stamp = str(value)
+            if stamp[:8] != APPROVED_DAY or not re.fullmatch(r"(?:[01][0-9]|2[0-3])[0-5][0-9]", stamp[8:]):
+                raise ValueError("Tencent minute flow requires a valid target date and time")
+    key = _flow_heading(column).translate(_SHARE_HEADING_SEPARATORS)
+    if key in {"date", "time"}:
+        raise ValueError("Tencent flow date or time cannot supply a financial field")
+    if role is not None and (
+        key in {"mainnetin", "fivedaymainnetin"}
+        or (current and key in _TENCENT_CURRENT)
+        or (history and key in {"avgin", "price"})
+        or (minute and key in _TENCENT_MINUTE)
+    ):
+        raise ValueError(f"Tencent flow field cannot supply daily {role}: {column}")
+
+
+def _check_flow_cell(record: dict, column: str, role: str | None, shift: int) -> None:
+    """Check observed flow layouts without treating unrelated dates as sessions."""
+    names = {_flow_heading(name) for name in record}
+    _check_cls_flow_cell(record, names, column, role)
+    _check_tencent_flow_cell(record, names, column, role)
+    current = {"r0in", "r0out", "netamount"} <= names
+    minute = {"ticktime", "netamount"} <= names
+    dated = "opendate" in names and any(_SINA_BUCKET.fullmatch(n) and len(n) > 2 for n in names)
+    if not (current or minute or dated):
+        return
+    for name, value in record.items():
+        if _flow_heading(name) == "opendate" and not _date_matches(value):
+            raise ValueError("Sina flow record date differs from the target")
+    key = _flow_heading(column)
+    if key == "opendate":
+        raise ValueError("Sina flow date cannot supply a financial field")
+    if role is None:
+        return
+    # Bucket totals can include trades outside both directional amounts.
+    # Neither current snapshots nor intraday running sums establish daily values.
+    if key == "netamount" and dated and not (current or minute) and role == "net_inflow":
+        unit = _identity_key(unicodedata.normalize("NFKC", column))[len(key):].strip("()[]【】/")
+        if shift or unit not in {"", "元", "人民币元", "yuan", "cny", "rmb"}:
+            raise ValueError("Sina daily netamount requires unscaled yuan")
+        return
+    if _SINA_BUCKET.fullmatch(key) or key in {
+        "netamount", "inamount", "outamount", "ratioamount", "turnover", "trade", "volume",
+        "changeratio", "currcapital", "cntr0xratio", "catera", "catena", "ticktime",
+    }:
+        raise ValueError(f"Sina flow field cannot supply {role}: {column}")
+
+
+_VALUATION_ROLES = {
+    "totalshares": "total_share",
+    "freesharesa": "float_share",
+    "totalmarketcap": "total_mv",
+    "notlimitedmarketcapa": "float_mv",
+}
+
+
+_CAPITAL_AGGREGATES = frozenset({"freeshares", "unlimitedshares"})
+# RPT_SHAREBONUS_DET mixes distribution terms and report-period metrics.
+# AKShare stock_fhps_detail_em prefixes its ratios with the type of distribution.
+# DIVIDENT_RATIO is the provider's spelling.
+_DISTRIBUTION_TERMS = {
+    "pretaxbonusrmb", "exdividenddays", "送转股份送转总比例", "送转股份送股比例", "送转股份转股比例",
+    "现金分红现金分红比例", "现金分红股息率",
+}
+_DISTRIBUTION_METRICS = {
+    "bonusitratio", "bonusratio", "itratio", "dividentratio",
+    "d10closeadjchrate", "bd10closeadjchrate", "d30closeadjchrate",
+    "basiceps", "bvps", "percapitalreserve", "perunassignprofit", "pnpyoyratio", "totalshares",
+    "每股收益", "每股净资产", "每股公积金", "每股未分配利润", "净利润同比增长", "总股本",
+}
+_DISTRIBUTION_DATES = {
+    "equityrecorddate", "exdividenddate", "plannoticedate", "noticedate",
+    "股权登记日", "除权除息日", "预案公告日", "最新公告日",
+    "股权登记日期", "除权除息日期", "预案公告日期", "最新公告日期",
+}
+# Heading normalization removes the slash in 元/股, 元/10股 and 股/10股.
+_DISTRIBUTION_UNIT = re.compile(
+    r"(?:单位|units?)?(?:(?:人民币)?元|股|cny|rmb|yuan|shares?)(?:per|每)?(?:10)?(?:股|shares?)"
+)
+_DISTRIBUTION_FIELDS = _DISTRIBUTION_TERMS | _DISTRIBUTION_METRICS
+_EASTMONEY_HEADINGS = (
+    *_VALUATION_ROLES, "listedashares", *_CAPITAL_AGGREGATES, *_DISTRIBUTION_FIELDS,
+)
+
+
+def _eastmoney_heading(column: str) -> str:
+    key = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
+    for name in _EASTMONEY_HEADINGS:
+        if key.startswith(name):
+            unit = key[len(name):]
+            if unit and (unit[0], unit[-1]) in {("(", ")"), ("[", "]"), ("【", "】")}:
+                unit = unit[1:-1]
+            if (_EASTMONEY_SHARE_UNIT.fullmatch(unit) or re.fullmatch(_FINANCIAL_UNIT_LABEL, unit)
+                    or (name in _DISTRIBUTION_FIELDS and _DISTRIBUTION_UNIT.fullmatch(unit))):
+                return name
+    return key
+
+
+def _check_eastmoney_cell(record: dict, column: str, role: str | None, shift: int) -> None:
+    if role is None:
+        return
+    names = {_eastmoney_heading(name) for name in record}
+    key = _eastmoney_heading(column)
+    distribution = (
+        not names.isdisjoint(_DISTRIBUTION_TERMS)
+        or not names.isdisjoint({"implplanprofile", "现金分红现金分红比例描述"})
+        or (not names.isdisjoint({"assignprogress", "方案进度"}) and any(
+            _EVENT_DATE_SUFFIX.sub("", _event_heading(name)).translate(_SHARE_HEADING_SEPARATORS)
+            in _DISTRIBUTION_DATES
+            for name in record
+        ))
+    )
+    if key in _DISTRIBUTION_TERMS or (distribution and key in _DISTRIBUTION_METRICS):
+        raise ValueError(f"Eastmoney dividend event cannot supply {role}: {column}")
+    # PageAjax capital history reports listed A shares separately from aggregate counts.
+    if "listedashares" in names and key in _CAPITAL_AGGREGATES:
+        raise ValueError(f"Eastmoney capital aggregate cannot supply {role}: {column}")
+    # RPT_VALUEANALYSIS_DET publishes individual shares and CNY.
+    if not {"freesharesa", "notlimitedmarketcapa"} <= names:
+        return
+    if _VALUATION_ROLES.get(key) != role:
+        raise ValueError(f"Eastmoney valuation column cannot supply {role}: {column}")
+    raw = _identity_key(unicodedata.normalize("NFKC", column)).translate(_SHARE_HEADING_SEPARATORS)
+    if raw != key or shift != -4:
+        raise ValueError(f"Eastmoney valuation requires raw shares or CNY with decimal shift -4: {column}")
+    amount = _source_number(record.get(column))
+    if (amount is None or amount <= 0
+            or (role in {"total_share", "float_share"} and amount != amount.to_integral_value())):
+        raise ValueError(f"Eastmoney valuation requires positive amounts and whole share counts: {column}")
+
+
 def _source_cell(
     reference: object, originals: dict, code: str, market: str, *,
     excluded_records: frozenset[str | None] = frozenset(),
+    value_role: str | None = None,
+    value_shift: int = 0,
 ) -> tuple[tuple, Decimal]:
     if (not _has_fields(reference, {"raw_sha256", "record", "field"})
             or not _digest(reference["raw_sha256"]) or not _text(reference["field"])):
@@ -800,6 +1049,9 @@ def _source_cell(
         record = document[position]
     if not isinstance(record, dict):
         raise ValueError("stock backfill original record has a different security code")
+    _check_dividend_cell(record, field, value_role)
+    _check_flow_cell(record, field, value_role, value_shift)
+    _check_eastmoney_cell(record, field, value_role, value_shift)
     columns = {column: _identity_key(column) for column in record}
     ftshare = _ftshare_declaration(spec)
     if not ftshare and spec["format"] == "json" and _ftshare_row(record, document):
@@ -1116,7 +1368,9 @@ def _verify_index_row(
         if exact_value_fields and (not isinstance(value, dict) or value.get("field") != field):
             raise ValueError(f"supermind supplemental value must use its exact original field: {field}")
         code, market = row["code"], row["market"]
-        anchor, original = _source_cell(value, originals, code, market, excluded_records=excluded_records)
+        anchor, original = _source_cell(
+            value, originals, code, market, excluded_records=excluded_records, value_role=field, value_shift=shift,
+        )
         _require_financial_value_field(anchor[2], field)
         if _eastmoney_share_column(anchor[2])[0] == "free_share":
             if field != "free_share":
@@ -1148,9 +1402,12 @@ def _verify_index_row(
 
 def review_source_approval(
     approval_path: Path, approval_sha256: str, raw_directory: Path, input_sha256: str, days: dict,
+    *, for_write: bool = False,
 ) -> str:
-    """Return the roster digest after exact dated inputs and source originals pass review."""
+    """Review pinned sources. Historical read-only checks do not authorize a write."""
     review = _read_approval(approval_path, approval_sha256)
+    if for_write and (not isinstance(review, dict) or review.get("format") != APPROVAL_FORMAT):
+        raise ValueError("dated financial writes require an automated v3 source approval")
     if isinstance(review, dict) and review.get("format") == "markethub-stock-backfill-source-approval-v1":
         raise ValueError("formal stock backfill requires a v2 or v3 approval with original field indexes")
     automated = isinstance(review, dict) and review.get("format") == APPROVAL_FORMAT
@@ -1176,6 +1433,18 @@ def review_source_approval(
     objects: dict[str, int] = {}
     for stage, entry in days[APPROVED_DAY].items():
         stage_objects[stage] = _require_stage(stage, review["stages"][stage], entry, universe_pin)
+        if for_write and review["stages"][stage]["source_published_at"] is None:
+            raise ValueError(f"dated financial writes require an explicit source publication time: {stage}")
+        if for_write:
+            # Phields published the pinned shards at 11:10 UTC on Nov 19
+            # and the pinned calendar on Dec 11. A declared time cannot
+            # make these originals available by 07:30 UTC on Nov 19.
+            from backfill_phields import SIZES as phields_objects
+
+            if phields_objects.keys() & stage_objects[stage].keys():
+                raise LatePublicationError(
+                    f"the pinned Phields archive was published after the 15:30 Beijing cutoff: {stage}"
+                )
         for pin, size in stage_objects[stage].items():
             if objects.setdefault(pin, size) != size:
                 raise ValueError(f"inconsistent approved raw evidence size: {pin}")

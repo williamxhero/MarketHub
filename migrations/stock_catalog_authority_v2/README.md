@@ -6,11 +6,23 @@
 
 自动清单字段为 `format=markethub-catalog-automated-evidence-v1`、`scope`、`target_trade_date`、`cutoff`、`markets` 和 `transfers_sha256`。`markets` 使用相同的固定 SHA-256 证据文件引用格式。自动复核要求每个目标日的快照及事件回执都含固定原件摘要和逐行绑定索引。结构检查结果写入 `structural_decision`，可输出 `automated-evidence-verified`，并附成员清单、摘要和机器检查结果。总体验收会保留未完成的来源覆盖和定位条目，在 `admission_decision` 与 `admission_blockers` 中说明具体缺项。查看 `source_row_checks` 可按回执和分区定位未解析的引用。原件 JSON 数组使用从零开始的 `/L/0`、`/P/0`、`/D/0`、`/events/0`，转板对象使用 `/transfer`。程序对定位到的完整对象重算摘要。采集任务在候选生成前保存原始导出文件 <sha256>.raw，另存 <sha256>.inventory。清单的 format 为 markethub-dated-catalog-captures-v1，包含 scope、target_trade_date 和 captures（原件 SHA-256 到来源名的映射）。由采集作业通过 MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256 传递清单摘要。摘要只能证明与该批采集内容一致，来源可信度取决于采集端。禁止从候选反向生成清单。
 
-同日双市场快照可先运行下列命令自动生成索引、回执和清单。每份 markethub-dated-source-export-v1 原件包含 metadata（快照回执去掉 partitions 和 source_evidence_sha256）和完整 L、P、D 数组。事件导出使用 metadata 和 events，转板使用 transfer，涉及事件或转板的批次使用下方通用复核入口。空数组须由采集原件明确给出，L 不可为空。原件缺失、错源、漏行、日期不符或有未使用导出均不能通过。
+### Import a pinned acquisition batch
+
+Use the inventory digest supplied by the acquisition job in `MARKETHUB_CATALOG_CAPTURE_INVENTORY_SHA256`. Never reconstruct it from a candidate. For two same-day snapshots, the default command writes indexes, receipts and the manifest into the evidence directory.
 
 ```text
 python migrations/stock_catalog_authority_v2/import_snapshots.py --target-trade-date YYYY-MM-DD --evidence-root EVIDENCE_DIRECTORY
 ```
+
+For an earlier snapshot, event segments or transfers, supply a new output directory under an existing parent. The historical import copies only pinned originals and the inventory into temporary storage. It creates the offline review directory only after the automated review passes. The command leaves the original files unchanged and refuses existing output paths.
+
+```text
+python migrations/stock_catalog_authority_v2/import_snapshots.py --target-trade-date YYYY-MM-DD --evidence-root EVIDENCE_DIRECTORY --history-output NEW_DIRECTORY
+```
+
+Each original uses `format=markethub-dated-source-export-v1`. Supply one baseline per market. Each baseline contains `metadata` and explicit `L`, `P` and `D` arrays, including empty arrays where applicable. The listed population must be nonempty. Snapshot metadata excludes `partitions` and `source_evidence_sha256`. Event exports contain `metadata` with the original count and a separate `events` array. Cover every interval through the target cutoff, including intervals with no changes. Transfer exports contain a single `transfer` object. Event and transfer sources omit the generated `source_evidence_sha256`.
+
+For independent replay, use the returned `evidence_manifest_sha256` to locate `<digest>.json` in the resulting evidence directory. Keep the same external inventory digest. Missing evidence, source mismatches, gaps, overlaps and unused exports prevent acceptance. Successful offline replay does not authorize publication.
 
 ```text
 python migrations/stock_catalog_authority_v2/lifecycle_review.py \
@@ -40,7 +52,13 @@ python migrations/stock_catalog_authority_v2/lifecycle_review.py \
 
 复核分别检查沪深两市的普通股票代码段和来源声明。快照、事件及转板两端都应用同一代码段校验。转板的两端必须分别属于沪深两个市场。存托凭证、权证和投票代码不进入普通 A 股名册。来源仍须证明代码在相关市场和日期对应所申报的证券。 [上交所代码段指南](https://www.sse.com.cn/lawandrules/guide/stock/jyglywznylc/zn/c/c_20260831_10830435.shtml) · [深交所代码区间表](https://www.szse.cn/marketServices/technicalservice/doc/P020260306733846760075.pdf)
 
-事件还包含 `action` 和 `code`。支持 `list`、`relist`、`replace_issuer`、`suspend_listing`、`resume_listing`、`terminate`、`rename` 与 `change_code`。`list` 和 `relist` 需要 `name` 及 `instrument_type`。`rename` 需要变更后的 `name`。`change_code` 需要 `new_code`。跨市场转板分别保留两地生效记录。转板两端的代码分别符合各自市场的 A 股编码范围。旧代码的终止上市记录和新代码的上市记录均保留在名册，`verified_market_transfers` 记录两者经过核验的关联。
+### Replay listing events
+
+Use `enter_delisting_period` only when an original event documents a suspended security (`P`) entering delisting trading. Keep the distinct action in the source row and supply the standard event fields only. The security returns to the listed partition (`L`) with its original listing identity. Membership alone does not establish trading eligibility. Record `terminate` on the actual removal date. Reserve `resume_listing` for a documented resumption.
+
+Replay keeps the security in `L` through later segments, renames and code changes until `terminate`. It rejects a new listing suspension during this period. To verify this rule, start from a snapshot preceding entry and include the entry event. An `L` snapshot alone cannot identify a delisting period.
+
+All events include `action` and `code`. The other actions are `list`, `relist`, `replace_issuer`, `suspend_listing`, `rename` and `change_code`. Both `list` and `relist` require `name` and `instrument_type`. Supply the new `name` for `rename` and `new_code` for `change_code`. For transfers, retain each market's effective event and both roster entries. Each code must be in its market's A-share range. See `verified_market_transfers` for the verified link.
 
 用 `replace_issuer` 回放已终止上市的证券代码被同一市场的不同发行人承接。事件记录后继发行人的 `name`、`instrument_type` 和原发行人的 `previous_issuer_delisted_date`。审批绑定的原始材料须分别支持原发行人终止上市和后继发行人承接代码。回放要求代码已为 `D`，且原发行人终止日与已重放记录一致。后继发行人生效时，名册恢复为 `L`，保留代码原上市日和已有的入场日，并以事件生效日记录 `current_issuer_listed_date`。其后可继续应用对新发行人的上市状态事件。同一发行人重新上市继续使用 `relist`。
 

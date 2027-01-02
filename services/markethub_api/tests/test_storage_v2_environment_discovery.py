@@ -105,7 +105,10 @@ def test_remote_migration_discovers_environment_before_deploying() -> None:
     assert "base64 --decode" in generic_deploy
     assert "find \"$release_root/MarketHub\" -type f -name '*.sh' -exec chmod 0755 {} +" in generic_deploy
     assert "sync_runtime_env.py" in generic_deploy
-    assert generic_deploy.index("sync_runtime_env.py") < generic_deploy.index(". \"$env_path\"")
+    # The PowerShell deployer stages the runtime-environment synchronizer before
+    # the remote bash release payload. The migration environment is sourced later.
+    assert generic_deploy.index("sync_runtime_env.py") < generic_deploy.index("run_privileged_migration() {")
+    assert generic_deploy.index("run_privileged_migration() {") < generic_deploy.index(". \"$migration_env_path\"")
     assert "'$HealthUrl'" in generic_deploy
     governance = (SCRIPT.parents[2] / "scripts" / "maintenance" / "storage-governance.sh").read_text(encoding="utf-8")
     assert 'systemctl show "$SERVICE_NAME.service"' in governance

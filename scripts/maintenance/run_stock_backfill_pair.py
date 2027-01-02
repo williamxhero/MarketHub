@@ -773,6 +773,8 @@ def _check_input(
     if approved_roster is not None:
         result["source_approval_sha256"] = identity["source_approval_sha256"]
         result["approved_stock_universe_sha256"] = approved_roster
+        result["source_review_scope"] = "read_only"
+        result["production_admission"] = False
     print(json.dumps(result, sort_keys=True))
     return 0 if valid else 1
 
@@ -939,7 +941,10 @@ def main() -> int:
         if writing and includes_approved_day(args.start_date, args.end_date) and (
             not exact_target or args.input_bundle is None or not has_approval
         ):
-            raise ValueError(f"{APPROVED_DAY} stock financial writes require a one-day bundle and independent source approval")
+            raise ValueError(
+                f"{APPROVED_DAY} stock financial writes require a one-day bundle "
+                "and automatic source review"
+            )
         if has_approval and (not exact_target or args.input_bundle is None):
             raise ValueError(f"stock financial source approval applies only to a pinned {APPROVED_DAY} one-day bundle")
         days = None
@@ -960,6 +965,7 @@ def main() -> int:
                     raise ValueError("stock backfill source evidence must be distinct from the lock, receipt and worker state")
                 approved_roster = review_source_approval(
                     approval_path, args.source_approval_sha256, raw_directory, args.input_sha256, days,
+                    for_write=writing,
                 )
                 identity["source_approval_sha256"] = args.source_approval_sha256
             if args.check_input:

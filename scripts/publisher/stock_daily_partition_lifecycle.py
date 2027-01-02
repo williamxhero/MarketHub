@@ -353,8 +353,9 @@ def materialize_reused_partition(
         if not source.is_file():
             raise RuntimeError(f"reusable partition file is missing: {source}")
         storage_mode = "hardlink"
+        # Never copy through an old hard link if detaching it failed.
+        target.unlink(missing_ok=True)
         try:
-            target.unlink(missing_ok=True)
             target.hardlink_to(source)
         except OSError:
             storage_mode = "copy"

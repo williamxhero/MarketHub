@@ -76,7 +76,7 @@ def _read_financial_digests(cursor, markets: dict[str, str], days: dict | None =
     for stage, fields in FINANCIAL_FIELDS.items():
         rows = cursor.execute(sql.SQL("""
             select market, code, {}, source from {}
-            where trade_date = %s::date and {}
+            where trade_date = %s::date and ({})
             order by market collate "C", code collate "C"
         """).format(sql.SQL(", ").join(map(sql.Identifier, fields)), sql.Identifier("fact", f"stock_{stage}_daily"),
                     sql.SQL(HISTORICAL_STOCK_FILTER)), (APPROVED_DAY,)).fetchall()

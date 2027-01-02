@@ -71,6 +71,10 @@ def review(args):
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=["code", "market", "trade_date", *UNITS], lineterminator="\n")
     writer.writeheader()
+    rates = io.StringIO(newline="")
+    rate_writer = csv.writer(rates, lineterminator="\n")
+    rate_writer.writerow(["code", "market", "trade_date", "valuation_dividend_rate"])
+    rate_count = 0
     missing = {f: 0 for f in UNITS}
     conflicts = {}
     origins = {}
@@ -84,20 +88,28 @@ def review(args):
         i, observation = supplement[symbol]
         origins[symbol] = {**refs, "supplement": i}
         r["free_share"] = check_supplement(observation, q, r)
-        for field, column in (("dv_ratio", "valuation_dividend_rate"),
-                              ("dv_ttm", "valuation_dividend_rate_12_months")):
-            r[field] = v[column]
-            if not r[field]:
-                missing[field] += 1
-            elif not Decimal(r[field]).is_finite() or Decimal(r[field]) < 0:
+        market = {"SH": "SHSE", "SZ": "SZSE"}[symbol[-2:]]
+        for column in ("valuation_dividend_rate", "valuation_dividend_rate_12_months"):
+            value = v[column]
+            if value and (not Decimal(value).is_finite() or Decimal(value) < 0):
                 raise ValueError(f"invalid dividend observation for {symbol}")
+        # Keep the provider's proposal-sensitive rate outside the previous-year field.
+        if v["valuation_dividend_rate"]:
+            rate_writer.writerow([symbol[:6], market, r["trade_date"], v["valuation_dividend_rate"]])
+            rate_count += 1
+        r["dv_ratio"] = ""
+        missing["dv_ratio"] += 1
+        r["dv_ttm"] = v["valuation_dividend_rate_12_months"]
+        if not r["dv_ttm"]:
+            missing["dv_ttm"] += 1
         for field, column in (("total_share", "总股本"), ("float_share", "流通a股")):
             alternate = Decimal(observation[column]) / 10000
             if alternate != Decimal(r[field]):
                 conflicts.setdefault(symbol, {})[field] = [r[field], str(alternate)]
-        writer.writerow(dict(r, code=symbol[:6], market={"SH": "SHSE", "SZ": "SZSE"}[symbol[-2:]]))
+        writer.writerow(dict(r, code=symbol[:6], market=market))
 
     payload = output.getvalue().encode("ascii")
+    raw_rates = rates.getvalue().encode("ascii")
     index = json.dumps(origins, sort_keys=True, separators=(",", ":")).encode()
     report = dict(format="markethub-indicator-candidate-review-v1", review_mode="automated",
                   decision="candidate-verified", production_admission=False, source_published_at=None,
@@ -107,11 +119,15 @@ def review(args):
                   calculation_sha256=result["sha256"], algorithm=result["algorithm"],
                   derived_fields=["total_mv", "float_mv", "turnover_rate"],
                   free_share_source="iWencai 自由流通股, undated row matched by symbol, close and volume",
-                  dividend_source="SuperMind valuation_dividend_rate / valuation_dividend_rate_12_months",
+                  dividend_source="dv_ttm: SuperMind valuation_dividend_rate_12_months",
+                  source_rates_sha256=sha256(raw_rates).hexdigest(), source_rates_count=rate_count,
+                  source_rates_unit="percent",
+                  excluded_rate="valuation_dividend_rate includes current-year plans and cannot supply dv_ratio",
                   null_encoding="empty CSV cell", source_differences=result["differences"],
                   share_conflicts_replay_then_supplement=conflicts)
     args.output.mkdir(exist_ok=False)
     (args.output / "candidate.csv").write_bytes(payload)
+    (args.output / "source_rates.csv").write_bytes(raw_rates)
     (args.output / "origins.json").write_bytes(index)
     (args.output / "review.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8")
     return report

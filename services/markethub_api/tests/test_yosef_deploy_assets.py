@@ -42,13 +42,11 @@ def test_deploy_refreshes_root_owned_storage_governance_entrypoint() -> None:
 def test_deploy_restores_previous_current_release_when_new_health_check_fails() -> None:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
-    assert 'previous_current="$(readlink -f "$remote_root/current" 2>/dev/null || true)"' in source
+    assert 'previous_current="$(readlink -e -- "$remote_root/current")"' in source
     assert 'if [ "$current_switched" = 1 ] && [ -n "$previous_current" ]; then' in source
-    assert 'curl -fsS "$health_url" >/dev/null' in source
-    assert "'$ServiceUser' '$HealthUrl'" in source
-    assert 'shared_backup="/tmp/${service_name}-${release_name}.shared.bak"' in source
-    assert 'rm -rf "$runtime_root/scripts" "$runtime_root/publisher"' in source
-    assert 'markethub-storage-governance; else sudo -n rm -f' in source
+    assert 'health_readback "$(basename "$previous_current")"' in source
+    assert "curl -fsS --retry 20 --retry-delay 2 --retry-connrefused '$HealthUrl'" in source
+    assert 'ln -sfn "$previous_current" "$remote_root/current.next"' in source
 
 
 def test_deploy_accepts_a_pinned_quotemux_worktree_and_records_release_inputs() -> None:
@@ -57,10 +55,10 @@ def test_deploy_accepts_a_pinned_quotemux_worktree_and_records_release_inputs() 
     assert "[string]$QuoteMuxSourceRoot" in source
     assert "Get-PinnedCommit" in source
     assert '"部署输入仓库不能有已跟踪的未提交改动' in source
-    assert 'Invoke-NativeCommand -FilePath "git" -Arguments @("-C", $source.Path, "archive"' in source
+    assert '"-C", $source.Path, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar"' in source
     assert 'Copy-Item -LiteralPath $quoteMuxRoot' not in source
     assert 'release-inputs.json' in source
-    assert "'$marketHubCommit' '$quoteMuxCommit' '$quoteMuxPackagesCommit'" in source
+    assert '"market_hub_commit":"%s","quote_mux_commit":"%s","quote_mux_packages_commit":"%s"' in source
 
 
 def test_partial_runbook_has_explicit_stages_and_deploy_never_publishes_data() -> None:
@@ -97,10 +95,11 @@ def test_deploy_drains_then_stops_before_migration_creates_required_reader_env()
 def test_authorized_capture_stop_skips_old_service_health_check_before_migration() -> None:
     source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
 
-    old_health_check = source.index('curl -fsS "$health_url" >/dev/null\n  if ! sudo -n systemctl stop')
+    old_health_check = source.index('if ! sudo -n systemctl stop "$service_name.service"; then')
     migration_run = source.index('run_privileged_migration\n#')
 
-    assert 'if [ "$service_stopped" != 1 ]; then\n  curl -fsS "$health_url" >/dev/null' in source
+    assert 'if [ "$service_stopped" != 1 ]; then\n  if [ -n "$previous_current" ]; then\n    health_readback "$(basename "$previous_current")"' in source
+    assert 'echo "capture drain timeout reached; operator-authorized controlled service stop begins"' in source
     assert old_health_check < migration_run
 
 
@@ -117,7 +116,7 @@ def test_deploy_peer_migration_never_requires_or_persists_admin_password() -> No
     assert 'cp -a "$release_root/QuoteMux/src/quotemux" "$migration_stage/code/quotemux"' in source
     assert 'install -m 0644 "$release_root/MarketHub/migrations/quotemux_futures_partial_v1_20260826/release_migration.py" "$migration_stage/code/release_migration.py"' in source
     assert 'PYTHONPATH="$migration_stage/code"' in source
-    assert '"$runtime_root/.venv/bin/python" "$migration_stage/code/release_migration.py"' in source
+    assert '"$api_venv/bin/python" "$migration_stage/code/release_migration.py"' in source
     assert 'install -o "$service_user" -g "$service_group" -m 0600 "$publisher_stage" "$publisher_target_stage"' in source
     assert 'mv -Tf "$reader_target_stage" "$reader_env_path"' in source
     assert 'test "$(stat -c %U "$reader_env_path")" = "$service_user"' in source

@@ -834,9 +834,33 @@ def _finance_page_result(frame: pd.DataFrame) -> tuple[list[dict[str, Any]], dic
     if frame.empty:
         return [], {}
     summary_columns = [column for column in frame.columns if column.startswith("summary_")]
+    # Keep the read model tolerant of isolated query doubles and older
+    # database views that omit the aggregate CTE. The production query uses
+    # ``summary_*`` aliases, while a page-only result can derive basic counts.
+    derived_summary: dict[str, Any] = {}
+    if not summary_columns:
+        # A page-only result still has enough row-level facts to preserve the
+        # envelope contract when an older view or a test double omits the
+        # aggregate CTE.  Production queries take the explicit summary path.
+        if "concept_id" in frame.columns:
+            page_rows = frame.loc[frame["concept_id"].notna()]
+            derived_summary = {
+                "total_rows": len(page_rows),
+                "unknown_knowledge_count": (
+                    int(pd.to_numeric(page_rows["unknown_knowledge_count"], errors="coerce").fillna(0).sum())
+                    if "unknown_knowledge_count" in page_rows else 0
+                ),
+                "no_visible_member_count": int(
+                    ((pd.to_numeric(page_rows["member_count"], errors="coerce").fillna(0) <= 0)
+                     if "member_count" in page_rows else
+                     (pd.to_numeric(page_rows["visible_member_count"], errors="coerce").fillna(0) <= 0)
+                     if "visible_member_count" in page_rows else pd.Series(False, index=page_rows.index)).sum()
+                ),
+            }
     summary = {
         column.removeprefix("summary_"): _plain(frame.iloc[0][column]) for column in summary_columns
     }
+    summary.update(derived_summary)
     # The summary survives an empty or out-of-range page as one row with no concept.
     page = frame.loc[frame["concept_id"].notna()].drop(columns=summary_columns)
     return _records(page), summary

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -17,6 +18,17 @@ import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 from psycopg.rows import dict_row
+
+_MARKETHUB_API_SRC = Path(__file__).resolve().parents[2] / "services" / "markethub_api" / "src"
+if str(_MARKETHUB_API_SRC) not in sys.path:
+    sys.path.insert(0, str(_MARKETHUB_API_SRC))
+_QUOTEMUX_SRC = Path(__file__).resolve().parents[3] / "QuoteMux" / "src"
+if str(_QUOTEMUX_SRC) not in sys.path:
+    sys.path.insert(0, str(_QUOTEMUX_SRC))
+_QUOTEMUX_PACKAGES = Path(__file__).resolve().parents[3] / "QuoteMux_Packages"
+if str(_QUOTEMUX_PACKAGES) not in sys.path:
+    sys.path.insert(0, str(_QUOTEMUX_PACKAGES))
+
 from quotemux.stock_scope import scoped_stock_code
 from services.daily_coverage_read_model import (
     _CHECK_DATED_SCOPE_SQL,
@@ -47,6 +59,9 @@ try:
         plan_partition,
     )
 except ModuleNotFoundError:  # pragma: no cover - used by the standalone deployed copy
+    publisher_directory = str(Path(__file__).resolve().parent)
+    if publisher_directory not in sys.path:
+        sys.path.insert(0, publisher_directory)
     from stock_daily_partition_lifecycle import (
         PARTITION_SCHEMA_VERSION,
         PARTITION_SOURCE_IDENTITY_VERSION,
@@ -194,7 +209,7 @@ def _connect(*, autocommit: bool = False) -> psycopg.Connection[Any]:
 
 def _publish_lock_timeout_seconds() -> float:
     timeout = float(os.getenv("MARKETHUB_PARQUET_PUBLISH_LOCK_TIMEOUT_SECONDS", "60"))
-    if timeout < 0 or timeout > 3600:
+    if not 0 <= timeout <= 3600:
         raise ValueError(
             "MARKETHUB_PARQUET_PUBLISH_LOCK_TIMEOUT_SECONDS must be between 0 and 3600"
         )
@@ -297,12 +312,15 @@ def _read_published_manifest(
         raise RuntimeError(f"published manifest is unreadable: {path}") from exc
     if not isinstance(manifest, dict):
         raise RuntimeError(f"published manifest is not an object: {path}")
+    partitions = manifest.get("partitions")
     if (
         manifest.get("dataset_id") != DATASET_ID
         or manifest.get("dataset_version") != dataset_version
+        or not isinstance(partitions, list)
+        or not all(isinstance(partition, dict) for partition in partitions)
         or not has_current_stock_daily_scope(manifest)
         or any(partition.get("source_identity_version") != PARTITION_SOURCE_IDENTITY_VERSION
-               for partition in manifest["partitions"])
+               for partition in partitions)
     ):
         raise RuntimeError(f"published manifest identity mismatch: {path}")
     return manifest
@@ -385,7 +403,9 @@ def _verify_existing_publication(
             path = (final_root / str(file_item["path"])).resolve()
             if final_root not in path.parents:
                 raise RuntimeError("existing publication file escapes its immutable root")
-            if not path.is_file() or _sha256(path) != str(file_item.get("sha256", "")):
+            if (not path.is_file() or type(file_item.get("bytes")) is not int
+                    or path.stat().st_size != file_item["bytes"]
+                    or _sha256(path) != str(file_item.get("sha256", ""))):
                 raise RuntimeError(f"existing publication file changed: {path}")
         rows, source_sha = _bars_identity(connection, start, end)
         _, expected_rows, coverage_sha = _coverage_identity(connection, start, end)
@@ -436,6 +456,17 @@ def _verified_parquet_rows(
             yield row
 
 
+def _require_partition_files(files: object, start: date) -> None:
+    part = f"year={start.year:04d}/month={start.month:02d}"
+    if (
+        not isinstance(files, list)
+        or len(files) != 2
+        or not all(isinstance(item, dict) and isinstance(item.get("path"), str) for item in files)
+        or {item["path"] for item in files} != {f"{part}/bars.parquet", f"{part}/coverage.parquet"}
+    ):
+        raise RuntimeError("stock daily partition does not contain its expected Parquet files")
+
+
 def _verify_parquet_partition(
     root: Path, files: list[dict[str, object]], start: date, end: date,
     source_sha: object, coverage_sha: object,
@@ -443,8 +474,7 @@ def _verify_parquet_partition(
     part = f"year={start.year:04d}/month={start.month:02d}"
     names = {f"{part}/bars.parquet": (BARS_SCHEMA, source_sha),
              f"{part}/coverage.parquet": (COVERAGE_SCHEMA, coverage_sha)}
-    if len(files) != len(names) or {str(item.get("path", "")) for item in files} != names.keys():
-        raise RuntimeError("stock daily partition does not contain its expected Parquet files")
+    _require_partition_files(files, start)
     root = root.resolve()
     for item in files:
         relative = str(item["path"])
@@ -452,7 +482,9 @@ def _verify_parquet_partition(
         path = (root / relative).resolve()
         if root not in path.parents:
             raise RuntimeError("stock daily Parquet file escapes its partition root")
-        rows = _verified_parquet_rows(path, schema, int(item["rows"]), start, end)
+        if type(item.get("rows")) is not int or item["rows"] < 0:
+            raise RuntimeError(f"invalid stock daily Parquet row count: {path}")
+        rows = _verified_parquet_rows(path, schema, item["rows"], start, end)
         records = (_stable_source_row(row) for row in rows) if schema is BARS_SCHEMA else rows
         if canonical_records_sha256(records) != expected:
             raise RuntimeError(f"stock daily Parquet contents differ from source evidence: {path}")
@@ -695,6 +727,46 @@ def _staged_month(
     }
 
 
+def _check_publication_path(export_root: Path, destination: Path) -> None:
+    """Check every component below the configured export root before following it."""
+    current = export_root
+    for part in destination.relative_to(export_root).parts:
+        if part == "..":
+            raise RuntimeError("stock daily publication escapes export root")
+        current = current / part
+        if current.is_symlink() or (hasattr(current, "is_junction") and current.is_junction()):
+            raise RuntimeError(f"redirected stock daily publication path: {current}")
+
+
+def _check_staging_layout(staging: Path, first: date, last: date, *, complete: bool = False) -> None:
+    """Only promote the requested months. Never follow a redirected staging directory."""
+    directories = {""}
+    required = set()
+    optional = {"publisher-failure.json"} if not complete else set()
+    for start, _ in _months(first, last):
+        year = f"year={start.year:04d}"
+        month = f"{year}/month={start.month:02d}"
+        directories.update((year, month))
+        required.update((f"{month}/bars.parquet", f"{month}/coverage.parquet"))
+        if not complete:
+            optional.add(f"{month}/checkpoint.json")
+    pending = [(staging, "")]
+    found = set()
+    while pending:
+        path, relative = pending.pop()
+        if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+            raise RuntimeError(f"redirected stock daily staging entry: {path}")
+        if relative in directories and path.is_dir():
+            for child in path.iterdir():
+                pending.append((child, child.relative_to(staging).as_posix()))
+        elif (relative in required or relative in optional) and path.is_file():
+            found.add(relative)
+        else:
+            raise RuntimeError(f"unexpected stock daily staging entry: {path}")
+    if complete and found != required:
+        raise RuntimeError("stock daily staging files do not cover the requested months")
+
+
 def _resume_staging(
     staging_parent: Path,
     dataset_version: str,
@@ -709,7 +781,10 @@ def _resume_staging(
     ] = []
     staging_prefix = f"{dataset_version}-{scope_id}-"
     for candidate in staging_parent.glob(f"{staging_prefix}*"):
-        if not candidate.is_dir() or (candidate / "manifest.json").exists():
+        try:
+            _check_staging_layout(candidate, first, last)
+        except (OSError, RuntimeError) as exc:
+            LOGGER.warning("skipping incompatible stock daily staging: %s", exc)
             continue
         completed: dict[date, tuple[list[dict[str, object]], dict[str, object]]] = {}
         for month_start, month_end in _months(first, last):
@@ -745,11 +820,87 @@ def publish(
     start: date | None = None,
     end: date | None = None,
 ) -> dict[str, object]:
-    with _publication_lock():
-        return _publish_locked(
-            export_root, compression, row_group_target_bytes,
-            configured_start=configured_start, start=start, end=end,
+    progress: dict[str, object] = {"phase": "publication_lock", "full": start is None and end is None}
+    started = time.monotonic()
+    failure_receipt = None
+    try:
+        with _publication_lock():
+            try:
+                result = _publish_locked(
+                    export_root, compression, row_group_target_bytes, progress=progress,
+                    configured_start=configured_start, start=start, end=end,
+                )
+            except Exception as exc:
+                # A later publisher can reuse this staging path as soon as we unlock.
+                try:
+                    failure_receipt = _write_publish_failure_receipt(progress, exc, started)
+                except OSError as receipt_error:
+                    progress["receipt_error_type"] = type(receipt_error).__name__
+                raise
+            progress["phase"] = "release_lock"
+            return result
+    except Exception as exc:
+        LOGGER.error("stock_daily_publish_failure %s", json.dumps({
+            **progress, "elapsed_seconds": round(time.monotonic() - started, 3),
+            "error_type": type(exc).__name__, "reason": _failure_reason(exc),
+            "failure_receipt": str(failure_receipt) if failure_receipt else "",
+        }, default=str))
+        raise
+
+
+def _write_publish_failure_receipt(
+    progress: dict[str, object], exc: Exception, started: float
+) -> Path | None:
+    """Persist a resumable staging failure without exposing SQL details."""
+    staging_value = progress.get("staging")
+    if not isinstance(staging_value, str) or not staging_value:
+        return None
+    staging = Path(staging_value)
+    if (
+        staging.is_symlink()
+        or (hasattr(staging, "is_junction") and staging.is_junction())
+        or not staging.is_dir()
+        or (staging / "manifest.json").exists()
+    ):
+        return None
+    receipt = {
+        "schema_version": "markethub-stock-daily-publisher-failure-v1",
+        "dataset_id": DATASET_ID,
+        "dataset_version": str(progress.get("dataset_version", "")),
+        "market_data_version": str(progress.get("market_version", "")),
+        "phase": str(progress.get("phase", "unknown")),
+        "reason": _failure_reason(exc),
+        "error_type": type(exc).__name__,
+        "message": "publisher operation failed",
+        "resumable": True,
+        "staging": str(staging),
+        "elapsed_seconds": round(time.monotonic() - started, 3),
+        "recorded_at_utc": datetime.now(UTC),
+    }
+    target = staging / "publisher-failure.json"
+    temporary = staging / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        temporary.write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2, default=str) + "\n",
+            encoding="utf-8",
         )
+        os.replace(temporary, target)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _failure_reason(exc: Exception) -> str:
+    if isinstance(exc, psycopg.errors.QueryCanceled):
+        return "statement_timeout" if "statement timeout" in str(exc).lower() else "query_canceled"
+    if isinstance(exc, psycopg.errors.LockNotAvailable):
+        return "lock_unavailable"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    if isinstance(exc, RuntimeError) and str(exc).startswith("stock daily Parquet publication lock timeout"):
+        return "publication_lock_timeout"
+    return "error"
 
 
 def _verify_reviewed_days(snapshot: psycopg.Connection[Any]) -> set[date]:
@@ -827,26 +978,32 @@ def _publish_locked(
     compression: str,
     row_group_target_bytes: int,
     *,
+    progress: dict[str, object] | None = None,
     configured_start: date | None = None,
     start: date | None = None,
     end: date | None = None,
 ) -> dict[str, object]:
+    progress = {} if progress is None else progress
+    progress["phase"] = "preflight"
     # Bounded CLI exports never bind the public market token.
     full_publication = start is None and end is None
     if full_publication:
         with _connect() as probe:
             probe.execute("set transaction isolation level repeatable read read only")
             _require_available_mapping(probe, _dataset_state(probe)[2], _market_version(probe))
+    progress["phase"] = "coverage"
     coverage_state = ensure_current_stock_daily_coverage()
     if not bool(coverage_state.get("complete", False)):
         raise RuntimeError(f"stock daily coverage is incomplete: {coverage_state}")
     export_root = export_root.resolve()
     parent = export_root / DATASET_ID
     staging_parent = parent / ".staging"
+    progress["phase"] = "snapshot"
     with _connect() as snapshot:
         snapshot.execute("set transaction isolation level repeatable read read only")
         _baseline, generation, dataset_version = _dataset_state(snapshot)
         market_version_start = _market_version(snapshot)
+        progress.update(dataset_version=dataset_version, market_version=market_version_start)
         if coverage_state.get("dataset_version") != dataset_version:
             raise RuntimeError(
                 f"dataset changed after coverage build: coverage={coverage_state.get('dataset_version')} snapshot={dataset_version}"
@@ -865,15 +1022,18 @@ def _publish_locked(
         reviewed_days = _verify_reviewed_days(snapshot)
         if full_publication:
             _require_available_mapping(snapshot, dataset_version, market_version_start)
-        staging_parent.mkdir(parents=True, exist_ok=True)
         scope_id = "full"
         final_root = parent / dataset_version
         if not full_publication:
             range_id = f"{first}_{last}"
             final_root = parent / ".bounded" / dataset_version / range_id / market_version_start
-            final_root.parent.mkdir(parents=True, exist_ok=True)
             scope_id = f"bounded-{range_id}-{market_version_start}"
+        _check_publication_path(export_root, staging_parent)
+        _check_publication_path(export_root, final_root)
+        staging_parent.mkdir(parents=True, exist_ok=True)
+        final_root.parent.mkdir(parents=True, exist_ok=True)
         if final_root.is_dir():
+            progress["phase"] = "verify_existing"
             manifest_path = final_root / "manifest.json"
             existing_manifest = _read_published_manifest(manifest_path, dataset_version)
             if dated_recovery_review is not None and existing_manifest.get("dated_recovery_review") != dated_recovery_review:
@@ -892,6 +1052,7 @@ def _publish_locked(
                     return _sha256(manifest_path)
 
                 same_market_version = existing_manifest.get("market_data_version") == market_version
+                progress["phase"] = "mapping"
                 _record_mapping(
                     dataset_version, market_version, _sha256(manifest_path) if same_market_version else None,
                     final_root.relative_to(export_root).as_posix(), dated_recovery_review=dated_recovery_review,
@@ -900,17 +1061,21 @@ def _publish_locked(
                 return _read_published_manifest(manifest_path, dataset_version)
             manifest = _rebind_existing_manifest(final_root, existing_manifest, market_version)
             manifest_sha = _sha256(manifest_path)
+            progress["phase"] = "mapping"
             _record_mapping(
                 dataset_version,
                 market_version,
                 manifest_sha,
                 final_root.relative_to(export_root).as_posix(),
             )
+            progress["phase"] = "online"
             mark_stock_daily_publication_online(dataset_version)
             return manifest
+        progress["phase"] = "resume"
         staging, completed_months = _resume_staging(
             staging_parent, dataset_version, first, last, reviewed_days, scope_id
         )
+        progress.update(staging=str(staging), resumed_months=len(completed_months))
         reusable = _scoped_reusable_partitions(parent, dataset_version)
         files: list[dict[str, object]] = []
         partitions: list[dict[str, object]] = []
@@ -926,6 +1091,7 @@ def _publish_locked(
         }
         try:
             for month_start, month_end in _months(first, last):
+                progress.update(phase="partition", month=month_start.isoformat())
                 checkpoint = completed_months.get(month_start)
                 source_rows, source_sha = _bars_identity(snapshot, month_start, month_end)
                 coverage_records, expected_bars, coverage_sha = _coverage_identity(
@@ -991,6 +1157,8 @@ def _publish_locked(
                     (part / "coverage.parquet").unlink(missing_ok=True)
                 if decision.action == "reuse":
                     candidate = decision.source or {}
+                    # Validate the destination month before creating or replacing any links.
+                    _require_partition_files(candidate.get("files"), month_start)
                     source_root = Path(str(candidate["root"]))
                     reused_files = materialize_reused_partition(
                         source_root=source_root,
@@ -1111,6 +1279,7 @@ def _publish_locked(
                     month_start,
                     bars_rows,
                 )
+            progress["phase"] = "recheck_versions"
             snapshot.rollback()
             with _connect() as current:
                 current.execute("set transaction isolation level repeatable read read only")
@@ -1120,6 +1289,7 @@ def _publish_locked(
             _require_version_unchanged("dataset", dataset_version, end_version)
             _require_version_unchanged("market data version", market_version_start, market_version)
             publication_stats["staging_bytes"] = sum(int(item["bytes"]) for item in files)
+            progress["phase"] = "manifest"
             manifest = {
                 "schema_version": SCHEMA_VERSION,
                 "market_scope": STOCK_DAILY_SCOPE,
@@ -1140,9 +1310,17 @@ def _publish_locked(
                 manifest["relative_root"] = final_root.relative_to(export_root).as_posix()
                 for item in files:
                     item.pop("url", None)
+            _check_staging_layout(staging, first, last)
+            failure = staging / "publisher-failure.json"
+            if failure.exists():
+                # Keep the prior failure evidence outside the immutable export.
+                archive = staging_parent / f"failure-{uuid.uuid4().hex}"
+                archive.mkdir()
+                os.replace(failure, archive / failure.name)
             for partition_start, _ in _months(first, last):
                 month_root = staging / f"year={partition_start.year:04d}" / f"month={partition_start.month:02d}"
                 (month_root / "checkpoint.json").unlink(missing_ok=True)
+            _check_staging_layout(staging, first, last, complete=True)
             manifest_path = staging / "manifest.json"
             manifest_path.write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2, default=str) + "\n",
@@ -1151,31 +1329,38 @@ def _publish_locked(
             manifest_sha = _sha256(manifest_path)
             if dated_recovery_review is not None:
                 def promote() -> str:
+                    progress["phase"] = "promote"
                     os.replace(staging, final_root)
+                    progress["phase"] = "mapping"
                     return _sha256(final_root / "manifest.json")
 
+                progress["phase"] = "mapping"
                 _record_mapping(
                     dataset_version, market_version, manifest_sha, final_root.relative_to(export_root).as_posix(),
                     dated_recovery_review=dated_recovery_review, publish_files=promote,
                 )
                 return manifest
+            progress["phase"] = "promote"
             os.replace(staging, final_root)
             if not full_publication:
                 return manifest
+            progress["phase"] = "mapping"
             _record_mapping(
                 dataset_version,
                 market_version,
                 manifest_sha,
                 final_root.relative_to(export_root).as_posix(),
             )
+            progress["phase"] = "online"
             mark_stock_daily_publication_online(dataset_version)
             return manifest
         except BaseException:
-            LOGGER.error(
-                "stock daily Parquet publication retained resumable staging dataset_version=%s staging=%s",
-                dataset_version,
-                staging,
-            )
+            # Only directories without a final manifest enter _resume_staging.
+            if staging.is_dir() and not (staging / "manifest.json").exists():
+                LOGGER.error(
+                    "stock daily Parquet publication retained resumable staging dataset_version=%s staging=%s",
+                    dataset_version, staging,
+                )
             raise
 
 
