@@ -16,8 +16,14 @@ fi
 START_DATE="${MARKETHUB_MARKET_INDICATORS_START_DATE:-}"
 END_DATE="${MARKETHUB_MARKET_INDICATORS_END_DATE:-}"
 STATE_PATH="${MARKETHUB_MARKET_INDICATORS_STATE_PATH:-}"
+SOURCE_PACKAGE="${MARKETHUB_MARKET_INDICATORS_SOURCE_PACKAGE:-}"
 BATCH_DAYS="${MARKETHUB_MARKET_INDICATORS_BATCH_DAYS:-5}"
 SLEEP_SECONDS="${MARKETHUB_MARKET_INDICATORS_SLEEP_SECONDS:-5}"
+
+if [[ -z "$SOURCE_PACKAGE" || "${SOURCE_PACKAGE,,}" == *tushare* ]]; then
+    echo "MARKETHUB_MARKET_INDICATORS_SOURCE_PACKAGE must name an enabled non-Tushare source package" >&2
+    exit 64
+fi
 
 for bound in "$START_DATE" "$END_DATE"; do
     if ! [[ "$bound" =~ ^[0-9]{8}$ ]] ||
@@ -54,7 +60,7 @@ if ! flock -n 9; then
 fi
 
 while true; do
-    output=$("$PYTHON_BIN" "$SCRIPT_DIR/backfill_stock_market_indicators.py" --start-date "$START_DATE" --end-date "$END_DATE" --batch-days "$BATCH_DAYS" --state-path "$STATE_PATH")
+    output=$("$PYTHON_BIN" "$SCRIPT_DIR/backfill_stock_market_indicators.py" --start-date "$START_DATE" --end-date "$END_DATE" --batch-days "$BATCH_DAYS" --state-path "$STATE_PATH" --source-package "$SOURCE_PACKAGE")
     printf '%s\n' "$output"
     if [[ "$output" == *"stock_market_indicators_backfill=complete"* ]]; then
         exit 0

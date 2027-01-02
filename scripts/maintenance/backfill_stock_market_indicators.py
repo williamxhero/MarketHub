@@ -69,6 +69,7 @@ def _bootstrap_env() -> None:
 
 @dataclass(frozen=True)
 class BackfillState:
+    source_package_id: str
     completed_trade_dates: tuple[str, ...]
 
 
@@ -78,7 +79,19 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--end-date", default="", help="结束交易日，YYYYMMDD，默认最新完整交易日")
     parser.add_argument("--batch-days", type=int, default=DEFAULT_BATCH_DAYS, help="本次最多处理的交易日数")
     parser.add_argument("--state-path", default="", help="断点状态文件路径")
+    parser.add_argument(
+        "--source-package",
+        default=os.getenv("MARKETHUB_MARKET_INDICATORS_SOURCE_PACKAGE", ""),
+        help="提供全部市场指标字段的启用来源包，不允许 Tushare",
+    )
     return parser.parse_args()
+
+
+def _require_source_package(value: str) -> str:
+    source_package_id = value.strip()
+    if source_package_id == "" or "tushare" in source_package_id.casefold():
+        raise ValueError("必须指定非 Tushare 的市场指标 source package")
+    return source_package_id
 
 
 def _state_path(value: str) -> Path:
@@ -87,19 +100,27 @@ def _state_path(value: str) -> Path:
     return Path(os.environ["MARKETHUB_DATA_ROOT"]) / "backfill_state" / "stock_market_indicators.json"
 
 
-def _read_state(path: Path) -> BackfillState:
+def _read_state(path: Path, source_package_id: str) -> BackfillState:
     if not path.is_file():
-        return BackfillState(())
+        return BackfillState(source_package_id, ())
     payload = json.loads(path.read_text(encoding="utf-8"))
     values = payload.get("completed_trade_dates", [])
     if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
         raise ValueError(f"断点状态格式无效: {path}")
-    return BackfillState(tuple(sorted(set(values))))
+    stored_source_package_id = payload.get("source_package_id", "")
+    if stored_source_package_id != source_package_id:
+        if values == []:
+            return BackfillState(source_package_id, ())
+        raise ValueError(f"断点来源与当前 source package 不一致，请使用新 state 文件: {path}")
+    return BackfillState(source_package_id, tuple(sorted(set(values))))
 
 
 def _write_state(path: Path, state: BackfillState) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"completed_trade_dates": list(state.completed_trade_dates)}
+    payload = {
+        "source_package_id": state.source_package_id,
+        "completed_trade_dates": list(state.completed_trade_dates),
+    }
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
@@ -149,18 +170,21 @@ def _markets_by_code(trade_date: str) -> dict[str, str]:
     return {str(row["code"]).zfill(6): str(row["market"]) for row in frame.to_dict("records")}
 
 
-def _fetch_indicators(trade_date: str) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+def _fetch_indicators(
+    trade_date: str,
+    source_package_id: str,
+) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
     from quotemux.runtime_core.registry import _default_source_instance
     from quotemux.source_packages.instance_context import use_source_instance
     from quotemux.source_packages.registry import get_default_source_package_registry
 
-    source_instance = _default_source_instance("tushare")
+    source_instance = _default_source_instance(source_package_id)
     if source_instance is None:
-        raise RuntimeError("未找到启用的 Tushare source instance")
+        raise RuntimeError(f"未找到启用的 source instance: {source_package_id}")
     registry = get_default_source_package_registry()
-    basic_handler = registry.get_handler("tushare", "get_stock_daily_basic")
-    valuation_handler = registry.get_handler("tushare", "get_stock_daily_valuation")
-    market_value_handler = registry.get_handler("tushare", "get_stock_daily_market_value")
+    basic_handler = registry.get_handler(source_package_id, "get_stock_daily_basic")
+    valuation_handler = registry.get_handler(source_package_id, "get_stock_daily_valuation")
+    market_value_handler = registry.get_handler(source_package_id, "get_stock_daily_market_value")
     with use_source_instance(source_instance):
         basic_items = basic_handler("", "", trade_date, "", "")
         valuation_items = valuation_handler("", "", trade_date, "", "")
@@ -213,6 +237,7 @@ def _write_rows(
     basic_items: list[dict[str, object]],
     valuation_items: list[dict[str, object]],
     market_value_items: list[dict[str, object]],
+    source_package_id: str,
 ) -> int:
     from quotemux.infra.db.client import execute_many
     from backfill_contracts import require_complete_rows
@@ -244,7 +269,7 @@ def _write_rows(
             basic_by_code[code]["free_share"],
             valuation_by_code[code]["dv_ratio"],
             valuation_by_code[code]["dv_ttm"],
-            "tushare",
+            source_package_id,
         )
         for code in codes
     ]
@@ -270,13 +295,20 @@ def _write_rows(
     return len(rows)
 
 
-def _backfill_trade_date(trade_date: str) -> None:
+def _backfill_trade_date(trade_date: str, source_package_id: str) -> None:
     expected = _expected_stock_count(trade_date)
     markets = _markets_by_code(trade_date)
     if len(markets) != expected:
         raise RuntimeError(f"日线股票池不一致: trade_date={trade_date} expected={expected} codes={len(markets)}")
-    basic_items, valuation_items, market_value_items = _fetch_indicators(trade_date)
-    written = _write_rows(trade_date, markets, basic_items, valuation_items, market_value_items)
+    basic_items, valuation_items, market_value_items = _fetch_indicators(trade_date, source_package_id)
+    written = _write_rows(
+        trade_date,
+        markets,
+        basic_items,
+        valuation_items,
+        market_value_items,
+        source_package_id,
+    )
     if written != expected:
         raise RuntimeError(f"stock_market_indicators 覆盖不足: trade_date={trade_date} expected={expected} actual={written}")
 
@@ -284,24 +316,25 @@ def _backfill_trade_date(trade_date: str) -> None:
 def main() -> int:
     _bootstrap_env()
     args = _parse_args()
+    source_package_id = _require_source_package(args.source_package)
     if args.batch_days < 1:
         raise ValueError("batch_days 必须大于 0")
-    _ensure_table()
 
     state_path = _state_path(args.state_path)
-    state = _read_state(state_path)
+    state = _read_state(state_path, source_package_id)
+    _ensure_table()
     completed = set(state.completed_trade_dates)
     candidates = [day for day in _trade_dates(args.start_date, args.end_date) if day not in completed]
     batch = candidates[: args.batch_days]
     if batch == []:
-        print("stock_market_indicators_backfill=complete")
+        print(f"stock_market_indicators_backfill=complete source_package={source_package_id}")
         return 0
 
     for trade_date in batch:
-        _backfill_trade_date(trade_date)
+        _backfill_trade_date(trade_date, source_package_id)
         completed.add(trade_date)
-        _write_state(state_path, BackfillState(tuple(sorted(completed))))
-        print(f"stock_market_indicators_backfill=success trade_date={trade_date}")
+        _write_state(state_path, BackfillState(source_package_id, tuple(sorted(completed))))
+        print(f"stock_market_indicators_backfill=success source_package={source_package_id} trade_date={trade_date}")
     print(f"stock_market_indicators_backfill=batch_complete processed={len(batch)} remaining={len(candidates) - len(batch)}")
     return 0
 

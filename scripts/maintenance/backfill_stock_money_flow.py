@@ -66,7 +66,19 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--end-date", default="")
     parser.add_argument("--batch-days", type=int, default=DEFAULT_BATCH_DAYS)
     parser.add_argument("--state-path", default="")
+    parser.add_argument(
+        "--source-package",
+        default=os.getenv("MARKETHUB_MONEY_FLOW_SOURCE_PACKAGE", ""),
+        help="提供四项合格资金流字段的启用来源包，不允许 Tushare",
+    )
     return parser.parse_args()
+
+
+def _require_source_package(value: str) -> str:
+    source_package_id = value.strip()
+    if source_package_id == "" or "tushare" in source_package_id.casefold():
+        raise ValueError("必须指定非 Tushare 的资金流 source package")
+    return source_package_id
 
 
 def _state_path(value: str) -> Path:
@@ -75,19 +87,27 @@ def _state_path(value: str) -> Path:
     return Path(os.environ["MARKETHUB_DATA_ROOT"]) / "backfill_state" / "stock_money_flow.json"
 
 
-def _read_completed(path: Path) -> set[str]:
+def _read_completed(path: Path, source_package_id: str) -> set[str]:
     if not path.is_file():
         return set()
     payload = json.loads(path.read_text(encoding="utf-8"))
     values = payload.get("completed_trade_dates", [])
     if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
         raise ValueError(f"断点状态格式无效: {path}")
+    stored_source_package_id = payload.get("source_package_id", "")
+    if stored_source_package_id != source_package_id:
+        if values == []:
+            return set()
+        raise ValueError(f"断点来源与当前 source package 不一致，请使用新 state 文件: {path}")
     return set(values)
 
 
-def _write_completed(path: Path, values: set[str]) -> None:
+def _write_completed(path: Path, values: set[str], source_package_id: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"completed_trade_dates": sorted(values)}
+    payload = {
+        "source_package_id": source_package_id,
+        "completed_trade_dates": sorted(values),
+    }
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
         json.dump(payload, handle, ensure_ascii=False, indent=2)
         handle.write("\n")
@@ -154,15 +174,18 @@ def _active_stocks(trade_date: str) -> tuple[tuple[str, str], ...]:
     return tuple((str(row["market"]), str(row["code"]).zfill(6)) for row in frame.to_dict("records"))
 
 
-def _fetch_snapshot(trade_date: str) -> list[dict[str, object]]:
+def _fetch_snapshot(trade_date: str, source_package_id: str) -> list[dict[str, object]]:
     from quotemux.runtime_core.registry import _default_source_instance
     from quotemux.source_packages.instance_context import use_source_instance
     from quotemux.source_packages.registry import get_default_source_package_registry
 
-    source_instance = _default_source_instance("tushare")
+    source_instance = _default_source_instance(source_package_id)
     if source_instance is None:
-        raise RuntimeError("未找到启用的 Tushare source instance")
-    handler = get_default_source_package_registry().get_handler("tushare", "get_stock_money_flow_snapshot")
+        raise RuntimeError(f"未找到启用的 source instance: {source_package_id}")
+    handler = get_default_source_package_registry().get_handler(
+        source_package_id,
+        "get_stock_money_flow_snapshot",
+    )
     with use_source_instance(source_instance):
         items = handler(trade_date, "main")
     if not isinstance(items, list):
@@ -170,7 +193,12 @@ def _fetch_snapshot(trade_date: str) -> list[dict[str, object]]:
     return [item.model_dump() for item in items]
 
 
-def _write_rows(trade_date: str, stocks: tuple[tuple[str, str], ...], items: list[dict[str, object]]) -> int:
+def _write_rows(
+    trade_date: str,
+    stocks: tuple[tuple[str, str], ...],
+    items: list[dict[str, object]],
+    source_package_id: str,
+) -> int:
     from quotemux.infra.db.client import execute_many
     from backfill_contracts import require_complete_rows
 
@@ -187,7 +215,7 @@ def _write_rows(trade_date: str, stocks: tuple[tuple[str, str], ...], items: lis
         (
             markets[code], code, trade_date,
             by_code[code]["main_inflow"], by_code[code]["main_outflow"],
-            by_code[code]["net_inflow"], by_code[code]["active_buy_amount"], "tushare",
+            by_code[code]["net_inflow"], by_code[code]["active_buy_amount"], source_package_id,
         )
         for code in sorted(expected_codes)
     ]
@@ -210,10 +238,10 @@ def _write_rows(trade_date: str, stocks: tuple[tuple[str, str], ...], items: lis
     return len({row[1] for row in rows})
 
 
-def _backfill_day(trade_date: str) -> int:
+def _backfill_day(trade_date: str, source_package_id: str) -> int:
     stocks = _active_stocks(trade_date)
-    items = _fetch_snapshot(trade_date)
-    written = _write_rows(trade_date, stocks, items)
+    items = _fetch_snapshot(trade_date, source_package_id)
+    written = _write_rows(trade_date, stocks, items, source_package_id)
     if written != len(stocks):
         raise RuntimeError(f"资金流覆盖不足: trade_date={trade_date} expected={len(stocks)} actual={written}")
     return written
@@ -222,21 +250,25 @@ def _backfill_day(trade_date: str) -> int:
 def main() -> int:
     _bootstrap_env()
     args = _parse_args()
+    source_package_id = _require_source_package(args.source_package)
     if args.batch_days < 1:
         raise ValueError("batch_days 必须大于 0")
-    _ensure_table()
     state_path = _state_path(args.state_path)
-    completed = _read_completed(state_path)
+    completed = _read_completed(state_path, source_package_id)
+    _ensure_table()
     candidates = [day for day in _trade_dates(args.start_date, args.end_date) if day not in completed]
     batch = candidates[: args.batch_days]
     if batch == []:
-        print("stock_money_flow_backfill=complete")
+        print(f"stock_money_flow_backfill=complete source_package={source_package_id}")
         return 0
     for trade_date in batch:
-        rows = _backfill_day(trade_date)
+        rows = _backfill_day(trade_date, source_package_id)
         completed.add(trade_date)
-        _write_completed(state_path, completed)
-        print(f"stock_money_flow_backfill=success trade_date={trade_date} rows={rows}", flush=True)
+        _write_completed(state_path, completed, source_package_id)
+        print(
+            f"stock_money_flow_backfill=success source_package={source_package_id} trade_date={trade_date} rows={rows}",
+            flush=True,
+        )
     print(f"stock_money_flow_backfill=batch_complete processed={len(batch)} remaining={len(candidates) - len(batch)}", flush=True)
     return 0
 
