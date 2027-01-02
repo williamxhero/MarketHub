@@ -11,6 +11,13 @@ def test_universe_requires_positive_listing_qualification() -> None:
     sql = breadth_sql(actions_available=True, halts_available=True).lower()
     assert "listed_date" in sql
     assert "delisted_date" in sql
+    sql = breadth_sql(actions_available=False, halts_available=False).lower()
+    assert "candidate.market = 'shse'" in sql
+    assert "candidate.market = 'szse'" in sql
+    assert "^(600|601|603|605|688)[0-9]{3}$" in sql
+    assert "^(000|001|002|003|300|301|302)[0-9]{3}$" in sql
+    assert "identity.listed_date<=candidate.trade_date" in sql
+    assert "identity.delisted_date<=candidate.trade_date" in sql
 
 
 def test_identity_issue_union_defers_deduplication_to_count_consumers() -> None:
