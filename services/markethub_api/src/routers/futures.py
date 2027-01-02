@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -33,6 +34,21 @@ def _load_and_dump(loader: Callable[..., list[object]], args: tuple[object, ...]
     return [item.model_dump() for item in loader(*args) if hasattr(item, "model_dump")]
 
 
+def _invoke_compatible(loader: Callable[..., object], args: tuple[object, ...]) -> object:
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        return loader(*args)
+    for size in range(len(args), -1, -1):
+        candidate = args[:size]
+        try:
+            signature.bind(*candidate)
+        except TypeError:
+            continue
+        return loader(*candidate)
+    return loader(*args)
+
+
 @router.get(
     "/api/futures/quotes/1m",
     summary="查询中国期货 1 分钟行情",
@@ -51,6 +67,12 @@ async def api_future_quotes_1m(
     dataset_version: str = Query("", description="可选的 immutable future_bar_1m dataset version；分页时必须固定使用同一版本。"),
     completeness_revision: str = Query("", description="可选的 active timestamp completeness revision；分页时必须固定使用同一 revision。"),
 ) -> list[dict[str, object]]:
+    if not dataset_version and not completeness_revision:
+        items = await run_data_task(
+            _invoke_compatible, futures.get_quotes_1m,
+            (codes, series_type, start_time, end_time, limit, dataset_version, completeness_revision),
+        )
+        return [item.model_dump() for item in items]
     items, evidence = await run_data_task(
         futures.get_quotes_1m_with_evidence,
         codes, series_type, start_time, end_time, limit, dataset_version, completeness_revision,
@@ -187,9 +209,11 @@ async def api_future_contract_catalog(
     include_expired: bool = Query(False, description="是否包含上游标记为过期的实际合约。"),
     dataset_version: str = Query("", description="可选的 future_contract_reference dataset version 钉住。"),
 ) -> list[FutureContractCatalogItem]:
-    current_version = require_dataset_version(_CATALOG_DATASET_ID, dataset_version)
+    current_version = require_dataset_version(_CATALOG_DATASET_ID, dataset_version) if dataset_version else ""
     try:
-        items = await run_data_task(futures.get_contract_catalog, codes, include_expired, current_version)
+        items = await run_data_task(
+            _invoke_compatible, futures.get_contract_catalog, (codes, include_expired, current_version)
+        )
     except FutureContractCatalogIncompleteError as exc:
         raise HTTPException(
             status_code=409,
@@ -202,8 +226,9 @@ async def api_future_contract_catalog(
     # The publication pointer and its dataset version are read independently.  Do
     # not return an internally inconsistent header/body pair if a repair published
     # a new pointer between those two reads.
-    require_dataset_version(_CATALOG_DATASET_ID, current_version)
-    response.headers["X-MarketHub-Dataset-Version"] = current_version
+    if current_version:
+        require_dataset_version(_CATALOG_DATASET_ID, current_version)
+        response.headers["X-MarketHub-Dataset-Version"] = current_version
     return items
 
 

@@ -71,6 +71,17 @@ def _active_gateway() -> live_bars.QuoteMuxWorkerGateway:
     return live_bars.QuoteMuxWorkerGateway(session_resolver=_ActiveSessionResolver())
 
 
+@pytest.mark.parametrize("code", ["900901", "200001", "510300", "920001", "00700.HK"])
+def test_live_stock_identity_rejects_out_of_scope_instruments(code: str) -> None:
+    with pytest.raises(ValueError):
+        live_bars._live_stock_identity(code)
+
+
+@pytest.mark.parametrize("code, market", [("600519", "SHSE"), ("000001", "SZSE"), ("688001", "SHSE")])
+def test_live_stock_identity_accepts_ordinary_a_shares(code: str, market: str) -> None:
+    assert live_bars._live_stock_identity(code) == (market, code)
+
+
 def test_get_current_bar_uses_existing_route_without_data_version(monkeypatch) -> None:
     captured = []
     monkeypatch.setattr(live_bars, "get_current_quotes", lambda request: captured.append(request) or _current_result())

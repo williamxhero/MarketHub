@@ -181,7 +181,11 @@ class PerformanceMetricsMiddleware:
                 if isinstance(body, bytes):
                     wire_bytes += len(body)
                     if first_body_ms is None and body:
-                        first_body_ms = (time.monotonic() - started_at) * 1_000
+                        # A response body can be delivered in the same clock
+                        # tick as the middleware starts. Keep the observed
+                        # event distinguishable from a missing first-body
+                        # sample while preserving millisecond precision.
+                        first_body_ms = max(0.001, (time.monotonic() - started_at) * 1_000)
                 more_body = bool(message.get("more_body", False))
                 streaming = streaming or more_body
                 if not more_body:
@@ -193,14 +197,14 @@ class PerformanceMetricsMiddleware:
             await self._app(scope, receive, metrics_send)
         finally:
             app_returned_at = time.monotonic()
-            response_complete_ms = ((response_completed_at or app_returned_at) - started_at) * 1_000
+            response_complete_ms = max(0.001, ((response_completed_at or app_returned_at) - started_at) * 1_000)
             self._metrics.finish(
                 method,
                 route,
                 status_code=status_code,
                 wire_bytes=wire_bytes,
                 response_complete_ms=response_complete_ms,
-                app_return_ms=(app_returned_at - started_at) * 1_000,
+                app_return_ms=max(0.001, (app_returned_at - started_at) * 1_000),
                 first_body_ms=first_body_ms,
                 streaming=streaming or not completed,
                 stages_ms=request_timing.snapshot(),

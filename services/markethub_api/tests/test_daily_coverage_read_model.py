@@ -21,6 +21,12 @@ def test_coverage_universe_requires_auditable_bse_identity() -> None:
     assert "920" not in read_model._CREATE_STATE_SQL
 
 
+def test_outside_share_sql_excludes_bse_899_codes_from_shsz_scope() -> None:
+    sql = read_model._outside_share_sql("stock.market", "stock.code")
+    assert "899[0-9]{3}" in sql
+    assert "BJSE" in sql
+
+
 def test_daily_read_model_builder_materializes_sparse_gaps_and_day_summaries() -> None:
     assert "create temporary table query_read_daily_state" in read_model._CREATE_STATE_SQL
     assert "fact.stock_daily_1d" in read_model._CREATE_STATE_SQL

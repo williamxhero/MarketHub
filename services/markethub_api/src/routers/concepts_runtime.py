@@ -14,11 +14,41 @@ from routers.concept_research_models import (
     ConceptMembershipEnvelope,
     ConceptMoneyFlowEnvelope,
 )
-from services import concept_research, concepts_runtime
+from services import concept_research, concepts, concepts_runtime
 from services.common import filter_response_fields
 
 
 router = APIRouter()
+
+
+@router.get("/api/boards/indicators/money-flow", summary="查询板块资金流快照")
+async def api_board_money_flow_compat(
+    trade_date: str = Query(...),
+    scope: str = Query("board"),
+    fields: str = Query(""),
+    limit: int = Query(10000, ge=1),
+    offset: int = Query(0, ge=0),
+) -> list[dict[str, object]]:
+    args = (trade_date, scope, limit, offset)
+    return await run_data_task(_filter_items, concepts.get_market_money_flow, args, fields, CONCEPT_MONEY_FLOW_FIELDS)
+
+
+@router.get("/api/boards/quotes", summary="查询板块行情")
+async def api_board_quotes_compat(
+    board_code: str = Query(""),
+    board_codes: str = Query(""),
+    freq: str = Query("1d"),
+    trade_date: str = Query(""),
+    start_date: str = Query(""),
+    end_date: str = Query(""),
+    start_time: str = Query(""),
+    end_time: str = Query(""),
+    count: int | None = Query(None, ge=1),
+    limit: int = Query(10000, ge=1),
+    fields: str = Query(""),
+) -> list[dict[str, object]]:
+    args = (board_code, board_codes, freq, trade_date, start_date, end_date, start_time, end_time, count, limit)
+    return await run_data_task(_filter_items, concepts.get_quotes, args, fields, CONCEPT_QUOTE_FIELDS)
 
 CONCEPT_QUOTE_FIELDS = {"concept_id", "concept_name", "trade_time", "freq", "open", "high", "low", "close", "pre_close", "change", "pct_chg", "volume", "amount"}
 CONCEPT_MONEY_FLOW_FIELDS = {"concept_id", "trade_date", "scope", "inflow", "outflow", "net_inflow"}
@@ -72,7 +102,7 @@ async def api_concept_quotes(
         )
         return result.model_dump()
     args = (concept_id, concept_ids, freq, trade_date, start_date, end_date, start_time, end_time, count, limit)
-    return await run_data_task(_filter_items, concepts_runtime.get_quotes, args, fields, CONCEPT_QUOTE_FIELDS)
+    return await run_data_task(_filter_items, concepts.get_quotes, args, fields, CONCEPT_QUOTE_FIELDS)
 
 
 @router.get("/api/concepts/quotes/daily-snapshot", summary="查询题材概念日行情快照", response_model=list[ConceptQuoteItem] | ConceptDailyBarsEnvelope)
@@ -199,7 +229,7 @@ async def api_concept_money_flow_daily_snapshot(
         result = await run_data_task(concept_research.get_money_flow_research, "", trade_date, "", "", limit, offset, data_version, pit_mode)
         return result.model_dump()
     args = (trade_date, scope, limit, offset)
-    return await run_data_task(_filter_items, concepts_runtime.get_market_money_flow, args, fields, CONCEPT_MONEY_FLOW_FIELDS)
+    return await run_data_task(_filter_items, concepts.get_market_money_flow, args, fields, CONCEPT_MONEY_FLOW_FIELDS)
 
 
 @router.get("/api/concepts/reference/categories", summary="查询题材概念分类")

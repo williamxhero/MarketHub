@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -17,6 +18,17 @@ import psycopg
 import pyarrow as pa
 import pyarrow.parquet as pq
 from psycopg.rows import dict_row
+
+_MARKETHUB_API_SRC = Path(__file__).resolve().parents[2] / "services" / "markethub_api" / "src"
+if str(_MARKETHUB_API_SRC) not in sys.path:
+    sys.path.insert(0, str(_MARKETHUB_API_SRC))
+_QUOTEMUX_SRC = Path(__file__).resolve().parents[3] / "QuoteMux" / "src"
+if str(_QUOTEMUX_SRC) not in sys.path:
+    sys.path.insert(0, str(_QUOTEMUX_SRC))
+_QUOTEMUX_PACKAGES = Path(__file__).resolve().parents[3] / "QuoteMux_Packages"
+if str(_QUOTEMUX_PACKAGES) not in sys.path:
+    sys.path.insert(0, str(_QUOTEMUX_PACKAGES))
+
 from quotemux.stock_scope import scoped_stock_code
 from services.daily_coverage_read_model import (
     _CHECK_DATED_SCOPE_SQL,
@@ -47,6 +59,9 @@ try:
         plan_partition,
     )
 except ModuleNotFoundError:  # pragma: no cover - used by the standalone deployed copy
+    publisher_directory = str(Path(__file__).resolve().parent)
+    if publisher_directory not in sys.path:
+        sys.path.insert(0, publisher_directory)
     from stock_daily_partition_lifecycle import (
         PARTITION_SCHEMA_VERSION,
         PARTITION_SOURCE_IDENTITY_VERSION,

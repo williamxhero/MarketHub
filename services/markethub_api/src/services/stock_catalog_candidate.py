@@ -42,7 +42,8 @@ left join audit.stock_authority_input_item item
   on item.input_id = stock.authority_input_id
  and item.market = stock.market
  and item.code = stock.code
-where {stock_market_condition("stock")}
+where stock.code <> '000000'
+  and {stock_market_condition('stock', market_column='market', code_column='code')}
 order by stock.code, stock.market
 """
 
@@ -54,6 +55,8 @@ select reconciliation.input_id, authority_input.content_sha256, authority_input.
                     else null end
           from audit.stock_authority_input_item member
          where member.input_id = authority_input.input_id) as candidate_count,
+       to_jsonb(authority_input)->>'format_version' as format_version,
+       to_jsonb(authority_input)->'scope' as scope,
        reconciliation.provisional_count, reconciliation.conflict_count,
        -- Reconcile the unfiltered count before excluding out-of-scope identities.
        -- An unexplained difference must still fail the audit count check.
@@ -106,6 +109,8 @@ class CatalogSourceEvidence:
     conflict_count: int
     candidate_count: int
     missing_count: int
+    format_version: str = "markethub-stock-authority-bundle-v1"
+    scope: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +174,15 @@ def _normalize_date(value: object, field: str) -> str:
 def _validated_evidence(
     evidence: CatalogSourceEvidence, expected_fresh_through: date
 ) -> CatalogSourceEvidence:
+    if (
+        evidence.format_version == "markethub-stock-authority-bundle-v2"
+        or evidence.scope is not None
+    ):
+        raise CatalogCandidateRejected(
+            "scoped authority cannot authorize a global stock catalog"
+        )
+    if evidence.format_version != "markethub-stock-authority-bundle-v1":
+        raise CatalogCandidateRejected("unsupported global authority evidence version")
     if evidence.provider not in _AUTHORITY_IDENTITY_SOURCE:
         raise CatalogCandidateRejected("authoritative provider is unsupported")
     if (
@@ -256,6 +270,13 @@ def build_stock_catalog_candidate(
             continue
         if identity_status != "authoritative":
             raise CatalogCandidateRejected("identity_status must be authoritative or provisional")
+        if source.provider != "exchange_official" and (
+            row.get("authority_provider") == "exchange_official"
+            or row.get("identity_source") == "exchange_official_catalog"
+        ):
+            raise CatalogCandidateRejected(
+                "scoped authority rows cannot enter a global stock catalog"
+            )
         if (
             _text(row.get("authority_provider"), "authority_provider", required=True)
             != source.provider
@@ -442,6 +463,12 @@ def build_current_stock_catalog_candidate(
         conflict_count=int(_record_value(evidence_row, "conflict_count") or 0),
         candidate_count=_record_value(evidence_row, "candidate_count"),
         missing_count=_record_value(evidence_row, "missing_count"),
+        format_version=str(
+            "markethub-stock-authority-bundle-v1"
+            if evidence_row.get("format_version") is None
+            else evidence_row["format_version"]
+        ),
+        scope=evidence_row.get("scope"),
     )
     return build_stock_catalog_candidate(
         rows, evidence, expected_fresh_through=expected_fresh_through

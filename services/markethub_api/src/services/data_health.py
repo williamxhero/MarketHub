@@ -25,6 +25,7 @@ from services.dataset_versions import STOCK_DAILY_SCOPE
 
 KNOWN_OBJECT_NAMES = (
     "fact.stock_daily_1d",
+    "fact.stock_money_flow_daily",
     "fact.stock_bar_1m",
     "fact.stock_bar_30m",
     "fact.index_bar_1d",
@@ -46,6 +47,7 @@ _STOCK_IDENTITY_UNAVAILABLE = "定日股票身份不可读取"
 
 OBJECT_PRIMARY_KEYS = {
     "fact.stock_daily_1d": ("market", "code", "trade_date"),
+    "fact.stock_money_flow_daily": ("market", "code", "trade_date"),
     "fact.stock_bar_1m": ("market", "code", "bar_time"),
     "fact.stock_bar_30m": ("market", "code", "bar_time"),
     "fact.index_bar_1d": ("index_code", "trade_date"),
@@ -76,6 +78,7 @@ OBJECT_PRIMARY_KEY_INDEXES = {
 
 OBJECT_TIME_COLUMNS = {
     "fact.stock_daily_1d": "trade_date",
+    "fact.stock_money_flow_daily": "trade_date",
     "fact.stock_bar_1m": "bar_time",
     "fact.stock_bar_30m": "bar_time",
     "fact.index_bar_1d": "trade_date",

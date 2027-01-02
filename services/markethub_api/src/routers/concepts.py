@@ -8,17 +8,17 @@ from services import concepts
 
 router = APIRouter()
 
-ALIAS_RESOLVE_DESCRIPTION = """按 provider 原始题材概念标识解析系统 Concept ID。
+ALIAS_RESOLVE_DESCRIPTION = """按 provider 原始题材概念标识解析对应的系统 Concept ID。
 
-调用方只有 `provider + provider_concept_type + provider_concept_code` 时，先用本接口解析出系统 `concept_id`，再调用 `/api/concepts/*` 系统题材概念接口。
+调用方只有 `provider + provider_concept_type + provider_concept_code` 时，先用本接口解析出系统 `concept_id`，再调用 `/api/concepts/*` 系统题材概念接口。历史调用方也可将 `provider_concept_type` 视为 `board_type`，将 `provider_concept_code` 视为 `board_code`。响应中的 `confidence` 表示映射置信度。
 """
 
-ALIAS_GROUPS_DESCRIPTION = """列出系统 Concept ID 与 provider 原始题材概念标识的完整映射超集。
+ALIAS_GROUPS_DESCRIPTION = """列出全部系统概念的 provider 原始题材概念标识映射。Concept Alias 是超集，不代表每个 provider 都有成员。缺失起始日期统一按 `2000-01-01` 处理。
 
 `trade_date` 为空时返回全量映射；传入交易日时，只返回在该日期有效的 provider 原始题材概念成员。
 """
 
-ALIAS_GROUP_DESCRIPTION = """查询单个系统 Concept ID 下的 provider 原始题材概念成员。
+ALIAS_GROUP_DESCRIPTION = """查询单个系统 Concept ID 下的 provider 原始题材概念成员，返回 members 映射。
 
 `trade_date` 为空时返回该系统题材概念的全量成员；传入交易日时按成员 `start_date/end_date` 过滤。
 """
