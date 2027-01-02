@@ -8,8 +8,16 @@ from typing import Any
 
 from fastapi import HTTPException
 from quotemux.infra.db.read_client import ReadOnlyClient
+from quotemux.stock_scope import stock_in_scope
 
+from services import versioned_object_cache
 from services.market_data_version import market_data_version_for_stock_catalog_state
+from services.stock_catalog_publication import CATALOG_PROJECTION_SUFFIX
+from services.stock_name_history_publication import (
+    StockNameHistoryPublicationRejected,
+    StockNameHistorySnapshot,
+    build_stock_name_history_snapshot,
+)
 
 _DATA_VERSION = re.compile(r"^mhf-v1-[0-9a-f]{64}$")
 
@@ -32,7 +40,7 @@ where state.singleton=true
 """
 
 _SNAPSHOT_QUERY = """
-select history.row_count,history.distinct_code_count,history.content_sha256,
+select history.row_count,history.distinct_code_count,history.content_sha256,history.catalog_row_count,
        history.excluded_row_count,history.excluded_content_sha256
 from readmodel.stock_name_history_version history
 join readmodel.stock_catalog_version catalog using(catalog_version)
@@ -53,6 +61,58 @@ order by history.code asc,history.start_date asc,history.end_date asc nulls last
          history.name asc,history.market asc
 limit %s offset %s
 """
+
+_PROJECTION_QUERY = """
+select h.market,h.code,h.name,h.start_date,h.end_date,h.ann_date,c.exchange
+from only readmodel.stock_name_history_item h
+join only readmodel.stock_catalog_item c using (catalog_version,code)
+where h.catalog_version=%s
+"""
+
+
+def _project_history(
+    snapshot: Any,
+    catalog_version: str,
+    metadata: dict[str, Any],
+    requested: str,
+) -> StockNameHistorySnapshot:
+    rows = snapshot.query_batch(
+        _PROJECTION_QUERY, (catalog_version,), stage="stock_name_history_projection"
+    ).as_dicts()
+    accepted, excluded = [], []
+    for row in rows:
+        # A legacy snapshot could match a catalog entry on bare code alone.
+        # Require both original venue identities before counting or paging.
+        if all(
+            str(row[field] or "").strip().upper() not in {"", "NAN", "<NA>"}
+            and stock_in_scope(row["code"], row[field])
+            for field in ("market", "exchange")
+        ):
+            accepted.append(row)
+        else:
+            excluded.append(row)
+    try:
+        original = build_stock_name_history_snapshot(
+            catalog_version,
+            rows,
+            source_row_count=int(metadata["row_count"]),
+            catalog_row_count=int(metadata["catalog_row_count"]),
+        )
+        if original.content_sha256 != metadata[
+            "content_sha256"
+        ] or original.distinct_code_count != int(metadata["distinct_code_count"]):
+            raise _fail("STOCK_NAME_HISTORY_SNAPSHOT_UNAVAILABLE", requested)
+        if not excluded:
+            return original
+        return build_stock_name_history_snapshot(
+            catalog_version,
+            accepted,
+            source_row_count=len(rows),
+            catalog_row_count=original.catalog_row_count,
+            excluded_rows=excluded,
+        )
+    except StockNameHistoryPublicationRejected as exc:
+        raise _fail("STOCK_NAME_HISTORY_SNAPSHOT_UNAVAILABLE", requested) from exc
 
 
 def _fail(code: str, requested: str, *, reason: str = "") -> HTTPException:
@@ -117,18 +177,38 @@ def read_stock_name_history_page(
 ) -> dict[str, object]:
     """Read one immutable name-history page through the least-privilege reader."""
     requested = data_version.strip()
-    if not _DATA_VERSION.fullmatch(requested):
+    base_version = requested.removesuffix(CATALOG_PROJECTION_SUFFIX)
+    if not _DATA_VERSION.fullmatch(base_version):
         raise _fail("CATALOG_DATA_VERSION_STALE", requested)
     actual_reader = ReadOnlyClient() if reader is None else reader
     with actual_reader.snapshot() as snapshot:
-        catalog_version = _resolve_catalog_version(snapshot, requested)
+        catalog_version = _resolve_catalog_version(snapshot, base_version)
         metadata_rows = snapshot.query_batch(_SNAPSHOT_QUERY, (catalog_version,)).as_dicts()
         if len(metadata_rows) != 1:
             raise _fail("STOCK_NAME_HISTORY_SNAPSHOT_UNAVAILABLE", requested)
         metadata = metadata_rows[0]
-        rows = snapshot.query_batch(
-            _PAGE_QUERY, (catalog_version, limit, offset), stage="stock_name_history_page"
-        ).as_dicts()
+        if requested != base_version:
+            key = (
+                f"name-history{CATALOG_PROJECTION_SUFFIX}:{catalog_version}:"
+                f"{metadata['content_sha256']}:{metadata['row_count']}:{metadata['distinct_code_count']}"
+            )
+            projection, _ = versioned_object_cache.get_or_build(
+                key, lambda: _project_history(snapshot, catalog_version, metadata, requested)
+            )
+            metadata = dict(
+                metadata,
+                row_count=projection.row_count,
+                distinct_code_count=projection.distinct_code_count,
+                content_sha256=projection.content_sha256,
+            )
+            rows = [
+                dict(code=code, name=name, start_date=start, end_date=end, ann_date=ann)
+                for _, code, name, start, end, ann in projection.rows[offset : offset + limit]
+            ]
+        else:
+            rows = snapshot.query_batch(
+                _PAGE_QUERY, (catalog_version, limit, offset), stage="stock_name_history_page"
+            ).as_dicts()
     items = [
         {
             "code": str(row["code"]),

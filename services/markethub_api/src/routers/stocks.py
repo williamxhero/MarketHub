@@ -532,12 +532,13 @@ async def api_stock_catalog(
     "/api/stocks/name-history",
     summary="分页返回固定股票目录版本的名称历史",
     description=(
-        "只读返回已发布的股票名称历史快照。data_version 必须来自 /api/health "
-        "或仍在保留期内的健康股票目录版本；结果按 code、start_date、end_date、name 稳定排序。"
+        "从 /api/health 取得 stock_catalog_data_version，目录和名称历史分页复用同一版本。"
+        "该版本仅返回沪深普通 A 股目录内且市场匹配的名称历史，过滤后计算总数和摘要。"
+        "基础 data_version 保留原快照语义。结果按 code、start_date、end_date、name 稳定排序。"
     ),
 )
 async def api_stock_name_history_batch(
-    data_version: str = Query(..., min_length=1, description="/api/health 返回的市场数据版本。"),
+    data_version: str = Query(..., min_length=1, description="推荐使用 /api/health 返回的 stock_catalog_data_version。"),
     limit: int = Query(5000, ge=1, le=5000, description="每页记录数。"),
     offset: int = Query(0, ge=0, description="从零开始的结果偏移量。"),
 ) -> dict[str, object]:

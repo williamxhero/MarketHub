@@ -47,14 +47,29 @@ where stock.code <> '000000'
 order by stock.code, stock.market
 """
 
-_LATEST_AUTHORITY_EVIDENCE_QUERY = """
+_LATEST_AUTHORITY_EVIDENCE_QUERY = f"""
 select reconciliation.input_id, authority_input.content_sha256, authority_input.provider,
        authority_input.source_refreshed_at, authority_input.fresh_through,
-       authority_input.candidate_count,
+       (select case when count(*) = authority_input.candidate_count
+                    then count(*) filter (where {stock_market_condition("member")})
+                    else null end
+          from audit.stock_authority_input_item member
+         where member.input_id = authority_input.input_id) as candidate_count,
        to_jsonb(authority_input)->>'format_version' as format_version,
        to_jsonb(authority_input)->'scope' as scope,
        reconciliation.provisional_count, reconciliation.conflict_count,
-       reconciliation.missing_count
+       -- Reconcile the unfiltered count before excluding out-of-scope identities.
+       -- An unexplained difference must still fail the audit count check.
+       (select case when count(*) = reconciliation.missing_count
+                    then count(*) filter (where {stock_market_condition("prior")})
+                    else null end
+          from ref.stock prior
+         where prior.identity_status = 'authoritative'
+           and not exists (
+               select 1 from audit.stock_authority_input_item incoming
+                where incoming.input_id = authority_input.input_id
+                  and incoming.market = prior.market and incoming.code = prior.code
+           )) as missing_count
 from audit.stock_reference_reconciliation reconciliation
 join audit.stock_authority_input authority_input
   on authority_input.input_id = reconciliation.input_id
@@ -70,7 +85,7 @@ with local_time as (
 )
 select max(calendar.trade_date)::text as trade_date
 from ref.trade_calendar calendar, local_time
-where calendar.exchange in ('SSE','SHSE','SZSE')
+where calendar.exchange in ('SHSE','SZSE')
   and calendar.is_open
   and calendar.trade_date <= case
       when local_time.value::time < time '15:30' then local_time.value::date - 1
@@ -125,6 +140,15 @@ class StockCatalogCandidate:
     @property
     def provisional_count(self) -> int:
         return self.source.provisional_count
+
+
+@dataclass(frozen=True)
+class OfflineExchangeCatalogCandidate:
+    """Validated exchange input kept outside authority and publication paths."""
+
+    candidate: StockCatalogCandidate
+    formal_admission: bool = False
+    production_write: bool = False
 
 
 def _text(value: object, field: str, *, required: bool = False) -> str:
@@ -191,10 +215,10 @@ def _validated_evidence(
 
 
 def _normalize_item(
-    row: Mapping[str, object], *, expected_identity_source: str
+    row: Mapping[str, object], *, expected_identity_source: str = "tushare_catalog"
 ) -> StockCatalogItem:
-    identity_source = _text(row.get("identity_source"), "identity_source", required=True)
-    if identity_source != expected_identity_source:
+    actual_identity_source = _text(row.get("identity_source"), "identity_source", required=True)
+    if actual_identity_source != expected_identity_source:
         raise CatalogCandidateRejected("authoritative identity has an unsupported provenance")
     code = _text(row.get("code"), "code", required=True)
     if _CODE.fullmatch(code) is None:
@@ -203,8 +227,10 @@ def _normalize_item(
     if name == "":
         raise CatalogCandidateRejected("name must be non-empty after Unicode trim")
     exchange = _text(row.get("market"), "market", required=True)
-    if exchange not in {"SHSE", "SZSE"} or not stock_in_scope(code, exchange):
-        raise CatalogCandidateRejected("market and code must be SH/SZ ordinary A-share scope")
+    if exchange not in {"SHSE", "SZSE"}:
+        raise CatalogCandidateRejected("market must be SHSE or SZSE ordinary A-share scope")
+    if not stock_in_scope(code, exchange):
+        raise CatalogCandidateRejected("code is outside SH/SZ ordinary A-share scope")
     listing_board = _text(row.get("listing_board"), "listing_board")
     list_status = _text(row.get("list_status"), "list_status")
     delist_date = _normalize_date(row.get("delisted_date"), "delisted_date")
@@ -282,6 +308,87 @@ def build_stock_catalog_candidate(
     ).encode("utf-8")
     content_sha256 = hashlib.sha256(encoded).hexdigest()
     return StockCatalogCandidate(f"mhc-v1-{content_sha256}", content_sha256, frozen_items, source)
+
+
+def build_offline_exchange_catalog_candidate(
+    rows: Iterable[Mapping[str, object]],
+    evidence: CatalogSourceEvidence,
+    *,
+    expected_fresh_through: date,
+) -> OfflineExchangeCatalogCandidate:
+    """Validate an official SH/SZ exchange snapshot without granting authority.
+
+    The explicit ``exchange_catalog`` provenance is accepted only into an
+    offline candidate with a distinct version prefix.  The returned flags are
+    fixed false and this function has no database or publication side effect.
+    The normal Tushare authority builder remains unchanged.
+    """
+    if evidence.provider != "exchange_catalog":
+        raise CatalogCandidateRejected("offline exchange candidate requires exchange_catalog provider")
+    source = _validated_offline_evidence(evidence, expected_fresh_through)
+    items: list[StockCatalogItem] = []
+    seen_codes: set[str] = set()
+    for row in rows:
+        status = _text(row.get("identity_status"), "identity_status", required=True)
+        if status == "provisional":
+            continue
+        if status != "candidate":
+            raise CatalogCandidateRejected("offline exchange rows must have candidate identity_status")
+        if (
+            _text(row.get("authority_provider"), "authority_provider", required=True)
+            != "exchange_catalog"
+            or _text(row.get("authority_input_id"), "authority_input_id", required=True)
+            != source.input_id
+            or _text(row.get("evidence_input_id"), "evidence_input_id", required=True)
+            != source.input_id
+        ):
+            raise CatalogCandidateRejected("exchange row is not covered by the selected input")
+        item = _normalize_item(row, expected_identity_source="exchange_catalog")
+        if item.code in seen_codes:
+            raise CatalogCandidateRejected("offline exchange catalog contains duplicate code")
+        seen_codes.add(item.code)
+        items.append(item)
+    if not items:
+        raise CatalogCandidateRejected("offline exchange catalog candidate is empty")
+    if len(items) != source.candidate_count:
+        raise CatalogCandidateRejected("offline exchange candidate does not cover the selected input")
+    frozen_items = tuple(sorted(items, key=lambda item: (item.code, item.exchange)))
+    encoded = json.dumps(
+        [item.public_payload() for item in frozen_items],
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    content_sha256 = hashlib.sha256(encoded).hexdigest()
+    candidate = StockCatalogCandidate(
+        f"mhc-offline-v1-{content_sha256}", content_sha256, frozen_items, source
+    )
+    return OfflineExchangeCatalogCandidate(candidate)
+
+
+def _validated_offline_evidence(
+    evidence: CatalogSourceEvidence, expected_fresh_through: date
+) -> CatalogSourceEvidence:
+    if (
+        _SHA256.fullmatch(evidence.input_id) is None
+        or _SHA256.fullmatch(evidence.content_sha256) is None
+    ):
+        raise CatalogCandidateRejected("exchange input identity must be SHA-256")
+    if evidence.source_refreshed_at.tzinfo is None or evidence.source_refreshed_at.utcoffset() is None:
+        raise CatalogCandidateRejected("source_refreshed_at must be timezone-aware")
+    if evidence.fresh_through < expected_fresh_through:
+        raise CatalogCandidateRejected("exchange input is not fresh through the required trading day")
+    counts = (
+        evidence.provisional_count,
+        evidence.conflict_count,
+        evidence.candidate_count,
+        evidence.missing_count,
+    )
+    if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counts):
+        raise CatalogCandidateRejected("exchange audit counts must be non-negative integers")
+    if evidence.conflict_count or evidence.missing_count:
+        raise CatalogCandidateRejected("exchange input has unresolved conflicts or missing rows")
+    return evidence
 
 
 def _connect() -> psycopg.Connection[Any]:

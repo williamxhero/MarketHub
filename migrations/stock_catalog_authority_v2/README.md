@@ -147,7 +147,15 @@ All events include `action` and `code`. The other actions are `list`, `relist`, 
 
 ### 2026-11-19 沪深正式金融来源原件
 
-在已安装的金融配对维护入口使用 `--source-approval`、`--source-approval-sha256` 和 `--source-raw-directory`。预检加 `--check-input`，并给出同一份 `--input-bundle` 和 `--input-sha256`。新配对清单使用 `markethub-stock-backfill-source-approval-v3` 并设 `review_mode=automated`。程序会核对目标日、归一输入、沪深证券键、字段定义与单位、原件摘要和逐字段数值绑定，并重放固定来源包。历史 v2 人工审批继续只读兼容。v3 不要求独立人员签字字段，但不会据此替数据补齐缺失证券或字段；来源权益文字仍作为来源记录保存，程序不宣称已验证合同授权。
+For the installed paired finance runner, supply `--input-bundle`, `--input-sha256`, `--source-approval`, `--source-approval-sha256` and `--source-raw-directory`. Add `--check-input` for a read-only preflight. With source evidence, the preflight reports `source_review_scope=read_only` and `production_admission=false`. A valid preflight does not authorize a write. Historical v2 approvals remain readable with their original review fields.
+
+Initial and resumed writes for November 19, 2026 require `markethub-stock-backfill-source-approval-v3` with `review_mode=automated`. Both money flow and market indicators must declare a timezone-aware `source_published_at` no later than 15:30 Beijing time on that date. A missing time can remain unknown during read-only review where the provider contract permits it. Never substitute a retrieval time.
+
+The six pinned Phields trade files were committed at 19:10:10 Beijing time on November 19 and the pinned calendar on December 11. Use this archive for research only. The runner rejects any of these seven digests in either stage of a write, even if the manifest declares an earlier time or another provider.
+
+For the observed Sina MoneyFlow layouts, use daily `netamount` only as an unscaled yuan value for `net_inflow`. Keep the original `opendate` consistent with the target session. Order-size totals, bucket nets, rolling statistics, undated snapshots and intraday sums cannot directly supply the daily fields. A bucket total can exceed the sum of directional trades. Do not reconstruct inflow or outflow by splitting it with the net. The layout checks require recognizable source columns. They do not certify renamed or reduced exports. Source identity, publication time and all other evidence checks still apply.
+
+The runner checks the target date, normalized input, SH/SZ security keys, field definitions, units, original digests and field-level bindings, then replays the pinned source packages. Automated review requires no human signatures. It does not supply missing securities or values, establish contractual rights, or independently prove a declared timestamp.
 
 在原件目录放置 `<原件摘要>.raw` 和 `<索引摘要>.index.json`。正式配对使用 `format=markethub-stock-backfill-originals-index-v2`，`stage` 为 `money_flow` 或 `market_indicators`。另填该段的 `provider`、`effective_trade_date`、完整归一输入的 `input_sha256`、`objects` 和 `rows`。
 

@@ -65,10 +65,7 @@ DATED_MEMBERSHIP_REVIEW_CONFLICT = "CONCEPT_DATED_MEMBERSHIP_REVIEW_CONFLICT"
 
 
 def _stock_membership_scope(alias: str) -> str:
-    return f"""coalesce((
-        ({alias}.stock_market = 'SHSE' and {alias}.stock_code ~ '^(6[0-9]{{5}}|900[0-9]{{3}}|5[0-9]{{5}})$')
-        or ({alias}.stock_market = 'SZSE' and {alias}.stock_code ~ '^[01237][0-9]{{5}}$')
-    ), false)"""
+    return f"({concept_membership_market_condition(alias)}) is true"
 
 
 def _ordinary_membership_sql(alias: str) -> str:

@@ -194,11 +194,11 @@ begin
         alter table audit.stock_daily_financial_review add column if not exists market_scope text;
         alter table audit.stock_daily_financial_review add constraint stock_daily_financial_scope_v2
             check (market_scope is not distinct from 'shsz_ordinary_a_v2') not valid;
-        -- Only a database already on coverage v3 needs a separate transition.
+        -- Earlier coverage versions advance both generations below.
         if exists (
             select from pg_constraint
             where conrelid=to_regclass('readmodel.dataset_build_state')
-              and conname='stock_daily_build_scope_v3'
+              and conname='stock_daily_build_scope_v4'
         ) then
             update audit.dataset_version_state
             set generation=generation+1,updated_at_utc=clock_timestamp()
@@ -777,6 +777,18 @@ create table if not exists readmodel.dataset_build_state (
     check(checksum_sha256 is null or checksum_sha256 ~ '^[0-9a-f]{64}$')
 );
 
+-- Daily turnover decimal conversion for sessions with rounded float output.
+-- Keep the setting local to this call so caller formatting stays unchanged.
+create or replace function readmodel.daily_float_decimal_v4(double precision)
+returns numeric
+language sql immutable strict parallel safe
+set extra_float_digits = 1
+set search_path = pg_catalog
+as $$
+    select $1::text::numeric
+$$;
+grant execute on function readmodel.daily_float_decimal_v4(double precision) to public;
+
 -- Scope changes invalidate coverage even when no fact row changed. Retain
 -- the old read model for audit, but do not reuse its dataset or market token.
 do $$
@@ -784,15 +796,16 @@ begin
     if not exists (
         select from pg_constraint
         where conrelid = 'readmodel.dataset_build_state'::regclass
-          and conname = 'stock_daily_build_scope_v3'
+          and conname = 'stock_daily_build_scope_v4'
     ) then
         alter table readmodel.dataset_build_state add column if not exists stock_daily_scope text;
         alter table readmodel.dataset_build_state drop constraint if exists stock_daily_build_scope;
+        alter table readmodel.dataset_build_state drop constraint if exists stock_daily_build_scope_v3;
         -- NOT VALID leaves legacy records intact. Check proposed rows before
         -- ON CONFLICT so older builders cannot retain a current scope tag.
-        alter table readmodel.dataset_build_state add constraint stock_daily_build_scope_v3
+        alter table readmodel.dataset_build_state add constraint stock_daily_build_scope_v4
             check (dataset_id <> 'stock_daily_1d'
-                   or stock_daily_scope is not distinct from 'shsz_ordinary_a_v3') not valid;
+                   or stock_daily_scope is not distinct from 'shsz_ordinary_a_v4') not valid;
         update audit.dataset_version_state
         set generation = generation + 1, updated_at_utc = clock_timestamp()
         where dataset_id in ('stock_daily_1d', 'stock_research_daily');
