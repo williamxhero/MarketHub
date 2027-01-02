@@ -293,6 +293,14 @@ _DATED_PROVENANCE_CHECK = (
     "((authority_provider = 'exchange_catalog_v2'::text) AND "
     "(catalog_version ~ '^mhc-v2-[0-9a-f]{64}$'::text))))"
 )
+_PUBLICATION_DATED_CONSTRAINTS = {
+    ("readmodel.stock_catalog_current", "stock_catalog_current_live_version_check"):
+        "CHECK ((catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text))",
+    ("readmodel.stock_catalog_data_version", "stock_catalog_data_version_live_catalog_check"):
+        "CHECK (((catalog_version IS NULL) OR (catalog_version ~ '^mhc-v1-[0-9a-f]{64}$'::text)))",
+    ("readmodel.stock_catalog_version", "stock_catalog_version_provenance_check"):
+        _DATED_PROVENANCE_CHECK,
+}
 _CATALOG_VERSION_CHECK = (
     "readmodel.stock_catalog_version",
     "stock_catalog_version_catalog_version_check",
@@ -475,17 +483,25 @@ def _verify_installed_publication_schema(connection: psycopg.Connection[Any]) ->
             )
         else:
             actual_constraints[(str(row[0]), str(row[1]))] = (str(row[2]), bool(row[3]))
-    live_row = connection.execute(
-        "select pg_catalog.to_regclass('readmodel.stock_catalog_live_admission') is not null as live_installed"
+    schema_row = connection.execute(
+        """
+        select
+            pg_catalog.to_regclass('readmodel.stock_catalog_live_admission') is not null as live_installed,
+            pg_catalog.to_regclass('readmodel.stock_catalog_dated_rehearsal') is not null as dated_installed
+        """
     ).fetchone()
-    live_installed = bool(_schema_flag(live_row, "live_installed", 0))
+    live_installed = bool(_schema_flag(schema_row, "live_installed", 0))
+    dated_installed = bool(_schema_flag(schema_row, "dated_installed", 1))
+    upgraded = live_installed or dated_installed
     required = {
         key: definition
         for key, definition in _PUBLICATION_CONSTRAINTS.items()
-        if live_installed is False or key != _CATALOG_VERSION_CHECK
+        if not upgraded or key != _CATALOG_VERSION_CHECK
     }
     if live_installed:
         required.update(_PUBLICATION_LIVE_CONSTRAINTS)
+    elif dated_installed:
+        required.update(_PUBLICATION_DATED_CONSTRAINTS)
     identity_ok = actual_constraints.get(_CATALOG_VERSION_CHECK) == (
         _PUBLICATION_CONSTRAINTS[_CATALOG_VERSION_CHECK],
         True,
@@ -500,7 +516,7 @@ def _verify_installed_publication_schema(connection: psycopg.Connection[Any]) ->
             True,
         ),
     }
-    if (not live_installed and not identity_ok) or any(
+    if not identity_ok or any(
         actual_constraints.get(key) != (definition, True)
         for key, definition in required.items()
     ):
